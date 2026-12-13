@@ -63,17 +63,18 @@ export function SearchPage({
   const initialQuery = searchParams.get("q") ?? "";
   const initialType = (searchParams.get("type") as DocType | null) ?? "";
   const revisionFilter = searchParams.get("revision") ?? "";
-  const scopedDocument = searchParams.get("document") ?? "";
+  const scopedDocument = revisionFilter ? searchParams.get("document") ?? "" : "";
   const revisionLocation = revisionFilter && scopedDocument
     ? `/projects/${pid}/documents/${encodeURIComponent(scopedDocument)}?${new URLSearchParams({ revision: revisionFilter })}`
     : "";
   const [query, setQuery] = useState(initialQuery);
   const [docType, setDocType] = useState<DocType | "">(initialType);
-  const [inspect, setInspect] = useState(searchParams.get("inspect") === "1");
+  const requestedInspect = searchParams.get("inspect") === "1";
+  const [inspect, setInspect] = useState(requestedInspect);
   const requestedRerank = searchParams.get("rerank") === "1";
   const [rerank, setRerank] = useState(requestedRerank);
   const [loaded, setLoaded] = useState<{ key: string; response: RetrievalResponse } | null>(null);
-  const scopeKey = JSON.stringify([pid, revisionFilter, initialQuery.trim(), initialType, requestedRerank]);
+  const scopeKey = JSON.stringify([pid, scopedDocument, revisionFilter, initialQuery.trim(), initialType, requestedRerank]);
   const response = loaded?.key === scopeKey ? loaded.response : null;
   const degraded = response?.degraded ?? [];
   // Bounding boxes and local ranking diagnostics are not missing search coverage.
@@ -124,13 +125,14 @@ export function SearchPage({
       triggerRef.current = null;
 
       const useRerank = options?.rerank ?? false;
-      const key = JSON.stringify([pid, revisionFilter, trimmed, type, useRerank]);
+      const key = JSON.stringify([pid, scopedDocument, revisionFilter, trimmed, type, useRerank]);
       setLoaded(null);
       const inFlightSearches = inFlight.current;
       let request = options?.force ? undefined : inFlightSearches.get(key);
       if (!request) {
         request = retrieve(pid, {
           query: trimmed,
+          ...(scopedDocument ? { document_ids: [scopedDocument] } : {}),
           filters: {
             ...(type ? { doc_types: [type] } : {}),
             ...(revisionFilter ? { revision_id: revisionFilter } : {}),
@@ -151,13 +153,14 @@ export function SearchPage({
         if (isCurrent()) setLoaded({ key, response: result });
       });
     },
-    [pid, revisionFilter, resetEvidence, resetSearch, runSearchAction],
+    [pid, scopedDocument, revisionFilter, resetEvidence, runSearchAction],
   );
 
   useEffect(() => {
     setQuery(initialQuery);
     setDocType(initialType);
     setRerank(requestedRerank);
+    setInspect(requestedInspect);
     if (initialQuery) {
       void runSearch(initialQuery, initialType, { rerank: requestedRerank });
     } else {
@@ -167,7 +170,7 @@ export function SearchPage({
       setEvidence(null);
       setLoaded(null);
     }
-  }, [initialQuery, initialType, requestedRerank, runSearch, resetSearch, resetEvidence]);
+  }, [initialQuery, initialType, requestedRerank, requestedInspect, runSearch, resetSearch, resetEvidence]);
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -181,11 +184,10 @@ export function SearchPage({
     if (inspect) next.set("inspect", "1");
     if (rerank) next.set("rerank", "1");
 
-    const nextKey = `${query.trim()}\u0000${docType}\u0000${inspect}\u0000${rerank}`;
-    const currentKey = `${initialQuery}\u0000${initialType}\u0000${
-      searchParams.get("inspect") === "1"
-    }\u0000${searchParams.get("rerank") === "1"}`;
-    if (nextKey === currentKey) {
+    // A click is an explicit refresh even if only diagnostics changed, or
+    // the same parameters are being submitted after publication.
+    if (query.trim() === initialQuery && docType === initialType &&
+        inspect === requestedInspect && rerank === requestedRerank) {
       void runSearch(query, docType, { force: true, rerank });
     } else {
       setSearchParams(next);

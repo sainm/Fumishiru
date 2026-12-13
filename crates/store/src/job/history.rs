@@ -34,6 +34,8 @@ impl Store {
 }
 
 pub struct HistoryRow {
+    pub unresolved: bool,
+    pub bulk_counts: Option<contracts::BulkCounts>,
     pub job: JobRow,
     pub title: Option<String>,
     pub retryable: bool,
@@ -63,41 +65,54 @@ impl Store {
         tx: &mut Tx<'_>,
         cursor: Option<Uuid>,
         limit: i64,
-    ) -> Result<Vec<HistoryRow>, StoreError> {
-        let rows=sqlx::query(
-            "WITH page AS MATERIALIZED (
-                SELECT j.id,j.project_id,j.kind,j.status,j.input,j.progress,j.attempt,j.max_attempts,
-                       CASE WHEN jsonb_typeof(j.error)='array' AND j.error->10 IS NOT NULL
-                            THEN (SELECT jsonb_agg(v) FROM (SELECT value AS v FROM jsonb_array_elements(j.error) LIMIT 10) AS sample)
-                            ELSE j.error END AS error,j.created_at,j.started_at,j.finished_at
-                FROM core.job j
-                WHERE j.project_id=core.current_project() AND j.kind=ANY($1::text[])
-                AND ($2::uuid IS NULL OR (j.created_at,j.id)<(SELECT created_at,id FROM core.job WHERE id=$2 AND project_id=core.current_project() AND kind=ANY($1::text[])))
-                ORDER BY j.created_at DESC,j.id DESC LIMIT $3
-             )
-             SELECT j.*,d.title,retry.id AS retry_job_id,
-                COALESCE(d.id IS NOT NULL AND r.status IN ('CURRENT','PENDING') AND pr.parse_epoch=r.parse_epoch,false) AS retryable
-             FROM page j
-             LEFT JOIN corpus.document d ON d.project_id=j.project_id AND d.deleted_at IS NULL AND
-                d.id=CASE WHEN (j.input->>'document_id') ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN (j.input->>'document_id')::uuid END
-             LEFT JOIN corpus.document_revision r ON r.document_id=d.id AND
-                r.id=CASE WHEN (j.input->>'revision_id') ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN (j.input->>'revision_id')::uuid END
-             LEFT JOIN corpus.parse_run pr ON pr.revision_id=r.id AND
-                pr.id=CASE WHEN (j.input->>'parse_run_id') ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN (j.input->>'parse_run_id')::uuid END
-             LEFT JOIN core.job retry ON retry.project_id=j.project_id AND retry.idempotency_key='retry:'||j.id::text
-                AND retry.kind='DOCUMENT_PARSE' AND retry.input->>'revision_id'=j.input->>'revision_id'
-                AND retry.input->>'document_id'=j.input->>'document_id'
-             ORDER BY j.created_at DESC,j.id DESC"
-        ).bind(KNOWLEDGE_JOBS).bind(cursor).bind(limit).fetch_all(&mut **tx).await?;
-        Ok(rows
+        unresolved: bool,
+        revision_id: Option<Uuid>,
+    ) -> Result<(i64, Vec<HistoryRow>), StoreError> {
+        let rows = sqlx::query(include_str!("history.sql"))
+            .bind(KNOWLEDGE_JOBS)
+            .bind(cursor)
+            .bind(limit)
+            .bind(unresolved)
+            .bind(revision_id)
+            .fetch_all(&mut **tx)
+            .await?;
+        // The count survives an empty page (e.g. when a retry finishes between clicks).
+        let count = rows.first().map(|r| r.get("unresolved_count")).unwrap_or(0);
+        let items = rows
             .iter()
-            .map(|r| HistoryRow {
-                job: job_row(r),
-                title: r.get("title"),
-                retryable: r.get("retryable"),
-                retry_job_id: r.get("retry_job_id"),
+            .filter(|r| r.get::<Option<Uuid>, _>("id").is_some())
+            .map(|r| {
+                let job = job_row(r);
+                let bulk_counts = (job.kind == "BULK_IMPORT").then(|| {
+                    let parsed: i64 = r.get("parsed");
+                    let failed: i64 = r.get("failed");
+                    let processing: i64 = r.get("processing");
+                    let skipped: i64 = r.get("skipped");
+                    let total = job.input["estimated_files"]
+                        .as_i64()
+                        .or_else(|| job.progress["files_total"].as_i64())
+                        .unwrap_or(0);
+                    contracts::BulkCounts {
+                        parsed,
+                        failed,
+                        processing,
+                        skipped,
+                        unprocessed: total
+                            .saturating_sub(parsed + failed + processing + skipped)
+                            .max(0),
+                    }
+                });
+                HistoryRow {
+                    unresolved: r.get("unresolved"),
+                    bulk_counts,
+                    job,
+                    title: r.get("title"),
+                    retryable: r.get("retryable"),
+                    retry_job_id: r.get("retry_job_id"),
+                }
             })
-            .collect())
+            .collect();
+        Ok((count, items))
     }
 
     pub async fn import_lines(

@@ -123,6 +123,7 @@ def main() -> int:
             f"/projects/{pid}/documents/{did}/revisions",
             {
                 "object_key": object2,
+                "expected_current_revision_id": rid1,
                 "doc_type": "BASIC_DESIGN",
                 "title": title,
                 "mime_type": "application/pdf",

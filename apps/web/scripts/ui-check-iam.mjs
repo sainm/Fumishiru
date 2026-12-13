@@ -10,6 +10,7 @@ const owner = { login_id: "owner", display_name: "責任者", user_id: "one", is
 const member = { login_id: "reader", display_name: "担当者", user_id: "two", is_active: true, role: "VIEWER", role_source: "SCIM" };
 const members = [owner, member];
 let writes = 0;
+let concurrentChange = true;
 let fetches = 0;
 let revocations = 0;
 const errors = [];
@@ -26,12 +27,21 @@ try {
       return send({ members });
     }
     if (path === "/projects/p/members/one" && req.method() === "PATCH") {
-      assert.deepEqual(req.postDataJSON(), { role: "OWNER", preserve_role: true });
+      assert.deepEqual(req.postDataJSON(), { role: "OWNER", expected_role: "OWNER", expected_role_source: "SCIM", preserve_role: true });
       owner.role_source = "MANUAL";
       writes++;
       return route.fulfill({ status: 204 });
     }
     if (path === "/projects/p/members/two" && req.method() === "PATCH") {
+      const expected = concurrentChange ? "VIEWER" : "TESTER";
+      assert.deepEqual(req.postDataJSON(), {
+        role: "DEVELOPER", expected_role: expected, expected_role_source: "SCIM", preserve_role: false,
+      });
+      if (concurrentChange) {
+        member.role = "TESTER";
+        concurrentChange = false;
+        return route.fulfill({ status: 409, json: { code: "CONFLICT_MEMBER_CHANGED" } });
+      }
       writes++;
       member.role = req.postDataJSON().role;
       member.role_source = "MANUAL";
@@ -62,6 +72,11 @@ try {
   await page.getByRole("dialog").getByText(/変更後は手動管理/).waitFor();
   await page.keyboard.press("Escape");
   assert.equal(writes, 0);
+  await row.locator("select").selectOption("DEVELOPER");
+  await page.getByRole("button", { name: "変更を確定" }).click();
+  await page.getByText(/変更は保存されていません/).waitFor();
+  assert.equal(writes, 0);
+  assert.equal(await row.locator("select").inputValue(), "TESTER");
   await row.locator("select").selectOption("DEVELOPER");
   await page.getByRole("button", { name: "変更を確定" }).click();
   await row.getByText("手動", { exact: true }).waitFor();

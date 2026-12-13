@@ -45,6 +45,9 @@ pub struct DocumentListRow {
     pub doc_type: String,
     pub business_domain: Option<String>,
     pub current_revision_id: Option<Uuid>,
+    pub pending_revision_id: Option<Uuid>,
+    pub pending_source_revision: Option<String>,
+    pub pending_parse_status: Option<String>,
     pub page_count: i64,
     pub chunk_count: i64,
     pub parse_status: String,
@@ -128,7 +131,7 @@ impl Store {
                     WHERE id = $2 AND current_revision_id IS NOT NULL)
                     THEN 'PENDING' ELSE 'CURRENT' END, $8,
                 CASE
-                  WHEN $7 LIKE '%spreadsheetml%' THEN 'xlsx-native'
+                  WHEN $7 LIKE '%spreadsheetml%' OR lower($7) = 'application/vnd.ms-excel.sheet.macroenabled.12' THEN 'xlsx-native'
                   WHEN $7 LIKE '%wordprocessingml%' THEN 'docx-native'
                   WHEN $7 LIKE '%presentationml%' THEN 'pptx-native'
                   ELSE 'in-process-pdf'
@@ -169,7 +172,9 @@ impl Store {
     ) -> Result<Vec<RevisionRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT r.id, r.document_id, r.source_revision, r.content_hash, r.object_key,
-                    r.file_size, r.mime_type, r.status, r.parser, r.parser_version,
+                    r.file_size, r.mime_type, r.status,
+                    COALESCE(published.stats#>>'{plan,parser}', published.parser, r.parser) AS parser,
+                    COALESCE(published.stats#>>'{plan,parser_version}', published.parser_version, r.parser_version) AS parser_version,
                     r.acquired_at, r.parsed_at,
                     COALESCE((published.stats->>'page_count')::bigint, 0) AS page_count,
                     published.stats->'coverage' AS coverage,
@@ -184,7 +189,7 @@ impl Store {
                                         pr.id DESC LIMIT 1), 'NOT_PARSED') AS parse_status
                FROM corpus.document_revision r
                LEFT JOIN LATERAL (
-                   SELECT pr.stats FROM corpus.parse_run pr
+                   SELECT pr.stats, pr.parser, pr.parser_version FROM corpus.parse_run pr
                    WHERE pr.revision_id = r.id AND pr.status = 'SUCCEEDED'
                    ORDER BY pr.finished_at DESC NULLS LAST, pr.id DESC LIMIT 1
                ) published ON true
@@ -381,7 +386,9 @@ impl Store {
     ) -> Result<Option<RevisionRow>, StoreError> {
         let row = sqlx::query(
             "SELECT r.id, r.document_id, r.source_revision, r.content_hash, r.object_key,
-                    r.file_size, r.mime_type, r.status, r.parser, r.parser_version,
+                    r.file_size, r.mime_type, r.status,
+                    COALESCE(published.stats#>>'{plan,parser}', published.parser, r.parser) AS parser,
+                    COALESCE(published.stats#>>'{plan,parser_version}', published.parser_version, r.parser_version) AS parser_version,
                     r.acquired_at, r.parsed_at,
                     COALESCE((published.stats->>'page_count')::bigint, 0) AS page_count,
                     published.stats->'coverage' AS coverage,
@@ -396,7 +403,7 @@ impl Store {
                                         pr.id DESC LIMIT 1), 'NOT_PARSED') AS parse_status
                FROM corpus.document_revision r
                LEFT JOIN LATERAL (
-                   SELECT pr.stats FROM corpus.parse_run pr
+                   SELECT pr.stats, pr.parser, pr.parser_version FROM corpus.parse_run pr
                    WHERE pr.revision_id = r.id AND pr.status = 'SUCCEEDED'
                    ORDER BY pr.finished_at DESC NULLS LAST, pr.id DESC LIMIT 1
                ) published ON true
@@ -415,7 +422,9 @@ impl Store {
     ) -> Result<Option<RevisionRow>, StoreError> {
         let row = sqlx::query(
             "SELECT r.id, r.document_id, r.source_revision, r.content_hash, r.object_key,
-                    r.file_size, r.mime_type, r.status, r.parser, r.parser_version,
+                    r.file_size, r.mime_type, r.status,
+                    COALESCE(published.stats#>>'{plan,parser}', published.parser, r.parser) AS parser,
+                    COALESCE(published.stats#>>'{plan,parser_version}', published.parser_version, r.parser_version) AS parser_version,
                     r.acquired_at, r.parsed_at,
                     COALESCE((published.stats->>'page_count')::bigint, 0) AS page_count,
                     published.stats->'coverage' AS coverage,
@@ -430,7 +439,7 @@ impl Store {
                                         pr.id DESC LIMIT 1), 'NOT_PARSED') AS parse_status
                FROM corpus.document_revision r
                LEFT JOIN LATERAL (
-                   SELECT pr.stats FROM corpus.parse_run pr
+                   SELECT pr.stats, pr.parser, pr.parser_version FROM corpus.parse_run pr
                    WHERE pr.revision_id = r.id AND pr.status = 'SUCCEEDED'
                    ORDER BY pr.finished_at DESC NULLS LAST, pr.id DESC LIMIT 1
                ) published ON true
@@ -491,6 +500,10 @@ impl Store {
                     published.stats->'coverage' AS coverage,
                     COALESCE(counts.chunk_count, 0) AS chunk_count,
                     COALESCE(latest.status, 'NOT_PARSED') AS parse_status,
+                    pending.id AS pending_revision_id,
+                    pending.source_revision AS pending_source_revision,
+                    CASE WHEN pending.id IS NOT NULL
+                         THEN COALESCE(pending_run.status, 'NOT_PARSED') END AS pending_parse_status,
                     d.updated_at
                FROM corpus.document d
                LEFT JOIN LATERAL (
@@ -508,6 +521,17 @@ impl Store {
                            pr.finished_at DESC NULLS LAST, pr.started_at DESC NULLS LAST, pr.id DESC
                   LIMIT 1
                ) latest ON true
+               LEFT JOIN corpus.document_revision pending
+                    ON pending.document_id=d.id AND pending.status='PENDING'
+               LEFT JOIN LATERAL (
+                 SELECT pr.status FROM corpus.parse_run pr
+                  WHERE pr.revision_id=pending.id AND pr.parse_epoch=pending.parse_epoch
+                  ORDER BY CASE WHEN pr.status='RUNNING' AND pr.id=pending.active_parse_id THEN 0
+                                WHEN pr.status='PENDING' THEN 1
+                                WHEN pr.status='RUNNING' THEN 3 ELSE 2 END,
+                           pr.finished_at DESC NULLS LAST, pr.started_at DESC NULLS LAST, pr.id DESC
+                  LIMIT 1
+               ) pending_run ON true
                LEFT JOIN LATERAL (
                  SELECT count(*) AS chunk_count
                    FROM corpus.chunk c
@@ -516,7 +540,8 @@ impl Store {
               WHERE d.deleted_at IS NULL
                 AND ($1::text IS NULL OR d.doc_type = $1)
                 AND ($2::text IS NULL OR d.business_domain = $2)
-                AND ($3::text IS NULL OR COALESCE(latest.status, 'NOT_PARSED') = $3)
+                AND ($3::text IS NULL OR COALESCE(latest.status, 'NOT_PARSED') = $3
+                     OR (pending.id IS NOT NULL AND COALESCE(pending_run.status, 'NOT_PARSED') = $3))
                 AND ($4::text IS NULL OR d.title ILIKE '%' || $4 || '%')
                 AND ($5::timestamptz IS NULL OR (d.updated_at, d.id) < ($5, $6))
               ORDER BY d.updated_at DESC, d.id DESC
@@ -540,6 +565,9 @@ impl Store {
                 doc_type: r.get("doc_type"),
                 business_domain: r.get("business_domain"),
                 current_revision_id: r.get("current_revision_id"),
+                pending_revision_id: r.get("pending_revision_id"),
+                pending_source_revision: r.get("pending_source_revision"),
+                pending_parse_status: r.get("pending_parse_status"),
                 page_count: r.get("page_count"),
                 chunk_count: r.get("chunk_count"),
                 parse_status: r.get("parse_status"),
@@ -792,7 +820,10 @@ impl Store {
              ), nodes AS (
                 SELECT (x->>'id')::uuid id FROM stage, jsonb_array_elements(payload->'nodes') x
              ), evidence AS (
-                SELECT (x->>'id')::uuid id, x->'locator' locator FROM stage, jsonb_array_elements(payload->'evidence') x
+                SELECT (x->>'id')::uuid id, x->'locator' locator,
+                       (x->>'chunk_id')::uuid chunk_id, x->>'quote' quote,
+                       x->>'source_type' source_type, x->'quote_hash' quote_hash
+                FROM stage, jsonb_array_elements(payload->'evidence') x
              )
              SELECT NOT EXISTS (
                  SELECT 1 FROM corpus.chunk c LEFT JOIN chunks s ON c.id=s.id
@@ -802,7 +833,13 @@ impl Store {
                  WHERE n.revision_id=$1 AND s.id IS NULL
              ) AND NOT EXISTS (
                  SELECT 1 FROM corpus.evidence e LEFT JOIN evidence s ON s.id=e.id
-                 WHERE e.revision_id=$1 AND e.chunk_id IS NOT NULL AND (s.id IS NULL OR e.locator<>s.locator)
+                 WHERE e.revision_id=$1 AND e.chunk_id IS NOT NULL AND (
+                     s.id IS NULL OR e.locator IS DISTINCT FROM s.locator
+                     OR e.chunk_id IS DISTINCT FROM s.chunk_id OR e.quote IS DISTINCT FROM s.quote
+                     OR e.source_type IS DISTINCT FROM s.source_type
+                     OR s.quote_hash IS DISTINCT FROM to_jsonb(ARRAY(
+                        SELECT get_byte(e.quote_hash,i) FROM generate_series(0,octet_length(e.quote_hash)-1) i ORDER BY i
+                     )))
              )")
             .bind(revision).bind(run).fetch_one(&mut **tx).await?)
     }

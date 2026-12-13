@@ -3,7 +3,7 @@ import { Navigate, useSearchParams } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice, Modal } from "../components/ui";
 import { useT, type MessageKey } from "../i18n";
-import { listMembers, updateMemberRole } from "../lib/api";
+import { ApiError, listMembers, updateMemberRole } from "../lib/api";
 import type { Me, MemberSummary, Membership } from "../lib/types";
 
 const ROLES = ["OWNER", "ARCHITECT", "DEVELOPER", "TESTER", "VIEWER"] as const;
@@ -76,7 +76,7 @@ function ProjectMembers({
     setNotice(null);
     try {
       const preserveRole = member.role === role;
-      await updateMemberRole(project.project_id, member.user_id, role, preserveRole);
+      await updateMemberRole(project.project_id, member, role);
       setNotice(t(preserveRole ? "users.sourceUpdated" : "users.updated", { name: member.display_name, role: roleLabel(role) }));
       if (!preserveRole && member.user_id === userId && onMembershipChange) {
         onMembershipChange();
@@ -84,7 +84,12 @@ function ProjectMembers({
       }
       await load();
     } catch (cause) {
-      setError(cause);
+      if (cause instanceof ApiError && cause.code === "CONFLICT_MEMBER_CHANGED") {
+        await load();
+        setNotice(t("users.changedElsewhere"));
+      } else {
+        setError(cause);
+      }
     } finally {
       setBusy(null);
     }

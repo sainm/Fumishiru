@@ -1,0 +1,11 @@
+# Explicit opt-in. One private directory gateway address, not the entire LAN.
+services:
+  api:
+    environment:
+      FUMISHIRU_SCIM: "1"
+    secrets: [scim_token]
+  web:
+    environment:
+      FUMISHIRU_SCIM_SOURCE: "${FUMISHIRU_SCIM_SOURCE:?Private SCIM gateway IPv4 required}"
+secrets:
+  scim_token: {file: "${FUMISHIRU_SECRETS_DIR:?External secrets directory required}/scim_token"}

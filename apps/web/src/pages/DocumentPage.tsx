@@ -27,7 +27,7 @@ import type {
   Membership,
   RevisionSummary,
 } from "../lib/types";
-import { matchesEvidence } from "../lib/evidence";
+import { matchesEvidence, originalFilename } from "../lib/evidence";
 import { asLocator, canManageDocuments } from "../lib/types";
 import { ExtractionNote } from "../components/Coverage";
 import { NextAction } from "../components/JobHistory";
@@ -141,11 +141,13 @@ export function DocumentPage({
       }
       // Recovery authority comes from job history, not an interpretation of
       // the parser error. Unavailable/older records must not imply permission.
-      const failed = canWrite && history.items.some((item) =>
-        item.status !== "SUPERSEDED" && FAILED.has(item.parse_status));
-      const jobs = failed ? await projectJobs(membership.project_id).catch(() => null) : null;
+      const failed = canWrite ? history.items.filter((item) =>
+        (item.status === "CURRENT" || item.status === "PENDING") && FAILED.has(item.parse_status)) : [];
+      const jobs = await Promise.all(failed.map((item) =>
+        projectJobs(membership.project_id, undefined, { revisionId: item.id })
+          .then((result) => result.items).catch(() => [])));
       if (isCurrent()) {
-        setRecovery(jobs?.items ?? []);
+        setRecovery(jobs.flat());
         setCitation(source);
         // Detail and history can straddle a publication. Derive both sides
         // of the switch from the same history response, including on polls.
@@ -289,7 +291,7 @@ export function DocumentPage({
       const latest = recovery.find((entry) => entry.kind === "DOCUMENT_PARSE" &&
         entry.document_id === did && entry.revision_id === item.id);
       if (!latest || latest.retry_job_id || !latest.next_action) {
-        return <Link to={`/projects/${membership.project_id}/documents#history`}>{t("ux.history")}</Link>;
+        return <Link to={`/projects/${membership.project_id}/documents?revision_id=${item.id}#history`}>{t("ux.history")}</Link>;
       }
       return <>
         <NextAction code={latest.next_action} projectId={membership.project_id} />
@@ -321,7 +323,10 @@ export function DocumentPage({
       {canWrite && document && (
         <Link className="btn btn-primary" to={"/projects/" + membership.project_id + "/documents"}
           state={{ append: { id: document.id, title: document.title, doc_type: document.doc_type,
-            business_domain: document.business_domain, project_id: membership.project_id } }}>
+            business_domain: document.business_domain, project_id: membership.project_id,
+            current_revision_id: document.current_revision?.id,
+            pending_revision_id: revisions.find((item) => item.status === "PENDING")?.id,
+            pending_source_revision: revisions.find((item) => item.status === "PENDING")?.source_revision } }}>
           {t("upload.append")}
         </Link>
       )}
@@ -437,6 +442,8 @@ export function DocumentPage({
                         <a
                           className="btn btn-sm"
                           href={documentRevisionContentUrl(did, item.id)}
+                          download={item.mime_type === "application/pdf" ? undefined : originalFilename(document?.title ?? "", item)}
+                          aria-label={t("document.revisionOriginal") + " · " + editionLabel(item)}
                           target="_blank"
                           rel="noreferrer"
                         >
@@ -555,6 +562,11 @@ export function DocumentPage({
                     {t("document.next")}
                   </button>
                   {quote ? <span className="chip chip-accent">{t("search.quote")}</span> : null}
+                  <a className="btn btn-sm" href={documentRevisionContentUrl(did, revision.id)}
+                    download={originalFilename(document.title, revision)}
+                    aria-label={t("document.saveOriginal") + " · " + editionLabel(revision)}>
+                    {t("document.saveOriginal")}
+                  </a>
                 </div>
                 <Suspense fallback={<div role="status">{t("common.loading")}</div>}>
                   <PdfViewer key={revision.id} documentId={did} revisionId={revision.id} page={page} quote={quote} before={evidence?.context_before} after={evidence?.context_after} />
@@ -569,6 +581,8 @@ export function DocumentPage({
                 <a
                   className="btn btn-primary"
                   href={documentRevisionContentUrl(did, revision.id)}
+                  download={originalFilename(document.title, revision)}
+                  aria-label={t("document.revisionOriginal") + " · " + editionLabel(revision)}
                   target="_blank"
                   rel="noreferrer"
                 >

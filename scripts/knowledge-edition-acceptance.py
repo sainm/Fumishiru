@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import runpy
@@ -76,6 +77,7 @@ def main():
 
     second = prepare("updated", "v2")
     second["target_document_id"] = doc
+    second["expected_current_revision_id"] = a
     two_updates = dict(second, client_id=str(uuid.uuid4()))
     client.call("POST", documents + ":browser-import", {"items": [second, two_updates]}, status=400)
     assert len(client.call("GET", regular + "/revisions")["items"]) == 1
@@ -83,11 +85,26 @@ def main():
     wait(receipt["job_id"])
     b = receipt["revision_id"]
 
-    third = prepare("waiting", "v3")
+    # Exact receipts still replay after publication. A stale browser packet cannot supersede it.
+    assert client.call("POST", documents + ":browser-import", {"items": [second]})["items"][0] == receipt
+    stale = dict(prepare("outdated", "old"), target_document_id=doc, expected_current_revision_id=a)
+    failure = client.call("POST", documents + ":browser-import", {"items": [stale]})["items"][0]
+    assert failure["error"]["status"] == 409 and failure["job_id"] is None, failure
+    third = dict(prepare("waiting", "v3"), expected_current_revision_id=b)
     c = client.call("POST", documents + f"/{doc}/revisions", {
         key: value for key, value in third.items() if key != "client_id"
     })["revision"]["id"]
 
+    append_url = documents + f"/{doc}/revisions"
+    contender = prepare("newer", "contender")
+    client.call("POST", append_url, contender, status=409)
+    client.call("POST", append_url, dict(contender, expected_current_revision_id=b), status=409)
+    assert {row["id"]: row["status"] for row in client.call("GET", regular + "/revisions")["items"]} == {
+        a: "SUPERSEDED", b: "CURRENT", c: "PENDING",
+    }
+    listing = client.call("GET", documents + "?status=NOT_PARSED")["items"]
+    assert len(listing) == 1 and listing[0]["pending_revision_id"] == c
+    assert listing[0]["pending_source_revision"] == "v3" and listing[0]["parse_status"] == "SUCCEEDED"
     latest = client.call("GET", regular)
     assert latest["current_revision"]["id"] == b and latest["updated_at"] > old_time
     switch = documents + f"/{doc}/revisions/{a}:activate"
@@ -110,7 +127,7 @@ def main():
     assert client.call("GET", regular)["current_revision"]["id"] == c
 
     # Discard only when the requester has explicitly observed that pending version.
-    fourth = prepare("discardcandidate", "v4")
+    fourth = dict(prepare("discardcandidate", "v4"), expected_current_revision_id=c)
     d = client.call("POST", documents + f"/{doc}/revisions", {
         key: value for key, value in fourth.items() if key != "client_id"
     })["revision"]["id"]
@@ -120,7 +137,22 @@ def main():
     })
     assert {row["id"]: row["status"] for row in discard["items"]}[d] == "SUPERSEDED"
     assert client.call("GET", regular)["current_revision"]["id"] == a
-    print("PASS: mixed browser intake, durable replay, publication times, stale revision confirmation, pending preservation")
+    def compete(body):
+        try:
+            return client.call("POST", append_url, body, status=201)["revision"]["id"]
+        except RuntimeError as error:
+            if ": 409:" not in str(error):
+                raise
+            return None
+
+    uploads = [dict(prepare(label, label), expected_current_revision_id=a) for label in ("one", "two")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        winners = [rid for rid in pool.map(compete, uploads) if rid]
+    assert len(winners) == 1, winners
+    editions = client.call("GET", regular + "/revisions")["items"]
+    assert [r["id"] for r in editions if r["status"] == "CURRENT"] == [a]
+    assert [r["id"] for r in editions if r["status"] == "PENDING"] == winners
+    print("PASS: mixed intake, durable replay, stale and competing editions, pending preservation")
 
 
 if __name__ == "__main__":

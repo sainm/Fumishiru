@@ -73,12 +73,31 @@ n=$(psql -tAc "SELECT count(*) FROM pg_constraint
 [ "$n" = "1" ] && ok "role_source は MANUAL / SCIM に制約される" || no "role_source の CHECK が無い"
 
 say "== RLS =="
+for tbl in retrieval_run retrieval_stage chunk_relation; do
+  n=$(psql -tAc "SELECT count(*) FROM pg_class c JOIN pg_policy p ON p.polrelid = c.oid
+      WHERE c.oid = 'corpus.$tbl'::regclass AND c.relrowsecurity
+        AND p.polname = '${tbl}_scope' AND p.polcmd = '*'
+        AND p.polqual IS NOT NULL AND p.polwithcheck IS NOT NULL;")
+  [ "$n" = "1" ] && ok "corpus.$tbl の参照・変更はプロジェクト内" || no "corpus.$tbl の RLS が不足"
+done
+n=$(psql -tAc "SELECT has_table_privilege('systivra_app','core.oidc_logout_receipt','INSERT')
+                 AND NOT has_table_privilege('systivra_app','core.oidc_logout_receipt','DELETE,UPDATE,TRUNCATE')
+                 AND has_table_privilege('systivra_scheduler','core.oidc_logout_receipt','DELETE');")
+[ "$n" = t ] && ok "ログアウト受付の登録・掃除権限を分離" || no "ログアウト受付の権限不整合"
+n=$(psql -tAc "SELECT bool_and(NOT has_function_privilege(rolname,
+    'core.manage_local_user(text,text,text,text,text,text)','EXECUTE'))
+    FROM pg_roles WHERE rolname IN ('systivra_app','systivra_worker','systivra_scheduler');")
+[ "$n" = t ] && ok "実行ロールと管理用 CLI を分離" || no "利用者管理用の関数が公開されています"
 psql -q >/dev/null <<'SQL'
 INSERT INTO core.workspace (code,name) VALUES ('ws','WS');
 INSERT INTO core.project (workspace_id,code,name,source_kind)
   SELECT id,'P1','P1','DIR' FROM core.workspace;
 INSERT INTO core.project (workspace_id,code,name,source_kind)
   SELECT id,'P2','P2','DIR' FROM core.workspace;
+INSERT INTO corpus.retrieval_run(id,project_id,query,strategy,request,response_stats,latency_ms)
+  SELECT gen_random_uuid(),id,code,'auto','{}','{}',1 FROM core.project;
+INSERT INTO corpus.retrieval_stage(id,run_id,seq,stage,input_summary,output_summary,candidates,kept,latency_ms)
+  SELECT gen_random_uuid(),id,1,'local','{}','{}',0,0,1 FROM corpus.retrieval_run;
 SQL
 PID=$(psql -tAc "SELECT id FROM core.project WHERE code='P1';" | tr -d ' ')
 
@@ -88,6 +107,10 @@ n=$(psql -U systivra_app -tA -c "SET app.project_id='$PID'; SELECT count(*) FROM
 n=$(psql -U systivra_app -tA -c "SELECT count(*) FROM core.project;" | tail -1)
 [ "$n" = "0" ] && ok "未設定時は 0 件・エラーなし" || no "未設定時の挙動が違う（${n:-空} 件）"
 
+n=$(psql -U systivra_app -tA -c "SET app.project_id='$PID';
+  SELECT (SELECT string_agg(query,',') FROM corpus.retrieval_run),
+         (SELECT count(*) FROM corpus.retrieval_stage);" | tail -1)
+[ "$n" = 'P1|1' ] && ok "実行・処理段階は同一プロジェクトの 1 件" || no "検索履歴の所属境界が不正"
 say "== 権限分離 =="
 if psql -U systivra_app -q -c "UPDATE core.job SET status='RUNNING';" >/dev/null 2>&1; then
   no "app が core.job を UPDATE できてしまう"
@@ -145,6 +168,9 @@ n=$(psql -tAc "SELECT count(*) FROM pg_indexes WHERE schemaname='corpus' AND ind
 
 n=$(psql -tAc "SELECT count(*) FROM corpus.embedding_model;")
 [ "$n" = "2" ] && ok "埋め込みモデルが 2 版ある" || no "埋め込みモデル数が違う（${n:-0}）"
+
+psql -X -q -v ON_ERROR_STOP=1 -f "$ROOT/tests/embedding-model.sql"
+ok "利用可能なローカルモデルだけが索引・検索対象"
 
 n=$(psql -tAc "SELECT has_table_privilege('systivra_scheduler','core.job','INSERT');")
 [ "$n" = "t" ] && ok "scheduler は子ジョブを投入できる" || no "scheduler が core.job に INSERT できない"

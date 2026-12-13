@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use app::{ChunkDraft, EvidenceDraft, NodeDraft};
 
-use crate::office::{open, Node, OfficeError};
+use crate::office::{open_owned, Control, Node, OfficeError};
 
 const CHUNK_TOKENS: i32 = 800;
 const TABLE_ROWS: usize = 20;
@@ -86,10 +86,35 @@ pub fn read(
     object_key: &str,
     bytes: &[u8],
 ) -> Result<DocxIngest, DocxError> {
-    let package = open(bytes).map_err(DocxError::from)?;
+    // Compatibility for direct callers. Worker staging never needs a vector:
+    // the project model is resolved only inside the publication transaction.
+    let mut result = read_controlled(
+        project_id,
+        document_id,
+        revision_id,
+        object_key,
+        bytes.to_vec(),
+        Control::default(),
+    )?;
+    for chunk in result.pages.iter_mut().flat_map(|page| &mut page.chunks) {
+        chunk.embedding = engine_rag::embed(&chunk.text);
+    }
+    Ok(result)
+}
+
+pub(crate) fn read_controlled(
+    project_id: Uuid,
+    document_id: Uuid,
+    revision_id: Uuid,
+    object_key: &str,
+    bytes: Vec<u8>,
+    control: Control,
+) -> Result<DocxIngest, DocxError> {
+    let package = open_owned(bytes, control.clone())?;
     let root = package.xml("word/document.xml").map_err(DocxError::from)?;
     let body = root.descendants("body").next().ok_or(DocxError::Empty)?;
-    let sections = collect_sections(body);
+    let sections = collect_sections(body, &control)?;
+    drop(root);
     if sections.is_empty() {
         return Err(DocxError::Empty);
     }
@@ -102,6 +127,7 @@ pub fn read(
     let mut chunk_ordinal = 0i32;
 
     for (section_index, section) in sections.iter().enumerate() {
+        control.check()?;
         let page_index = (section_index + 1) as i32;
         let label = if section.heading_path.is_empty() {
             "(body)".to_string()
@@ -180,7 +206,8 @@ pub fn read(
         nodes[first_block..].sort_by_key(|node| node.ordinal);
         let mut chunks = Vec::new();
         let mut evidence = Vec::new();
-        for (text, locator, chunk_type, original) in render_section(section) {
+        for (text, locator, chunk_type, original) in render_section(section, &control)? {
+            control.check()?;
             let (draft, item) = drafts_for_chunk(
                 project_id,
                 document_id,
@@ -211,7 +238,7 @@ pub fn read(
     Ok(ingest)
 }
 
-fn collect_sections(body: &Node) -> Vec<DocxSection> {
+fn collect_sections(body: &Node, control: &Control) -> Result<Vec<DocxSection>, OfficeError> {
     let mut sections: Vec<DocxSection> = Vec::new();
     let mut current: Option<usize> = None;
     let mut stack: Vec<(u8, usize)> = Vec::new();
@@ -221,6 +248,7 @@ fn collect_sections(body: &Node) -> Vec<DocxSection> {
     let mut blocks = Vec::new();
     collect_blocks(body, &mut blocks);
     for child in blocks {
+        control.check()?;
         match child.name.as_str() {
             "p" => {
                 let text = paragraph_text(child);
@@ -299,7 +327,7 @@ fn collect_sections(body: &Node) -> Vec<DocxSection> {
         }
     }
 
-    sections
+    Ok(sections)
 }
 
 // Only traverse block containers. Table paragraphs belong to the table, not
@@ -433,7 +461,9 @@ fn collect_tables(
     }
 }
 
-fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, String, String)> {
+type Rendered = (String, serde_json::Value, String, String);
+
+fn render_section(section: &DocxSection, control: &Control) -> Result<Vec<Rendered>, OfficeError> {
     let mut out = Vec::new();
     let prefix = if section.heading_path.is_empty() {
         "【本文】".to_string()
@@ -448,9 +478,11 @@ fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, Stri
             &section.paragraphs[start..table.after_paragraphs],
             &prefix,
             &section.heading_path,
-        ));
+            control,
+        )?);
         start = table.after_paragraphs;
         for (group, rows) in table.rows.chunks(TABLE_ROWS).enumerate() {
+            control.check()?;
             let start = group * TABLE_ROWS;
             if rows.iter().flatten().all(String::is_empty) {
                 continue;
@@ -485,21 +517,25 @@ fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, Stri
         &section.paragraphs[start..],
         &prefix,
         &section.heading_path,
-    ));
-    out
+        control,
+    )?);
+    Ok(out)
 }
 
 fn render_paragraphs(
     paragraphs: &[(usize, String)],
     prefix: &str,
     path: &[String],
-) -> Vec<(String, serde_json::Value, String, String)> {
+    control: &Control,
+) -> Result<Vec<Rendered>, OfficeError> {
     let mut out = Vec::new();
     let mut start = 0;
     while start < paragraphs.len() {
+        control.check()?;
         let mut end = start;
         let mut original = paragraphs[start].1.clone();
         while let Some((_, text)) = paragraphs.get(end + 1) {
+            control.check()?;
             let candidate = format!("{original}\n\n{text}");
             if engine_rag::tokenize(&format!("{prefix}\n{candidate}")).len() as i32 > CHUNK_TOKENS {
                 break;
@@ -520,7 +556,7 @@ fn render_paragraphs(
         ));
         start = end + 1;
     }
-    out
+    Ok(out)
 }
 
 fn section_node_id(revision_id: Uuid, section_index: usize) -> Uuid {
@@ -582,7 +618,7 @@ fn drafts_for_chunk(
             "tokenizer_version": engine_rag::TOKENIZER_VERSION,
             "filename": object_key,
         }),
-        embedding: engine_rag::embed(text),
+        embedding: vec![],
     };
     let evidence = EvidenceDraft {
         id: Uuid::new_v5(&project_id, format!("evidence:{chunk_id}").as_bytes()),
@@ -645,14 +681,26 @@ mod tests {
             <tbl><tr><tc><p><r><t>記録</t></r></p></tc></tr></tbl></sdtContent></sdt>
             <p><r><t>終了条件</t></r></p></body></document>"#;
         let root = crate::office::parse_tree(xml.as_bytes()).unwrap();
-        let sections = collect_sections(root.descendants("body").next().unwrap());
-        let pieces = render_section(&sections[0]);
+        let sections = collect_sections(
+            root.descendants("body").next().unwrap(),
+            &Control::default(),
+        )
+        .unwrap();
+        let pieces = render_section(&sections[0], &Control::default()).unwrap();
         assert_eq!(pieces.len(), 3);
         assert_eq!(pieces[0].3, "開始条件\n\n承認済み");
         assert_eq!(pieces[0].1["paragraph_end"], 2);
         assert_eq!(pieces[1].3, "記録");
         assert_eq!(pieces[2].3, "終了条件");
         assert_eq!(pieces[2].1["paragraph"], 3);
+        let control = Control::default();
+        control
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            render_section(&sections[0], &control),
+            Err(OfficeError::Cancelled)
+        ));
     }
 
     #[test]
@@ -670,10 +718,14 @@ mod tests {
         }
         xml.push_str("</tbl></body>");
         let root = crate::office::parse_tree(xml.as_bytes()).unwrap();
-        let sections = collect_sections(root.descendants("body").next().unwrap());
+        let sections = collect_sections(
+            root.descendants("body").next().unwrap(),
+            &Control::default(),
+        )
+        .unwrap();
         assert_eq!(sections.len(), 1);
         assert_eq!(sections[0].level, 9);
-        let pieces = render_section(&sections[0]);
+        let pieces = render_section(&sections[0], &Control::default()).unwrap();
         assert_eq!(pieces.len(), 4);
         assert_eq!(pieces[0].3, "本文");
         assert_eq!(pieces[1].3.lines().next(), Some("先頭\t中央\t末尾"));

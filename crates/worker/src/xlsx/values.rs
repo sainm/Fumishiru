@@ -86,6 +86,21 @@ impl SheetCells {
         self.cells.get(&(row, col))
     }
 
+    /// Restrict the scan to existing cells, not the rectangle of a sparse sheet.
+    pub(super) fn has_body(
+        &self,
+        first_row: u32,
+        last_row: u32,
+        first_col: u32,
+        last_col: u32,
+    ) -> bool {
+        self.cells
+            .range((first_row, first_col)..=(last_row, last_col))
+            .any(|(&(_, col), cell)| {
+                (first_col..=last_col).contains(&col) && display_value(&cell.value).is_some()
+            })
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Cell> {
         self.cells.values()
     }

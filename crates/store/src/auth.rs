@@ -12,12 +12,14 @@ use uuid::Uuid;
 
 use crate::pool::{Store, StoreError, Tx};
 
-/// IdP と紐付くセッション情報。パスワードセッションは全て `None`。
+/// IdP と紐付くセッション情報。パスワードセッションでは IdP 関連項目は `None`。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SessionIdentity<'a> {
     pub provider: Option<&'a str>,
     pub subject: Option<&'a str>,
     pub idp_sid: Option<&'a str>,
+    /// ローカル認証で照合した時点の利用者版。発行直前のリセットを検知する。
+    pub password_version: Option<i64>,
 }
 
 /// セッション発行の入力。
@@ -51,6 +53,7 @@ pub struct UserRow {
     /// argon2id のハッシュ。SSO のみのユーザーは `None`。
     pub password_hash: Option<String>,
     pub is_active: bool,
+    pub version: i64,
 }
 
 /// PAT（不透明トークン）。生の値は保存しない。`sha256` の結果だけを持つ。
@@ -91,7 +94,7 @@ impl Store {
         login_id: &str,
     ) -> Result<Option<UserRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, login_id, display_name, password_hash, is_active
+            "SELECT id, login_id, display_name, password_hash, is_active, scim_version
                FROM core.app_user
               WHERE login_id = $1 AND scim_deleted_at IS NULL",
         )
@@ -105,6 +108,7 @@ impl Store {
             display_name: r.get("display_name"),
             password_hash: r.get("password_hash"),
             is_active: r.get("is_active"),
+            version: r.get("scim_version"),
         }))
     }
 
@@ -115,7 +119,7 @@ impl Store {
         id: UserId,
     ) -> Result<Option<UserRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, login_id, display_name, password_hash, is_active
+            "SELECT id, login_id, display_name, password_hash, is_active, scim_version
                FROM core.app_user
               WHERE id = $1 AND scim_deleted_at IS NULL",
         )
@@ -129,6 +133,7 @@ impl Store {
             display_name: r.get("display_name"),
             password_hash: r.get("password_hash"),
             is_active: r.get("is_active"),
+            version: r.get("scim_version"),
         }))
     }
 
@@ -137,12 +142,19 @@ impl Store {
         &self,
         tx: &mut Tx<'_>,
         session: &NewSession<'_>,
-    ) -> Result<(), StoreError> {
-        // アカウント停止と発行の順序を確定する。
-        sqlx::query("SELECT id FROM core.app_user WHERE id = $1 AND is_active FOR SHARE")
-            .bind(session.user.0)
-            .fetch_one(&mut **tx)
-            .await?;
+    ) -> Result<bool, StoreError> {
+        // パスワード照合後に管理者が再設定した場合も、古い認証では発行しない。
+        let locked = sqlx::query(
+            "SELECT id FROM core.app_user WHERE id = $1 AND is_active
+               AND ($2::bigint IS NULL OR scim_version = $2) FOR SHARE",
+        )
+        .bind(session.user.0)
+        .bind(session.identity.password_version)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if locked.is_none() {
+            return Ok(false);
+        }
         sqlx::query(
             "INSERT INTO core.session
                (id, user_id, expires_at, ip_hash, user_agent, provider, subject, idp_sid)
@@ -158,7 +170,7 @@ impl Store {
         .bind(session.identity.idp_sid)
         .execute(&mut **tx)
         .await?;
-        Ok(())
+        Ok(true)
     }
 
     /// セッションが失効・期限切れでなく、本人のものかを 1 クエリで見る。
@@ -363,6 +375,25 @@ impl Store {
         Ok(result)
     }
 
+    /// 署名検証済みの exp と許容時刻差を越えて保持する。生の jti は永続化しない。
+    pub async fn reserve_oidc_logout(
+        &self,
+        tx: &mut Tx<'_>,
+        digest: &[u8],
+        exp: i64,
+    ) -> Result<bool, StoreError> {
+        let inserted = sqlx::query(
+            "INSERT INTO core.oidc_logout_receipt(event_digest,valid_until)
+             VALUES($1,to_timestamp($2::bigint) + interval '1 day')
+             ON CONFLICT(event_digest) DO NOTHING",
+        )
+        .bind(digest)
+        .bind(exp)
+        .execute(&mut **tx)
+        .await?;
+        Ok(inserted.rows_affected() == 1)
+    }
+
     /// 期限切れ・失効済みのセッションを掃除する。
     pub async fn cleanup_sessions(
         &self,
@@ -378,6 +409,9 @@ impl Store {
         .bind(older_than_days)
         .execute(&mut **tx)
         .await?;
+        sqlx::query("DELETE FROM core.oidc_logout_receipt WHERE valid_until < now()")
+            .execute(&mut **tx)
+            .await?;
         Ok(result.rows_affected())
     }
 
@@ -392,7 +426,7 @@ impl Store {
         subject: &str,
     ) -> Result<Option<UserRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT u.id, u.login_id, u.display_name, u.password_hash, u.is_active
+            "SELECT u.id, u.login_id, u.display_name, u.password_hash, u.is_active, u.scim_version
                FROM core.external_identity i
                JOIN core.app_user u ON u.id = i.user_id
               WHERE i.provider = $1 AND i.subject = $2",
@@ -408,6 +442,7 @@ impl Store {
             display_name: r.get("display_name"),
             password_hash: r.get("password_hash"),
             is_active: r.get("is_active"),
+            version: r.get("scim_version"),
         }))
     }
 

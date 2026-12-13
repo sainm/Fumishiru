@@ -28,6 +28,8 @@ pub fn router() -> Router<ApiState> {
 pub struct RunListQuery {
     #[serde(default = "default_limit")]
     pub limit: i64,
+    /// mine（既定）: 本人の検索のみ。project: 監査権限が必要。閲覧を記録する。
+    pub scope: Option<String>,
 }
 
 fn default_limit() -> i64 {
@@ -67,6 +69,7 @@ pub(crate) async fn retrieval_query(
     params(("pid" = uuid::Uuid, Path, description = "Project ID"), RunListQuery),
     responses(
         (status = 200, body = RetrievalRunListResponse),
+        (status = 400, body = contracts::Problem),
         (status = 403, body = contracts::Problem)
     )
 )]
@@ -78,9 +81,25 @@ pub(crate) async fn list_runs(
     Extension(auth): Extension<Authenticated>,
     Query(query): Query<RunListQuery>,
 ) -> Result<Json<RetrievalRunListResponse>, ApiError> {
+    let project_audit = match query.scope.as_deref().unwrap_or("mine") {
+        "mine" => false,
+        "project" => true,
+        _ => {
+            return Err(
+                ApiError::new(contracts::ErrorCode::ValidationSchema, &trace)
+                    .detail("scope は mine または project です"),
+            )
+        }
+    };
     let response = state
         .app
-        .retrieval_runs(&auth, scope.project, query.limit)
+        .retrieval_runs(
+            &auth,
+            scope.project,
+            query.limit,
+            project_audit,
+            trace.as_str(),
+        )
         .await
         .map_err(|error| ApiError::from_app(error, &trace))?;
     Ok(Json(response))

@@ -219,18 +219,18 @@ impl App {
             degraded.push(format!("extraction_unknown:{unknown_versions}"));
         }
         let model = if mode != contracts::SearchMode::Lexical && parsed_versions > 0 {
-            let (active_id, _, active_revision) =
-                self.store().active_embedding_model(tx, project.0).await?;
+            let active = self.store().search_embedding_model(tx, project.0).await?;
+            let active_id = active.as_ref().map(|model| model.0);
             let candidate = if let Some(revision) = filter.revision_id {
                 self.store()
                     .complete_revision_model(tx, project.0, revision, active_id)
                     .await?
             } else {
-                Some((active_id, active_revision))
+                active.map(|(id, _, revision)| (id, revision))
             };
             match &candidate {
                 None => degraded.push("index_unavailable".to_string()),
-                Some((id, _)) if *id != active_id => {
+                Some((id, _)) if Some(*id) != active_id => {
                     degraded.push(format!("historical_model:{id}"))
                 }
                 _ => {}
@@ -456,6 +456,7 @@ impl App {
         &self,
         auth: &Authenticated,
         chunk_id: ChunkId,
+        pinned: Option<(DocumentId, RevisionId)>,
     ) -> Result<ChunkResponse, AppError> {
         let (project, role) = self
             .scope_for_resource(auth.user_id, "chunk", chunk_id.0)
@@ -463,20 +464,27 @@ impl App {
         if !Permission::DocumentIngest.access_for(role).can_read() {
             return Err(AppError::NotFound(ErrorCode::NotFoundChunk));
         }
-        let mut tx = self.store().begin_scoped(project).await?;
+        let mut tx = self.store().begin_retrieval_snapshot(project).await?;
         let chunk = self
             .store()
-            .find_chunk(&mut tx, project.0, chunk_id.0)
+            .find_chunk(
+                &mut tx,
+                project.0,
+                chunk_id.0,
+                pinned.map(|(doc, rev)| (doc.0, rev.0)),
+            )
             .await?
             .ok_or(AppError::NotFound(ErrorCode::NotFoundChunk))?;
         let (prev, next) = self
             .store()
-            .neighbor_chunks(&mut tx, chunk.revision_id, chunk.ordinal)
+            .neighbor_chunks(&mut tx, project.0, &chunk)
             .await?;
         store::commit(tx).await?;
 
         Ok(ChunkResponse {
             chunk_id: ChunkId(chunk.id),
+            document_id: DocumentId(chunk.document_id),
+            revision_id: RevisionId(chunk.revision_id),
             chunk_type: chunk.chunk_type,
             text: chunk.text,
             locator: chunk.locator,

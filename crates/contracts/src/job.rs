@@ -126,7 +126,19 @@ pub struct IdempotentJob {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BulkCounts {
+    pub parsed: i64,
+    pub failed: i64,
+    pub processing: i64,
+    pub skipped: i64,
+    pub unprocessed: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct JobHistoryEntry {
+    pub unresolved: bool,
+    /// Registration decisions plus the latest linked parse result across all lines.
+    pub bulk_counts: Option<BulkCounts>,
     #[serde(flatten)]
     pub job: JobResponse,
     pub created_at: DateTime<Utc>,
@@ -143,6 +155,8 @@ pub struct JobHistoryEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct JobHistory {
+    /// All matching actionable jobs, not just the visible page.
+    pub unresolved_count: i64,
     pub items: Vec<JobHistoryEntry>,
     pub next_cursor: Option<uuid::Uuid>,
 }

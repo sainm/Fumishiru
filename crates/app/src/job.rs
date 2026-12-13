@@ -550,6 +550,8 @@ impl App {
         project: ProjectId,
         cursor: Option<Uuid>,
         limit: i64,
+        unresolved: bool,
+        revision_id: Option<Uuid>,
     ) -> Result<contracts::JobHistory, AppError> {
         let missing = || AppError::NotFound(ErrorCode::NotFoundJob);
         let role = self
@@ -561,7 +563,10 @@ impl App {
         }
         let limit = limit.clamp(1, 100);
         let mut tx = self.store().begin_scoped(project).await?;
-        let rows = self.store().job_history(&mut tx, cursor, limit + 1).await?;
+        let (unresolved_count, rows) = self
+            .store()
+            .job_history(&mut tx, cursor, limit + 1, unresolved, revision_id)
+            .await?;
         store::commit(tx).await?;
         let next_cursor = if rows.len() > limit as usize {
             Some(rows[limit as usize - 1].job.id)
@@ -586,6 +591,8 @@ impl App {
                     None
                 };
                 contracts::JobHistoryEntry {
+                    unresolved: row.unresolved,
+                    bulk_counts: row.bulk_counts,
                     job: response,
                     created_at: job.created_at,
                     finished_at: job.finished_at,
@@ -600,7 +607,11 @@ impl App {
                 }
             })
             .collect();
-        Ok(contracts::JobHistory { items, next_cursor })
+        Ok(contracts::JobHistory {
+            items,
+            next_cursor,
+            unresolved_count,
+        })
     }
 
     pub async fn import_lines(

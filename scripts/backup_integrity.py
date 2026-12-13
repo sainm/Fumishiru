@@ -208,7 +208,7 @@ class Snapshot:
         # adoption decisions: only migrate-catchup with an operator can do that.
         def columns(relation, *names):
             return " AND ".join(
-                f"EXISTS (SELECT FROM pg_attribute WHERE attrelid='{relation}'::regclass "
+                f"EXISTS (SELECT FROM pg_attribute WHERE attrelid=to_regclass('{relation}') "
                 f"AND attname='{name}' AND NOT attisdropped)" for name in names
             )
         markers = [
@@ -230,6 +230,10 @@ class Snapshot:
             ("048", "true", ("corpus.ingest_receipt",)),
             ("050", columns("core.app_user", "scim_deleted_at"), ()),
             ("051", columns("corpus.document", "updated_at"), ()),
+            ("052", columns("core.oidc_logout_receipt", "event_digest", "valid_until", "accepted_at"),
+             ("core.oidc_logout_receipt",)),
+            ("053", columns("graph_meta.projection_state", "unprojected_generation", "rebuilt_generation"),
+             ("corpus.eligible_embedding_model",)),
         ]
         ledger = []
         if self.scalar("SELECT to_regclass('core.schema_migration') IS NOT NULL") == "t":
@@ -248,7 +252,7 @@ class Snapshot:
             else:
                 require(not gap and all(present), f"incomplete schema at {number}")
                 baseline = number
-                if number != "040":  # derived views, not stored rows
+                if number not in ("040", "053"):  # derived views, not stored rows
                     tables.extend(names)
         require(baseline is not None, "unsupported schema before 031")
         return tables, {"verified_through": baseline, "migrations": ledger}

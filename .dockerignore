@@ -1,0 +1,24 @@
+# Send only the source trees used by the two Dockerfiles to the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!crates/**
+!deployment
+deployment/**
+!deployment/docker
+deployment/docker/**
+!deployment/docker/check-originals.sh
+!apps
+apps/**
+!apps/web
+!apps/web/**
+**/node_modules
+**/target
+**/dist
+**/.git
+**/.env*
+**/*.pem
+**/*.key
+**/test-results
+**/playwright-report

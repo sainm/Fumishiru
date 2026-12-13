@@ -80,6 +80,7 @@ def verify(work, env):
     issuer = f"http://localhost:{idp_port}"
     env.update(
         PORT=str(api_port), PUBLIC_BASE_URL=api, SESSION_SECRET=secrets.token_urlsafe(32),
+        AUTH_RATE_LIMIT_CAPACITY="40",
         OIDC_ISSUER=issuer, OIDC_CLIENT_ID="systivra-eval", OIDC_CLIENT_SECRET=secret,
         OIDC_ROLE_MODE="directory", MOCK_IDP_GROUP_ID=str(uuid4()), SESSION_COOKIE_SECURE="false", SESSION_IDLE_MINUTES="1",
         SCIM_BEARER_TOKEN=token, FUMISHIRU_DATA_DIR=str(work / "store"),
@@ -93,8 +94,12 @@ def verify(work, env):
         headers = {"Content-Type": "application/json"}
         if path.startswith("/scim/"):
             headers["Authorization"] = "Bearer " + token
+        data = json.dumps(body).encode() if body is not None else None
+        if path == "/api/v1/auth/oidc/backchannel-logout":
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            data = urllib.parse.urlencode(body).encode()
         req = urllib.request.Request(api + path if path.startswith("/") else path,
-                                     data=json.dumps(body).encode() if body is not None else None,
+                                     data=data,
                                      headers=headers, method=method)
         try:
             response = client.open(req, timeout=8)
@@ -210,14 +215,35 @@ def verify(work, env):
         assert all(m["user_id"] != first_id for m in members)
         for m in members:
             if m["role_source"] == "SCIM":
-                request(members_path + "/" + m["user_id"], 204,
-                        {"role": m["role"], "preserve_role": True}, "PATCH")
+                path = members_path + "/" + m["user_id"]
+                change = {"role": m["role"], "expected_role": m["role"],
+                          "expected_role_source": "SCIM", "preserve_role": True}
+                request(path, 400, {"role": m["role"]}, "PATCH")
+                request(path, 204, change, "PATCH")
+                # A second administrator still has the original source on screen.
+                assert request(path, 409, change, "PATCH")["code"] == "CONFLICT_MEMBER_CHANGED"
         updated = request(members_path)["members"]
         assert all(m["role_source"] == "MANUAL" for m in updated)
         assert [(m["user_id"], m["role"]) for m in members] == [(m["user_id"], m["role"]) for m in updated]
         assert sql(f"SELECT count(*) FROM core.audit_log WHERE action='project.member.role_changed' AND project_id='{project_id}'") == str(len(members))
+        member = next(m for m in updated if m["role"] == "ARCHITECT")
+        change = {"role": "TESTER", "expected_role": "ARCHITECT", "expected_role_source": "MANUAL"}
+        path = members_path + "/" + member["user_id"]
+        request(path, 204, change, "PATCH")
+        assert request(path, 409, change, "PATCH")["code"] == "CONFLICT_MEMBER_CHANGED"
+        request(path, 204, {**change, "role": "ARCHITECT", "expected_role": "TESTER"}, "PATCH")
+        history = f"/api/v1/projects/{project_id}/retrieval-runs"
+        sql("""INSERT INTO corpus.retrieval_run
+            (id,project_id,query,strategy,request,response_stats,latency_ms,created_by)
+            SELECT gen_random_uuid(),p.id,concat('sample-',r.login),'auto','{}','{}',1,u.id
+            FROM core.project p CROSS JOIN (VALUES ('reader-3'),('reader-2'),('legacy')) AS r(login)
+            LEFT JOIN core.app_user u ON u.login_id=r.login WHERE p.code='A'""")
+        assert [r["query"] for r in request(history)["items"]] == ["sample-reader-3"]
+        assert len(request(history + "?scope=project")["items"]) == 3
+        assert sql("""SELECT count(*) FROM core.audit_log WHERE action='knowledge.retrieval_history.read'
+                      AND detail->>'returned'='3' AND detail::text NOT LIKE '%sample-%'""") == "1"
         request("/api/v1/auth/logout", 204, method="POST")
-        print("PG16 + mock OIDC: owner preserved all roles including the last active Owner during manual migration OK")
+        print("PG16 + mock OIDC: last Owner preserved; stale source/role rejected; own and audited history OK")
     sql("""INSERT INTO core.project(workspace_id,code,name,source_kind) SELECT id,'B','B','DIR' FROM core.workspace;
            INSERT INTO core.project_member(project_id,user_id,role,role_source)
            SELECT p.id,u.id,'VIEWER','MANUAL' FROM core.project p,core.app_user u
@@ -240,6 +266,73 @@ def verify(work, env):
         assert sql("SELECT count(*) FROM core.audit_log WHERE action IN ('auth.logout','auth.session.revoked','auth.session.others_revoked') AND detail->>'revoked'='1' AND trace_id IS NOT NULL") == "5"
         assert sql("SELECT count(*) FROM core.audit_log a CROSS JOIN core.session s WHERE a.action LIKE 'auth.%' AND a.detail::text LIKE '%'||s.id::text||'%'") == "0"
         print("PG16 + mock OIDC: manual two-project login, per-session, other sessions, logout and account-only audit OK")
+
+        # Test-only failure between receipt and revocation. Never install in an existing DB.
+        assert login() == original
+        notification = request(issuer + "/logout-token", 200, {}, "POST")
+        callback = "/api/v1/auth/oidc/backchannel-logout"
+        sql("""CREATE FUNCTION core.iam_test_pause() RETURNS trigger LANGUAGE plpgsql
+               AS $$ BEGIN RAISE EXCEPTION 'disposable fixture'; END $$;
+               CREATE TRIGGER iam_test_pause BEFORE UPDATE OF revoked_at ON core.session
+                  FOR EACH ROW EXECUTE FUNCTION core.iam_test_pause()""")
+        assert request(callback, 503, notification, "POST")["code"] == "AUTH_LOGOUT_UNAVAILABLE"
+        assert sql("SELECT count(*) FROM core.oidc_logout_receipt") == "0"
+        assert sql("SELECT count(*) FROM core.session WHERE revoked_at IS NULL") == "1"
+        sql("DROP TRIGGER iam_test_pause ON core.session; DROP FUNCTION core.iam_test_pause()")
+        request(callback, 200, notification, "POST")
+        assert sql("SELECT count(*) FROM core.oidc_logout_receipt") == "1"
+        assert sql("SELECT count(*) FROM core.session WHERE revoked_at IS NULL") == "0"
+    with services(mode="manual"):
+        request(callback, 400, notification, "POST")
+        assert sql("SELECT count(*) FROM core.audit_log WHERE action='auth.sso.logout'") == "1"
+        print("PG16 + mock OIDC: notification rollback, retry and persisted receipt across restart OK")
+
+        # Local CLI isolated from directory-linked identities. Passwords are ephemeral and stdin-only.
+        cli_env = {**common, **{k: v for k, v in env.items() if k.startswith("PG")},
+                   **{k: v for k, v in os.environ.items() if k.startswith(("CARGO_", "RUSTUP_", "LINDERA_"))}}
+
+        def manage(action, project="A", *, login_id="local-user", password=None, ok=True):
+            result = subprocess.run(
+                ["scripts/manage-local-user.sh", "--database", action, login_id, "IAM", project],
+                input=(password or "") + "\n", env=cli_env, capture_output=True, text=True, cwd=ROOT,
+            )
+            assert (result.returncode == 0) == ok, (action, result.returncode)
+            assert not password or password not in result.stdout + result.stderr
+            if ok:
+                assert "trace_id=" in result.stdout
+
+        login_path = "/api/v1/auth/login"
+        pwd = secrets.token_urlsafe(32)
+        manage("create", password=pwd)
+        manage("add", "B")
+        manage("reset", password=secrets.token_urlsafe(32), ok=False)
+        manage("remove", "B")
+        manage("remove", ok=False)
+        manage("deactivate", login_id="reader-2", ok=False)
+        account = request(login_path, 200, {"login_id": "local-user", "password": pwd}, "POST")
+        assert [m["role"] for m in account["memberships"]] == ["VIEWER"]
+        assert request(history)["items"] == []
+        request(history + "?scope=project", 403)
+        uid = account["user_id"]
+        sql(f"""INSERT INTO core.api_token(user_id,token_hash,name)
+            VALUES ('{uid}',decode(replace(gen_random_uuid()::text,'-',''),'hex'),'fixture')""")
+        pwd = secrets.token_urlsafe(32)
+        manage("reset", password=pwd)
+        assert sql(f"SELECT count(*) FROM core.api_token WHERE user_id='{uid}' AND revoked_at IS NULL") == "0"
+        assert sql(f"SELECT count(*) FROM core.session WHERE user_id='{uid}' AND revoked_at IS NULL") == "0"
+        request(login_path, 200, {"login_id": "local-user", "password": pwd}, "POST")
+        manage("deactivate")
+        assert sql(f"SELECT count(*) FROM core.session WHERE user_id='{uid}' AND revoked_at IS NULL") == "0"
+        assert sql(f"SELECT NOT is_active AND password_hash IS NULL FROM core.app_user WHERE id='{uid}'") == "t"
+        assert sql(f"""SELECT count(*) FROM core.audit_log WHERE target_id='{uid}' AND action LIKE 'local_user.%'
+            AND actor_id='db:postgres' AND detail::text NOT LIKE '%argon2%' AND trace_id IS NOT NULL""") == "5"
+        assert sql("SELECT count(*) FROM core.audit_log WHERE action='knowledge.retrieval_history.read'") == "1"
+        manage("create", project="B", login_id="sole-owner", password=secrets.token_urlsafe(32))
+        sql("""UPDATE core.project_member SET role='OWNER'
+               WHERE user_id=(SELECT id FROM core.app_user WHERE login_id='sole-owner')""")
+        manage("deactivate", project="B", login_id="sole-owner", ok=False)
+        assert sql("SELECT is_active FROM core.app_user WHERE login_id='sole-owner'") == "t"
+        print("PG16: audited onboarding, membership scope, private history, reset, last Owner and retirement OK")
 
 
 def main():

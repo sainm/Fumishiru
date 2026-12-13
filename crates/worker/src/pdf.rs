@@ -1,3 +1,4 @@
+use crate::office::Control;
 use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
@@ -10,15 +11,23 @@ pub enum PdfError {
 
 pub fn extract_pages(path: &Path) -> Result<Vec<String>, PdfError> {
     let doc = pdf_extract::Document::load(path).map_err(|e| PdfError::Read(e.to_string()))?;
-    extract_document(doc)
+    extract_document(doc, &Control::default())
 }
 
 pub fn extract_bytes(bytes: &[u8]) -> Result<Vec<String>, PdfError> {
-    let doc = pdf_extract::Document::load_mem(bytes).map_err(|e| PdfError::Read(e.to_string()))?;
-    extract_document(doc)
+    extract_controlled(bytes, &Control::default())
 }
 
-fn extract_document(mut doc: pdf_extract::Document) -> Result<Vec<String>, PdfError> {
+pub(crate) fn extract_controlled(bytes: &[u8], control: &Control) -> Result<Vec<String>, PdfError> {
+    control.check().map_err(|e| PdfError::Read(e.to_string()))?;
+    let doc = pdf_extract::Document::load_mem(bytes).map_err(|e| PdfError::Read(e.to_string()))?;
+    extract_document(doc, control)
+}
+
+fn extract_document(
+    mut doc: pdf_extract::Document,
+    control: &Control,
+) -> Result<Vec<String>, PdfError> {
     if doc.is_encrypted() {
         doc.decrypt("").map_err(|e| PdfError::Read(e.to_string()))?;
     }
@@ -26,6 +35,7 @@ fn extract_document(mut doc: pdf_extract::Document) -> Result<Vec<String>, PdfEr
     // the valid prefix only. Require each page from the document's page tree.
     let mut pages = Vec::new();
     for page in doc.get_pages().keys().copied() {
+        control.check().map_err(|e| PdfError::Read(e.to_string()))?;
         let mut text = String::new();
         pdf_extract::output_doc_page(
             &doc,
@@ -33,29 +43,25 @@ fn extract_document(mut doc: pdf_extract::Document) -> Result<Vec<String>, PdfEr
             page,
         )
         .map_err(|e| PdfError::Read(format!("ページ {page}: {e}")))?;
-        pages.push(text);
-    }
-    let pages: Vec<String> = pages
-        .into_iter()
-        .map(|page| {
-            let page = engine_rag::normalize_nfc(&page);
-            let page: String = page
-                .chars()
-                .map(|c| match c {
-                    '\u{c}' => '\n',
-                    '\n' | '\t' => c,
-                    c if c.is_control() => ' ',
-                    c => c,
-                })
-                .collect();
-            page.lines()
+        control.check().map_err(|e| PdfError::Read(e.to_string()))?;
+        let text: String = engine_rag::normalize_nfc(&text)
+            .chars()
+            .map(|c| match c {
+                '\u{c}' => '\n',
+                '\n' | '\t' => c,
+                c if c.is_control() => ' ',
+                c => c,
+            })
+            .collect();
+        pages.push(
+            text.lines()
                 .map(str::trim_end)
                 .collect::<Vec<_>>()
                 .join("\n")
                 .trim()
-                .to_string()
-        })
-        .collect();
+                .to_string(),
+        );
+    }
     if pages.is_empty() {
         return Err(PdfError::Empty);
     }
@@ -65,6 +71,22 @@ fn extract_document(mut doc: pdf_extract::Document) -> Result<Vec<String>, PdfEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_and_deadline_are_checked_before_pdf_decoding() {
+        let control = Control::default();
+        control
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = extract_controlled(&[], &control).unwrap_err();
+        assert!(err.to_string().contains("中止"));
+        let expired = Control {
+            deadline: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+        let err = extract_controlled(&[], &expired).unwrap_err();
+        assert!(err.to_string().contains("超過"));
+    }
 
     #[test]
     fn empty_pdf_is_rejected() {

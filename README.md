@@ -19,6 +19,7 @@
 
 開発用 Compose は **PostgreSQL 16 + pgvector + pg_trgm**、API、worker、Web を起動します。
 認証設定が開発専用のため、本番公開には使用しないでください。
+社内運用には [非公開 HTTPS・外部 PG16 の本番候補と受入手順](deployment/production/README.md) を使用してください。
 
 ```sh
 # 既存の .env と秘密値を上書きしない。
@@ -47,7 +48,7 @@ docker compose -f docker-compose.yml -f docker-compose.graph.yml up -d --build -
 ./scripts/doctor.sh --graph
 ```
 
-診断は読み取り専用です。Web、API、DB、worker のうち、どこで準備が止まったかを表示します。
+診断は読み取り専用です。API と worker の原本マウント、書込み権限、空き容量（既定 128 MiB）、現行版の原本（最新 3 件まで）のハッシュも確認します。全件の検証は復旧訓練で行います。Web、API、DB、worker のうち、どこで準備が止まったかを表示します。
 投影だけの障害なら PG の検索・原本参照は利用できます。既存の Neo4j 認証情報は変更しないでください。
 
 ## ローカル開発
@@ -84,6 +85,7 @@ API と worker に渡し、worker の `NEO4J_DISABLED=1` を省きます。
 ## 設計・運用・検証
 
 - [日本語設計書](docs/design/ja/00-全体設計.md)
+- [正式公開前の受入チェック](docs/operations/launch-acceptance-ja.md)
 - [文書の公開、版と根拠の扱い](docs/knowledge-publication-ja.md)
 - [一括取込・増分更新・再試行](docs/operations/bulk-import-ja.md)
 - [PostgreSQL 16 の新規・既存環境手順](deployment/postgres/README.md) / [Azure PG16](deployment/azure/README.md)

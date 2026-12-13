@@ -7,7 +7,7 @@ import {
 } from "../lib/api";
 import { DOC_TYPES, type DocType, type DocumentSummary, type JobResponse } from "../lib/types";
 import { useAsyncAction } from "../lib/useAsyncAction";
-import type { ImportTarget } from "./DocumentImportDialog";
+import { RevisionGuard, revisionGuard, type ImportTarget } from "./DocumentImportDialog";
 import { Modal, ErrorNotice, StatusBadge } from "./ui";
 import { CoverageNote } from "./Coverage";
 
@@ -39,6 +39,8 @@ interface Row {
   domain: string;
   source: string;
   target?: ImportTarget;
+  replacePending?: boolean;
+  reselect?: boolean;
   // Keep exactly the submitted payload on ambiguous network outcomes.
   submitted?: BrowserImportItem;
   receipt?: BrowserReceipt;
@@ -95,7 +97,9 @@ export function BrowserBatch({ projectId, files, documents, onClose, onChange }:
   const pending = accepted.filter((row) => !row.job || !terminal.has(row.job.status));
   const editable = (row: Row) => !busy && !row.receipt && !row.submitted;
   const valid = ready.length > 0 && ready.every((row) =>
-    !fileIssue(row.file) && !conflicts(rows, row) && (row.target || (row.title.trim() && row.docType)));
+    !fileIssue(row.file) && !conflicts(rows, row) && !row.reselect && (row.target
+      ? row.target.current_revision_id && (!row.target.pending_revision_id || row.replacePending)
+      : row.title.trim() && row.docType));
 
   function findTargets(next?: string) {
     const q = next ? applied ?? "" : query.trim();
@@ -123,6 +127,7 @@ export function BrowserBatch({ projectId, files, documents, onClose, onChange }:
       if (!mounted.current) return null;
       await putPdf(grant.upload_url, row.file, mime_type);
       const item: BrowserImportItem = {
+        ...revisionGuard(row.target),
         client_id: row.id, object_key: grant.object_key, mime_type,
         title: row.target?.title ?? row.title.trim(), doc_type: row.target?.doc_type ?? row.docType as DocType,
         business_domain: row.target ? row.target.business_domain : (row.domain.trim() || null),
@@ -159,6 +164,8 @@ export function BrowserBatch({ projectId, files, documents, onClose, onChange }:
               const issue = result.error;
               update(item.client_id, {
                 pending: false,
+                reselect: issue.code === "CONFLICT_REVISION_SUPERSEDED",
+                replacePending: false,
                 submitted: issue.status >= 400 && issue.status < 500 && issue.status !== 429 ? undefined : item,
                 error: new ApiError(issue.status, issue.code, issue.trace_id, issue.detail ?? undefined),
               });
@@ -275,8 +282,10 @@ export function BrowserBatch({ projectId, files, documents, onClose, onChange }:
           </> : !fileIssue(row.file) && <>
             <div className="batch-grid">
               <label className="field">{t("upload.target")}
-                <select className="select batch-target" value={row.target?.id ?? ""} disabled={!editable(row)}
-                  onChange={(e) => update(row.id, { target: choices.find((item) => item.id === e.target.value) })}>
+                <select className="select batch-target" value={row.reselect ? "stale" : row.target?.id ?? ""} disabled={!editable(row)}
+                  onChange={(e) => update(row.id, { target: choices.find((item) => item.id === e.target.value),
+                    reselect: false, replacePending: false, error: null })}>
+                  {row.reselect && <option disabled value="stale">{t("ux.findTarget")}</option>}
                   <option value="">{t("upload.new")}</option>
                   <optgroup label={t("upload.append")}>
                     {choices.map((target) => <option key={target.id} value={target.id}>
@@ -304,7 +313,8 @@ export function BrowserBatch({ projectId, files, documents, onClose, onChange }:
                   onChange={(e) => update(row.id, {source: e.target.value})} />
               </label>
             </div>
-            {row.target && <span className="muted">{t("upload.revisionHint")}</span>}
+            {row.target && !row.reselect && <RevisionGuard target={row.target} checked={!!row.replacePending}
+              disabled={!editable(row)} onChange={(checked) => update(row.id, { replacePending: checked })} />}
             {row.submitted && !busy && <span className="batch-warning">{t("batch.uncertain")}</span>}
           </>}
         </article>;

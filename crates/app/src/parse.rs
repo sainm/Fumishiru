@@ -66,6 +66,32 @@ pub struct ParsePage<'a> {
     pub chunks_done: i64,
 }
 
+/// An index heading or an Excel matched row is not evidence for the parent
+/// chunk. Apply the same non-blank and location rules as retrieval to all formats.
+fn has_usable_evidence(chunks: &[store::ChunkDraft], items: &[store::EvidenceDraft]) -> bool {
+    let mut pending = chunks
+        .iter()
+        .map(|c| (c.id, &c.locator))
+        .collect::<std::collections::HashMap<_, _>>();
+    if pending.len() != chunks.len() {
+        return false;
+    }
+    for item in items {
+        if item.quote.trim().is_empty()
+            || item.resolution != "RESOLVED"
+            || engine_rag::quote_hash(&item.quote) != item.quote_hash
+        {
+            return false;
+        }
+        if let Some(id) = item.chunk_id {
+            if pending.get(&id).copied() == Some(&item.locator) {
+                pending.remove(&id);
+            }
+        }
+    }
+    pending.is_empty()
+}
+
 impl ParseTarget {
     pub fn from_job(job: &store::JobRow) -> Result<Self, AppError> {
         if job.kind != "DOCUMENT_PARSE" {
@@ -309,6 +335,11 @@ impl App {
             {
                 return Err(AppError::Validation("解析ページの版が一致しません".into()));
             }
+            if !has_usable_evidence(&chunks, &items) {
+                return Err(AppError::Validation(
+                    "本文のある原文引用と検索範囲を照合できないため、公開しません".into(),
+                ));
+            }
             for chunk in &mut chunks {
                 chunk.embedding = engine_rag::embed_for_revision(&chunk.text, &model_revision);
             }
@@ -436,7 +467,7 @@ impl App {
                 .await?
         {
             status = JobStatus::Failed;
-            Some(("PARSE_IDENTITY_CHANGED","再解析で既存の位置が変わります。現行版は保持しています。原本を改訂版として登録し、関係の対応付けを確認してください"))
+            Some(("PARSE_IDENTITY_CHANGED","再解析で既存の位置または引用が変わります。現行版は保持しています。原本を改訂版として登録し、関係の対応付けを確認してください"))
         } else {
             failure
         };
@@ -615,6 +646,51 @@ pub async fn chunk_count(app: &App, target: &ParseTarget) -> Result<i64, AppErro
 #[cfg(test)]
 mod plan_tests {
     use super::*;
+
+    #[test]
+    fn publication_requires_matching_non_blank_source_not_just_a_search_heading() {
+        let id = Uuid::new_v4();
+        let locator = json!({"slide":1, "table":1});
+        let chunks = [store::ChunkDraft {
+            id,
+            project_id: Uuid::nil(),
+            document_id: Uuid::nil(),
+            revision_id: Uuid::nil(),
+            chunk_type: "TABLE".into(),
+            ordinal: 0,
+            text: "【見出し】".into(),
+            tokenized: "見出し".into(),
+            token_count: 1,
+            char_count: 5,
+            content_hash: vec![],
+            locator: locator.clone(),
+            node_path: vec![],
+            metadata: json!({}),
+            embedding: vec![],
+        }];
+        let mut source = store::EvidenceDraft {
+            id: Uuid::new_v4(),
+            project_id: Uuid::nil(),
+            document_id: Some(Uuid::nil()),
+            revision_id: Some(Uuid::nil()),
+            chunk_id: Some(id),
+            source_type: "PPTX_SLIDE_TEXT".into(),
+            locator,
+            quote: "\t　\n".into(),
+            quote_hash: engine_rag::quote_hash("\t　\n"),
+            resolution: "RESOLVED".into(),
+            confidence: 1.0,
+        };
+        assert!(has_usable_evidence(&[], &[])); // empty page within a mixed document
+        assert!(!has_usable_evidence(&chunks, &[]));
+        assert!(!has_usable_evidence(&chunks, std::slice::from_ref(&source)));
+        source.quote = "住所".into();
+        assert!(!has_usable_evidence(&chunks, std::slice::from_ref(&source)));
+        source.quote_hash = engine_rag::quote_hash(&source.quote);
+        assert!(has_usable_evidence(&chunks, std::slice::from_ref(&source)));
+        source.locator["slide"] = json!(2);
+        assert!(!has_usable_evidence(&chunks, &[source]));
+    }
 
     #[test]
     fn no_resume_or_publish_with_reordered_or_unversioned_pages() {

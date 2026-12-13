@@ -1,4 +1,4 @@
-# 本番用ではなく、開発と CI で「動くもの」を作るための最小イメージ。
+# API / worker 共通イメージ。開発用の設定とは別に本番候補の構成と実機受入が必要。
 # 依存のビルドを先に済ませるため、マニフェストだけ先にコピーする層を分けている。
 
 FROM rust:1-bookworm AS builder
@@ -49,10 +49,12 @@ COPY --from=builder /src/target/release/fumishiru-worker /usr/local/bin/fumishir
 
 COPY --from=builder /src/target/release/examples/hash_password /usr/local/bin/fumishiru-hash-password
 
+COPY --chmod=0755 deployment/docker/check-originals.sh /usr/local/bin/fumishiru-check-originals
+
 # Old compose/entrypoint overrides continue working during rollout.
 RUN ln -s fumishiru-api /usr/local/bin/systivra-api \
  && ln -s fumishiru-worker /usr/local/bin/systivra-worker \
- && mkdir -p /data && chmod 0777 /data
+ && install -d -m 0750 -o 10001 -g 10001 /data
 VOLUME /data
 
 USER 10001:10001

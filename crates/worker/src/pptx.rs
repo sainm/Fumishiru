@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use app::{ChunkDraft, EvidenceDraft, NodeDraft};
 
-use crate::office::{open, resolve_target, Node, OfficeError};
+use crate::office::{open_owned, resolve_target, Control, Node, OfficeError};
 
 const CHUNK_TOKENS: i32 = 800;
 const TABLE_ROWS: usize = 20;
@@ -59,7 +59,31 @@ pub fn read(
     object_key: &str,
     bytes: &[u8],
 ) -> Result<PptxIngest, PptxError> {
-    let package = open(bytes).map_err(PptxError::from)?;
+    // Compatibility for direct callers. Worker staging never needs a vector:
+    // the project model is resolved only inside the publication transaction.
+    let mut result = read_controlled(
+        project_id,
+        document_id,
+        revision_id,
+        object_key,
+        bytes.to_vec(),
+        Control::default(),
+    )?;
+    for chunk in result.pages.iter_mut().flat_map(|page| &mut page.chunks) {
+        chunk.embedding = engine_rag::embed(&chunk.text);
+    }
+    Ok(result)
+}
+
+pub(crate) fn read_controlled(
+    project_id: Uuid,
+    document_id: Uuid,
+    revision_id: Uuid,
+    object_key: &str,
+    bytes: Vec<u8>,
+    control: Control,
+) -> Result<PptxIngest, PptxError> {
+    let package = open_owned(bytes, control.clone())?;
     let presentation = package
         .xml("ppt/presentation.xml")
         .map_err(PptxError::from)?;
@@ -98,6 +122,7 @@ pub fn read(
     let mut chunk_ordinal = 0i32;
 
     for (slide_index, part) in slides.iter().enumerate() {
+        control.check()?;
         let slide_number = (slide_index + 1) as i32;
         let root = package.xml(part).map_err(PptxError::from)?;
         if root.child("sld").is_none() {
@@ -141,6 +166,7 @@ pub fn read(
         let mut figures = 0usize;
 
         for node in content {
+            control.check()?;
             match node.name.as_str() {
                 "sp" => {
                     let text = shape_text(node);
@@ -225,7 +251,8 @@ pub fn read(
 
         let mut chunks = Vec::new();
         let mut evidence = Vec::new();
-        for (text, ids) in render_text_shapes(&title, slide_number, &text_shapes) {
+        for (text, ids) in render_text_shapes(&title, slide_number, &text_shapes, &control)? {
+            control.check()?;
             let (draft, item) = drafts_for_chunk(
                 project_id,
                 document_id,
@@ -249,6 +276,16 @@ pub fn read(
         }
         for (table_index, rows) in &tables {
             for (group, chunk_rows) in rows.chunks(TABLE_ROWS).enumerate() {
+                control.check()?;
+                // Skip empty groups, not individual rows: the original slide,
+                // table and row coordinates must survive leading blank rows.
+                if chunk_rows
+                    .iter()
+                    .flatten()
+                    .all(|cell| cell.trim().is_empty())
+                {
+                    continue;
+                }
                 let start = group * TABLE_ROWS;
                 let mut lines = vec![format!(
                     "【{title} / スライド {slide_number} / 表{}】",
@@ -391,13 +428,15 @@ fn render_text_shapes(
     title: &str,
     slide: i32,
     shapes: &[(String, String)],
-) -> Vec<(String, Vec<String>)> {
+    control: &Control,
+) -> Result<Vec<(String, Vec<String>)>, OfficeError> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut ids: Vec<String> = Vec::new();
     let prefix = format!("【{title} / スライド {slide}】");
 
     for (id, text) in shapes {
+        control.check()?;
         let candidate = if current.is_empty() {
             format!("{prefix}\n{text}")
         } else {
@@ -415,7 +454,7 @@ fn render_text_shapes(
     if !current.is_empty() {
         out.push((current, ids));
     }
-    out
+    Ok(out)
 }
 
 fn slide_node_id(revision_id: Uuid, slide: i32) -> Uuid {
@@ -467,7 +506,7 @@ fn drafts_for_chunk(
             "tokenizer_version": engine_rag::TOKENIZER_VERSION,
             "filename": object_key,
         }),
-        embedding: engine_rag::embed(text),
+        embedding: vec![],
     };
     let evidence = EvidenceDraft {
         id: Uuid::new_v5(&project_id, format!("evidence:{chunk_id}").as_bytes()),
@@ -506,9 +545,21 @@ mod tests {
     }
 
     fn fixture_with(relationship: &str, before: &str) -> Vec<u8> {
+        fixture_with_content(relationship, before, None)
+    }
+
+    fn fixture_with_content(relationship: &str, before: &str, content: Option<&str>) -> Vec<u8> {
         let presentation = r#"<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#;
         let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="slide" Target="slides/slide1.xml"/></Relationships>"#;
         let slide = r#"<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>画面項目定義</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Body 1"/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>住所は全角20文字以内。</a:t></a:r></a:p><a:p><a:r><a:t>必須項目とする。</a:t></a:r></a:p></p:txBody></p:sp><p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:t>項目</a:t></a:tc><a:tc><a:t>制約</a:t></a:tc></a:tr><a:tr><a:tc><a:t>住所</a:t></a:tc><a:tc><a:t>全角20文字</a:t></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>"#;
+        let slide = content.map_or_else(
+            || slide.to_owned(),
+            |body| {
+                let (head, rest) = slide.split_once("<p:spTree>").unwrap();
+                let (_, tail) = rest.split_once("</p:spTree>").unwrap();
+                format!("{head}<p:spTree>{body}</p:spTree>{tail}")
+            },
+        );
         let presentation = presentation
             .replace("rId2", relationship)
             .replace("xmlns:r=", "xmlns:rel=")
@@ -593,6 +644,54 @@ mod tests {
         assert!(page.nodes.iter().any(|n| n.node_type == "PARAGRAPH"));
         assert!(page.nodes.iter().any(|n| n.node_type == "TABLE"));
         assert_eq!(ingest.table_count, 1);
+    }
+
+    #[test]
+    fn worker_uses_cooperative_budget_and_never_stages_vectors() {
+        let parse = |control| {
+            read_controlled(
+                Uuid::nil(),
+                Uuid::nil(),
+                Uuid::nil(),
+                "a.pptx",
+                fixture(),
+                control,
+            )
+        };
+        let control = Control::default();
+        let result = parse(control.clone()).unwrap();
+        assert!(result.pages[0]
+            .chunks
+            .iter()
+            .all(|c| c.embedding.is_empty()));
+        control
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(parse(control).is_err());
+        let expired = Control {
+            deadline: Some(std::time::Instant::now()),
+            ..Default::default()
+        };
+        assert!(parse(expired).is_err());
+    }
+
+    #[test]
+    fn blank_table_groups_do_not_create_evidence_or_renumber_later_rows() {
+        let blank = "<a:tr><a:tc><a:t>　</a:t></a:tc><a:tc/></a:tr>".repeat(TABLE_ROWS);
+        let parse = |tail: &str| {
+            let content = format!("<p:graphicFrame><a:tbl>{blank}{tail}</a:tbl></p:graphicFrame>");
+            let bytes = fixture_with_content("rId2", "", Some(&content));
+            read(Uuid::nil(), Uuid::nil(), Uuid::nil(), "blank.pptx", &bytes).unwrap()
+        };
+        let empty = parse("");
+        assert!(empty.pages[0].chunks.is_empty());
+        assert!(empty.pages[0].evidence.is_empty());
+        assert_eq!(empty.table_count, 1);
+        let mixed = parse("<a:tr><a:tc><a:t>申請</a:t></a:tc></a:tr>");
+        let page = &mixed.pages[0];
+        assert_eq!(page.chunks.len(), 1);
+        assert_eq!(page.evidence[0].quote, "申請");
+        assert_eq!(page.chunks[0].locator["row_start"], TABLE_ROWS + 1);
     }
 
     #[test]

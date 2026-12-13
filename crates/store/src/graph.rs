@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
+use contracts::GraphProjectionMode;
 use serde_json::{json, Value};
 use sqlx::Row;
 use uuid::Uuid;
@@ -117,37 +118,115 @@ impl Store {
         .await?)
     }
 
+    /// A single monotonic row, never an outbox message per skipped edge.
+    /// The change is atomic with publication, supersession or deletion.
+    async fn mark_projection_gap(
+        &self,
+        tx: &mut Tx<'_>,
+        project_id: Uuid,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO graph_meta.projection_state AS s(project_id, unprojected_generation)
+             VALUES ($1, 1)
+             ON CONFLICT (project_id) DO UPDATE
+                SET unprojected_generation=s.unprojected_generation+1, updated_at=now()",
+        )
+        .bind(project_id)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Some(generation) means incremental projection is fenced until a
+    /// verified rebuild of this exact PostgreSQL generation has switched.
+    pub async fn projection_gap(
+        &self,
+        tx: &mut Tx<'_>,
+        project_id: Uuid,
+    ) -> Result<Option<i64>, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT unprojected_generation FROM graph_meta.projection_state
+              WHERE project_id=$1 AND unprojected_generation>rebuilt_generation",
+        )
+        .bind(project_id)
+        .fetch_optional(&mut **tx)
+        .await?)
+    }
+
+    pub async fn acknowledge_projection_rebuild(
+        &self,
+        tx: &mut Tx<'_>,
+        project_id: Uuid,
+        build_id: Uuid,
+        generation: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE graph_meta.projection_state SET rebuilt_generation=$3, updated_at=now()
+              WHERE project_id=$1 AND unprojected_generation=$3
+                AND EXISTS (SELECT 1 FROM graph_meta.projection_build
+                             WHERE project_id=$1 AND build_id=$2 AND status='SWITCHED' AND drift_rate=0)",
+        ).bind(project_id).bind(build_id).bind(generation).execute(&mut **tx).await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Walk past offline projects in pages. Read each rebuild fence under its
+    /// existing project RLS; the scheduler gets no new cross-project grants.
+    async fn lock_next_projection(&self, tx: &mut Tx<'_>) -> Result<bool, StoreError> {
+        let origin: Uuid = sqlx::query_scalar("SELECT core.current_project()")
+            .fetch_one(&mut **tx)
+            .await?;
+        let mut cursor = 0_i64;
+        loop {
+            let projects: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT payload->>'project_id', min(seq) FROM core.outbox_event
+                  WHERE published_at IS NULL AND NOT dead_letter
+                    AND graph_meta.is_kb_event(event_type, payload)
+                    AND payload->>'project_id' IS NOT NULL
+                    AND (core.current_project()='00000000-0000-0000-0000-000000000000'::uuid
+                         OR payload->>'project_id'=core.current_project()::text)
+                  GROUP BY payload->>'project_id'
+                 HAVING min(seq)>$1 AND (max(locked_until) IS NULL OR max(locked_until)<now())
+                  ORDER BY min(seq) LIMIT 64",
+            )
+            .bind(cursor)
+            .fetch_all(&mut **tx)
+            .await?;
+            let full_page = projects.len() == 64;
+            for (project, seq) in projects {
+                cursor = seq;
+                let Ok(id) = project.parse::<Uuid>() else {
+                    continue;
+                };
+                self.scope_worker_transaction(tx, domain::ProjectId(id))
+                    .await?;
+                if self.projection_gap(tx, id).await?.is_none()
+                    && self.try_projection_lock(tx, id).await?
+                {
+                    return Ok(true);
+                }
+                self.scope_worker_transaction(tx, domain::ProjectId(origin))
+                    .await?;
+            }
+            if !full_page {
+                return Ok(false);
+            }
+        }
+    }
+
     pub async fn claim_graph_events(
         &self,
         tx: &mut Tx<'_>,
         worker_id: &str,
         limit: i64,
     ) -> Result<Vec<OutboxEvent>, StoreError> {
-        let projects: Vec<String> = sqlx::query_scalar(
-            "SELECT payload->>'project_id' FROM core.outbox_event
-              WHERE published_at IS NULL AND NOT dead_letter
-                AND graph_meta.is_kb_event(event_type, payload)
-                AND payload->>'project_id' IS NOT NULL
-                AND (core.current_project()='00000000-0000-0000-0000-000000000000'::uuid
-                     OR payload->>'project_id'=core.current_project()::text)
-              GROUP BY payload->>'project_id'
-             HAVING max(locked_until) IS NULL OR max(locked_until)<now()
-              ORDER BY min(seq) LIMIT 64",
-        )
-        .fetch_all(&mut **tx)
-        .await?;
-        for project in projects {
-            let Ok(id) = project.parse::<Uuid>() else {
-                continue;
-            };
-            if !self.try_projection_lock(tx, id).await? {
-                continue;
-            }
-            self.scope_worker_transaction(tx, domain::ProjectId(id))
-                .await?;
-            // 同一 SQL のスナップショットで正本と突合。A→B→A の旧 A 無効化、
-            // 既に無効な B の登録、遅延した旧世代の再配信は適用せず受領だけ行う。
-            let rows = sqlx::query(
+        if self.projection_mode() != GraphProjectionMode::Live
+            || !self.lock_next_projection(tx).await?
+        {
+            return Ok(Vec::new());
+        }
+        // 同一 SQL のスナップショットで正本と突合。A→B→A の旧 A 無効化、
+        // 既に無効な B の登録、遅延した旧世代の再配信は適用せず受領だけ行う。
+        let rows = sqlx::query(
                 "WITH claimed AS (
                     UPDATE core.outbox_event o
                        SET locked_by=$1, locked_until=now()+interval '5 minutes'
@@ -156,6 +235,9 @@ impl Store {
                           WHERE published_at IS NULL AND NOT dead_letter
                             AND graph_meta.is_kb_event(event_type,payload)
                             AND payload->>'project_id'=core.current_project()::text
+                            AND NOT EXISTS (SELECT 1 FROM graph_meta.projection_state
+                                WHERE project_id=core.current_project()
+                                  AND unprojected_generation>rebuilt_generation)
                             AND (locked_until IS NULL OR locked_until<now())
                           ORDER BY seq LIMIT $2 FOR UPDATE SKIP LOCKED)
                      RETURNING o.event_id,o.seq,o.event_type,o.payload,o.aggregate_id)
@@ -177,18 +259,16 @@ impl Store {
                    ELSE true END AS apply_now
                  FROM claimed c ORDER BY c.seq"
             ).bind(worker_id).bind(limit).fetch_all(&mut **tx).await?;
-            return Ok(rows
-                .iter()
-                .map(|row| OutboxEvent {
-                    event_id: row.get("event_id"),
-                    seq: row.get("seq"),
-                    event_type: row.get("event_type"),
-                    payload: row.get("payload"),
-                    apply_now: row.get("apply_now"),
-                })
-                .collect());
-        }
-        Ok(Vec::new())
+        Ok(rows
+            .iter()
+            .map(|row| OutboxEvent {
+                event_id: row.get("event_id"),
+                seq: row.get("seq"),
+                event_type: row.get("event_type"),
+                payload: row.get("payload"),
+                apply_now: row.get("apply_now"),
+            })
+            .collect())
     }
 
     pub async fn mark_event_published(
@@ -279,6 +359,7 @@ impl Store {
     ) -> Result<usize, StoreError> {
         let mut known: HashSet<Uuid> = HashSet::new();
         let mut synced = 0usize;
+        let queue = self.projection_mode() != GraphProjectionMode::Off;
         let ontology_version = self.published_ontology_version(tx).await?;
         let title: String = sqlx::query_scalar(
             "SELECT title FROM corpus.document WHERE project_id = $1 AND id = $2",
@@ -331,6 +412,10 @@ impl Store {
             .await?
             .get("projection_seq");
             known.insert(node.id);
+            synced += 1;
+            if !queue {
+                continue;
+            }
 
             let payload = json!({
                 "project_id": project_id,
@@ -346,7 +431,6 @@ impl Store {
             });
             self.append_graph_event(tx, "entity", node.id, "DocumentNodeUpserted", &payload)
                 .await?;
-            synced += 1;
         }
 
         for node in nodes {
@@ -399,7 +483,7 @@ impl Store {
             .bind(&revision)
             .fetch_optional(&mut **tx)
             .await?;
-            if let Some(row) = inserted {
+            if let Some(row) = inserted.filter(|_| queue) {
                 let edge_seq: i64 = row.get("projection_seq");
                 let payload = json!({
                     "project_id": project_id,
@@ -425,6 +509,9 @@ impl Store {
             }
         }
 
+        if !queue && synced > 0 {
+            self.mark_projection_gap(tx, project_id).await?;
+        }
         Ok(synced)
     }
 
@@ -463,6 +550,10 @@ impl Store {
         )
         .execute(&mut **tx)
         .await?;
+        if self.projection_mode() == GraphProjectionMode::Off {
+            self.mark_projection_gap(tx, project_id).await?;
+            return Ok(rows.len() as i64);
+        }
         for row in &rows {
             let entity_id: Uuid = row.get("id");
             let seq: i64 = row.get("projection_seq");
@@ -1596,6 +1687,12 @@ impl Store {
         .bind(document_id.to_string())
         .execute(&mut **tx)
         .await?;
+        if self.projection_mode() == GraphProjectionMode::Off {
+            if result.rows_affected() > 0 {
+                self.mark_projection_gap(tx, project_id).await?;
+            }
+            return Ok(result.rows_affected());
+        }
         let payload = json!({
             "project_id": project_id,
             "document_id": document_id,

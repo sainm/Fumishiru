@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check the reduced API; normalize approved removals, draft CAS rollout and legacy upload metadata."""
 import argparse
+from copy import deepcopy
 import json
 from pathlib import Path
 import re
@@ -68,6 +69,54 @@ if a.base:
                for param in op.get("parameters", [])):
             old.setdefault("parameters", []).append(header)
             print(f"Normalized initial draft If-Match rollout: {method.upper()} {path}")
+    # One-time safeguards: old clients must upgrade before changing members
+    # or switching an active index. Only the two exact formerly missing CAS
+    # contracts are normalized. Changes to other fields or response schemas
+    # remain visible to the ordinary compatibility check.
+    prev_schemas = base.get("components", {}).get("schemas", {})
+    new_schemas = current.get("components", {}).get("schemas", {})
+    def no_description(prop):
+        return {k: v for k, v in prop.items() if k != "description"}
+    old_member = prev_schemas.get("UpdateMemberRoleRequest")
+    new_member = new_schemas.get("UpdateMemberRoleRequest", {})
+    fields = {
+        "expected_role": {"$ref": "#/components/schemas/Role"},
+        "expected_role_source": {"type": "string"},
+    }
+    if old_member is not None and all(
+        key not in old_member.get("properties", {})
+        and key in new_member.get("required", [])
+        and no_description(new_member.get("properties", {}).get(key, {})) == field
+        for key, field in fields.items()
+    ):
+        for key, field in fields.items():
+            old_member.setdefault("properties", {})[key] = field
+            old_member.setdefault("required", []).append(key)
+        print("Normalized initial member-role CAS rollout")
+    activation = "/api/v1/projects/{pid}/index-builds/{bid_activate}"
+    old_activation = base["paths"].get(activation, {}).get("post")
+    new_activation = current["paths"].get(activation, {}).get("post", {})
+    build_schema = "ActivateIndexBuildRequest"
+    build = new_schemas.get(build_schema, {})
+    body = new_activation.get("requestBody", {})
+    required_property = "expected_active_build_id"
+    prop = no_description(build.get("properties", {}).get(required_property, {}))
+    if (
+        old_activation is not None and "requestBody" not in old_activation
+        and build_schema not in prev_schemas
+        and build.get("required") == [required_property]
+        and set(build.get("properties", {})) == {required_property}
+        and prop.get("format") == "uuid"
+        and set(prop.get("type", []) if isinstance(prop.get("type"), list)
+                else ([prop["type"], "null"] if prop.get("nullable") else [])) == {"string", "null"}
+        and body.get("required") is True and set(body.get("content", {})) == {"application/json"}
+        and body["content"]["application/json"].get("schema") == {
+            "$ref": "#/components/schemas/ActivateIndexBuildRequest"
+        }
+    ):
+        old_activation["requestBody"] = deepcopy(body)
+        prev_schemas[build_schema] = deepcopy(build)
+        print("Normalized initial active-index CAS rollout")
     a.normalized_base.write_text(json.dumps(base, indent=2) + "\n")
     print(f"Removed {len(approved)} retired paths from the compatibility baseline; retained changes remain checked")
 else:

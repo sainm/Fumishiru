@@ -23,6 +23,9 @@ export PGHOST=db.example.internal PGPORT=5432 PGUSER=manager PGDATABASE=systivra
 利用者・ワークスペース・プロジェクト・所属が既にあれば全体を取り消す。パスワード変更には使えない。
 登録後にログインし、対象の所属が OWNER であることを確認する。必要に応じて下記の OIDC 紐付けを行う。
 
+2 人目以降は [ローカル利用者の管理・検索履歴の扱い](local-accounts.md) を参照する。
+追加・所属変更・パスワード再設定・停止は管理用 CLI で 1 件ずつ行い、監査の trace_id を確認する。
+
 ## 1. バックアップ
 
 ```bash
@@ -101,7 +104,7 @@ DB 単体の PITR が成功しても、原本や設定が欠ける時点はサ�
 
 ## 2. 復旧訓練
 
-CI では 036・現行の暗号化済み世代をそれぞれ復元する。一方が失敗しても他方を検査し、
+CI では 036・現行の暗号化済み世代を PG 単独と Neo4j 併用の両方で復元する。一方が失敗しても他方を検査し、
 いずれかが失敗すれば不合格とする。署名付きアップロード URL は相対パスを使用し、
 Docker が割り当てた一時ポートと同じオリジンでのみ受け付ける。
 
@@ -122,13 +125,15 @@ Docker、curl、Python 3.12 以上、OpenSSL と信頼できる v2 世代を使�
 旧形式の世代は保全して別環境で手動復元する。
 
 ```bash
-./scripts/restore-drill.sh "$BACKUP_ROOT/20261213T040000Z"   # 実際の世代名に置換
+# 実際の世代名を指定し、運用する構成に一致する方を選ぶ。
+RESTORE_MODE=pg-only ./scripts/restore-drill.sh "$BACKUP_ROOT/20261213T040000Z"
+RESTORE_MODE=graph ./scripts/restore-drill.sh "$BACKUP_ROOT/20261213T040000Z"
 # 旧環境が台帳未記録、かつ 033 までの適用記録を別に確認した場合だけ:
 RESTORE_ADOPT_LEGACY_THROUGH=033 ./scripts/restore-drill.sh "$BACKUP_ROOT/20261213T040000Z"
 ```
 
 1. DB ダンプと原本アーカイブのファイル名、バイト数、SHA-256 を復号前に確認する。
-2. 新しい Docker ネットワークと PG16、Neo4j、API を使用する。既存の PGHOST、
+2. 新しい Docker ネットワークと PG16、API と worker を使用する。投影有効時のみ Neo4j を作成する。既存の PGHOST、
    NEO4J_URI や稼働中 API は使わない。API はローカルの一時ポートのみ公開する。
    現行ソースをビルドするか、現行の初期登録用ハッシュツールを含む検証済みイメージを
    `RESTORE_API_IMAGE` で指定する。
@@ -136,7 +141,7 @@ RESTORE_ADOPT_LEGACY_THROUGH=033 ./scripts/restore-drill.sh "$BACKUP_ROOT/202612
    現行版へ移行し、権限の再適用と API・scheduler の互換性を確認する。台帳未記録時の
    採用可能な版は 031/033/035/036。履歴不明なら止める。全セッションを失効し、
    RLS、文書帰属、FTS、根拠との結合を確認後、訓練先だけに一時 OWNER を作成する。
-4. ログイン後、全有効プロジェクトごとに graph/rebuild の切替完了、ノード・関係の件数と
+4. ログイン前に監査の当月以降の分区を補完する（削除なし）。PG 単独では有効な各プロジェクトの PG 構造件数を記録し、投影は disabled、差異率は未測定とする。graph（省略時の既定）では全有効プロジェクトごとに graph/rebuild の切替完了、ノード・関係の件数と
    drift 0 を確認する。失敗時は直ちに停止する。既存の投影を削除する操作はない。
 5. 隔離コピーの既存ジョブを一時保留にし、専用プロジェクトだけに worker の動作確認用の
    文書を追加する。復元した現行・旧版の原本を状態別に各 1 件（存在時）API 経由で照合する。
@@ -145,7 +150,7 @@ RESTORE_ADOPT_LEGACY_THROUGH=033 ./scripts/restore-drill.sh "$BACKUP_ROOT/202612
 6. 既定では作成物を終了時に破棄する。調査時の `KEEP=1` は API 以外のコンテナ、展開済み
    平文データとネットワークを残すため、表示された識別子を記録し調査後に必ず片付ける。
    成功時の `data/phase8/restore-drill.json` には DB 起動から検証までの秒数を記録する。
-   旧方式の 5.20 秒は現行の復旧目標値ではない。準備・復号を含む総時間は別途測定する。
+   旧方式の 5.20 秒は現行の復旧目標値ではない。drill_elapsed_sec は事前照合・復号・イメージ準備を含む。異地からの取得、運用承認、切替、利用者確認を含むサービス全体の復旧時間は別途記録する。
 
 ### 本番の復旧手順
 
@@ -178,6 +183,8 @@ python3 scripts/backup_integrity.py compare "$BACKUP_DIR" --database "$PGDATABAS
   --originals "$RESTORE_STAGE/originals.tar.gz"
 # 台帳未記録のときだけ、隔離訓練で確認した --adopt-legacy-through=... を末尾へ加える。
 ./scripts/migrate-catchup.sh "$PGDATABASE"
+# 監査の当月分区がなければ初回ログインも失敗する。保持期限を適用せず補完する。
+psql -X -v ON_ERROR_STOP=1 -f deployment/postgres/prepare-audit.sql
 psql -X -v ON_ERROR_STOP=1 -c 'UPDATE core.session SET revoked_at=now() WHERE revoked_at IS NULL'
 mkdir -m 700 "$RESTORE_STAGE/data"
 python3 -m tarfile --filter data -e "$RESTORE_STAGE/originals.tar.gz" "$RESTORE_STAGE/data"
@@ -187,10 +194,10 @@ python3 -m tarfile --filter data -e "$RESTORE_STAGE/originals.tar.gz" "$RESTORE_
    新環境の `FUMISHIRU_DATA_DIR` をその場所に設定する。DB 認証情報と署名鍵を新環境向けに設定し、
    API・scheduler の各接続で `psql -XqAt -v ON_ERROR_STOP=1 -f crates/store/src/readiness.sql` の
    結果がそれぞれ `systivra_app|t`、`systivra_scheduler|t` であることを確認する。
-4. 外部受付を閉じたまま新しい Neo4j と API を起動し、正規の管理者が再ログインする。
+4. 外部受付を閉じたまま API を起動し、正規の管理者が再ログインする。PG 単独では API と worker に GRAPH_PROJECTION_MODE=off を設定し、PG の文書構造を確認する。投影を利用する場合のみ新しい Neo4j を起動し、
    各有効プロジェクトで `POST /api/v1/projects/{pid}/graph/rebuild` の SWITCHED と
    `GET /api/v1/projects/{pid}/graph/stats` のノード数・関係数の一致、drift_rate=0 を確認する。
-   プロジェクト境界、検索、現行版と旧版の根拠・原本を確認し、保留ジョブを点検する。
+   **どちらの構成でも**プロジェクト境界、検索、現行版と旧版の根拠・原本を確認し、保留ジョブを点検する。投影有効時の失敗を PG 単独の合格で代替しない。
 5. 承認後に worker と受付を再開し、利用者に再ログインを依頼する。復号済みダンプや一時ファイルは
    規程に従い廃棄する。訓練専用の一時 OWNER を本番環境に登録しない。
 
@@ -260,6 +267,10 @@ UPDATE core.session SET revoked_at = now() WHERE revoked_at IS NULL;
   worker が期限切れ・失効済みを 7 日後に削除する。
 - 利用者は `/security` で自分のセッションを一覧・個別失効・他端末一括失効できる。
 - IdP 主導ログアウトは `POST /api/v1/auth/oidc/backchannel-logout`（logout token）。
+  052 以降は発行者と `jti` のダイジェストを保存し、セッション失効と同時に確定する。
+  503 で DB 更新が未確定なら有効期限内に同じ通知を再送する。既に確定済みの通知は API の
+  再起動後も 400 となる。400 には検証失敗もあるため、処理済みか監査・API ログで確認する。
+  worker がトークン期限の 1 日後以降に受付記録を掃除する。
 - 古い形式の Cookie（session id なし）は 401。アップグレード後は再ログインが必要。
 
 ## 5. 認証レート制限
@@ -294,6 +305,8 @@ UPDATE core.session SET revoked_at = now() WHERE revoked_at IS NULL;
 | `auth.sso.login` | OIDC の SUCCESS / FAILED。subject は SHA-256、reason 付き |
 | `auth.logout`・`auth.session.revoked`・`auth.session.others_revoked` | 本人が現在・指定・他の端末を失効。実際の失効件数と照合用ハッシュ |
 | `auth.sso.logout`・`auth.sso.frontchannel_logout` | IdP による失効。生の sid は監査に記録しない |
+| `local_user.*` | ローカル管理の実行 DB ロール、対象 UUID、権限、失効件数 |
+| `knowledge.retrieval_history.read` | プロジェクト全体の検索履歴を閲覧した利用者と返却件数 |
 | `project.member.role_changed` | 対象プロジェクトと変更前後の権限・設定元。同一ロールでの手動化を含む |
 
 ```sql
@@ -404,14 +417,16 @@ PAT は空の `scopes` のみ従来のユーザー権限で利用できる。限
 次回ログインで再評価する。自動同期は手動付与と既存 OWNER を上書きしない。
 OWNER の異動は事前に別の有効な OWNER を確保してから明示的に行う。
 
-管理画面 `/users` からの手動変更は有効な OWNER のみ。最後の有効な OWNER を
+管理画面 `/users` からの手動変更は有効な OWNER のみ。052 以降は更新要求に
+`expected_role` と `expected_role_source` が必要。確認後に内容が変わった場合は
+409 で保存を中止し、最新の一覧を確認し直す。最後の有効な OWNER を
 降格する操作は拒否する。変更と同時に `project.member.role_changed` として
 実行者・対象・変更前後のロール・trace_id を記録する。IdP 側でのアカウント
 無効化はこの手動変更の保護と別のため、緊急用の管理者を確保しておく。
 
 ### IAM の再確認（検証専用）
 
-- `cargo build -p api --bin fumishiru-api` の後、PG16（vector・pg_trgm を導入済み）の bin を PATH に追加し、一般ユーザーで `python3 scripts/check-iam-local.py` を実行する。別のビルド先は `IAM_API_BIN` に指定する。OpenSSL が必要。既存 DB ではなく都度作成する一時クラスタとローカル模擬 IdP で、201 件のページング、グループ増減・再送、停止と再雇用、グループ改称・所属不明、最後の Owner の手動化、2 プロジェクトでのログイン、端末別の失効と監査の帰属を検証する。実際の企業 IdP 接続試験は別途行う。
+- `cargo build -p api --bin fumishiru-api` の後、PG16（vector・pg_trgm を導入済み）の bin を PATH に追加し、一般ユーザーで `python3 scripts/check-iam-local.py` を実行する。別のビルド先は `IAM_API_BIN` に指定する。OpenSSL が必要。既存 DB ではなく都度作成する一時クラスタとローカル模擬 IdP で、201 件のページング、グループ増減・再送、停止と再雇用、グループ改称・所属不明、最後の Owner の手動化、2 プロジェクトでのログイン、端末別の失効と監査の帰属を検証する。加えて、ロール変更の競合、検索履歴の本人限定、ログアウト受領のロールバック・再送と再起動、ローカル利用者の作成・所属変更・再設定・停止を確認する。実際の企業 IdP 接続試験は別途行う。
 - Web 起動後に `apps/web` で `WEB_BASE=http://127.0.0.1:15173 CHROME_BIN=/path/to/chrome node scripts/ui-check-iam.mjs` を実行する。API はブラウザー内で置き換え、一覧の再試行、手動変更の事前確認と取消、他端末の失効を確認する。
 
 ### PITR

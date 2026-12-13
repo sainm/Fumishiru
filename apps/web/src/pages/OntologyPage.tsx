@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useBlocker, useParams } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
 import { OntologyMatrix } from "../components/OntologyMatrix";
-import { ErrorNotice } from "../components/ui";
+import { ErrorNotice, Modal } from "../components/ui";
 import {
   ApiError,
   createOntologyDraft,
@@ -78,6 +78,7 @@ export function OntologyPage({
     || relationTarget !== (originalRelation?.target_types.join(", ") ?? "")
     || relationCardinality !== (originalRelation?.cardinality ?? "N:M");
   const dirty = typeDirty || relationDirty;
+  const navigation = useBlocker(dirty);
   const duplicateType = !editingType && draft?.entity_types.some((row) => row.name === typeName.trim());
   const duplicateRelation = !editingRelation && draft?.relation_types.some((row) => row.name === relationName.trim());
   const loadId = useRef(0);
@@ -88,19 +89,19 @@ export function OntologyPage({
       event.preventDefault();
       event.returnValue = true;
     }
-    function navigate(event: MouseEvent) {
-      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey
-          || !(event.target instanceof Element) || !event.target.closest("a[href], .topbar-logout")) return;
+    // Sign-out clears the session before a router navigation can be blocked.
+    function signingOut(event: MouseEvent) {
+      if (event.defaultPrevented || !(event.target instanceof Element) || !event.target.closest(".topbar-logout")) return;
       if (!window.confirm(t("ontology.loseInput"))) {
         event.preventDefault();
         event.stopPropagation();
       }
     }
     window.addEventListener("beforeunload", leaving);
-    document.addEventListener("click", navigate, true);
+    document.addEventListener("click", signingOut, true);
     return () => {
       window.removeEventListener("beforeunload", leaving);
-      document.removeEventListener("click", navigate, true);
+      document.removeEventListener("click", signingOut, true);
     };
   }, [dirty, t]);
 
@@ -317,6 +318,13 @@ export function OntologyPage({
 
   return (
     <AppShell me={me} project={membership} active="graph" onLoggedOut={onLoggedOut}>
+      {navigation.state === "blocked" && <Modal title={t("ontology.loseInput")} onClose={navigation.reset}>
+        <p>{t("ontology.unsaved")}</p>
+        <div className="row row-end">
+          <button className="btn" onClick={navigation.reset}>{t("common.cancel")}</button>
+          <button className="btn btn-danger" onClick={navigation.proceed}>{t("ontology.leave")}</button>
+        </div>
+      </Modal>}
       <div className="page-head">
         <div>
           <h1 className="page-title">{t("ontology.title")}</h1>

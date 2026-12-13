@@ -70,6 +70,7 @@ def write_doc(database, text, title, domain, version, existing=None):
     }
     if existing:
         document = existing
+        details["expected_current_revision_id"] = api("GET", f"/documents/{document}")["current_revision"]["id"]
         revision = api("POST", f"{path}/{document}/revisions", details)["revision"]["id"]
     else:
         record = api("POST", path, details)["document"]

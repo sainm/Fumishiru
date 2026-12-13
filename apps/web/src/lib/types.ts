@@ -91,6 +91,7 @@ export interface PdfLocator {
   row?: number;
   section_path?: string[];
   paragraph?: number;
+  paragraph_end?: number;
   table?: number;
   row_start?: number;
   row_end?: number;

@@ -35,6 +35,9 @@ impl AppError {
             Self::Conflict(code) => *code,
             Self::CapabilityUnsupported(_) => ErrorCode::CapabilityUnsupported,
             Self::Forbidden(_) => ErrorCode::ForbiddenProjectScope,
+            Self::Store(store::StoreError::EmbeddingUnavailable) => {
+                ErrorCode::CapabilityUnsupported
+            }
             Self::Store(_) | Self::Auth(_) | Self::Io(_) => ErrorCode::Internal,
         }
     }

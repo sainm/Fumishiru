@@ -4,6 +4,7 @@ import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice, StatusBadge } from "../components/ui";
 import {
   activateIndexBuild,
+  ApiError,
   cancelJob,
   createIndexBuild,
   listEmbeddingModels,
@@ -29,6 +30,9 @@ export function IndexesPage({
   const [modelId, setModelId] = useState("");
   const model = models.find((option) => option.model_id === modelId);
   const owner = membership.role === "OWNER";
+  const eligible = (build: IndexBuildSummary) =>
+    models.some((item) => item.model_id === build.model_id
+      && item.name === build.model_name && item.revision === build.revision);
   const sequence = useRef(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -94,14 +98,23 @@ export function IndexesPage({
   }
 
   async function activate(build: IndexBuildSummary) {
+    if (!owner || !eligible(build) || build.status !== "READY" || build.is_active) return;
+    const expected = builds.find((item) => item.is_active)?.id ?? null;
     setBusy(true);
     setError(null);
+    setNotice(null);
     try {
-      await activateIndexBuild(pid, build.id);
+      await activateIndexBuild(pid, build.id, expected);
       setNotice(t("indexes.activated"));
       await load();
     } catch (cause) {
-      setError(cause);
+      if (cause instanceof ApiError && cause.status === 409) {
+        // Refresh only. Changing the newly observed selection requires a new click.
+        setNotice(t("indexes.reviewAgain"));
+        await load();
+      } else {
+        setError(cause);
+      }
     } finally {
       setBusy(false);
     }
@@ -146,7 +159,7 @@ export function IndexesPage({
             {t("indexes.create")}
           </button>
         </div>
-        {notice ? <span className="chip chip-accent">{notice}</span> : null}
+        {notice ? <span role="status" className="page-notice">{notice}</span> : null}
         {!loading && !error && !model?.model_id ? (
           <span className="chip chip-warn">{t("indexes.noModels")}</span>
         ) : null}
@@ -188,6 +201,9 @@ export function IndexesPage({
                     <td>
                       <span className="row-title">{build.model_name}</span>
                       <span className="faint">rev {build.revision}</span>
+                      {owner && !eligible(build) && (
+                        <span className="chip chip-warn">{t("indexes.modelUnavailable")}</span>
+                      )}
                     </td>
                     <td>
                       <span className={`chip ${build.status === "READY" ? "chip-accent" : build.status === "FAILED" ? "badge-danger" : "badge-warn"}`}>
@@ -232,7 +248,7 @@ export function IndexesPage({
                     <td className="num">
                       {owner && <button
                         className="btn btn-sm"
-                        disabled={busy || build.status !== "READY" || build.is_active}
+                        disabled={busy || !!error || !eligible(build) || build.status !== "READY" || build.is_active}
                         onClick={() => void activate(build)}
                       >
                         {t("indexes.activate")}

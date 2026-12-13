@@ -36,12 +36,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut ticker = tokio::time::interval(interval);
     let mut last_session_cleanup = std::time::Instant::now();
-    let neo4j_disabled = std::env::var("NEO4J_DISABLED").ok().as_deref() == Some("1");
+    let projection = app.store().projection_mode();
+    tracing::info!(?projection, "graph projection mode");
+    let project_live = projection == contracts::GraphProjectionMode::Live;
     // A slow optional projection must never delay taking the first document.
-    let drift = (!neo4j_disabled).then(|| tokio::spawn(drift_loop(app.clone())));
+    let drift = project_live.then(|| tokio::spawn(drift_loop(app.clone())));
     let health = std::env::var_os("WORKER_HEARTBEAT_FILE")
         .map(|path| tokio::spawn(health_loop(app.clone(), path.into())));
-    let projector = (!neo4j_disabled).then(|| {
+    let projector = project_live.then(|| {
         let app = app.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);

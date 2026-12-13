@@ -103,6 +103,11 @@ BEGIN
   IF to_regclass('core.session') IS NOT NULL THEN
     GRANT SELECT, UPDATE, DELETE ON core.session TO systivra_scheduler;
   END IF;
+  IF to_regclass('core.oidc_logout_receipt') IS NOT NULL THEN
+    REVOKE UPDATE, DELETE, TRUNCATE ON core.oidc_logout_receipt FROM systivra_app;
+    GRANT SELECT, INSERT ON core.oidc_logout_receipt TO systivra_app;
+    GRANT SELECT, DELETE ON core.oidc_logout_receipt TO systivra_scheduler;
+  END IF;
 END
 $$;
 

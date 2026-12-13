@@ -15,6 +15,7 @@ struct Coverage {
     units_without_text: usize,
     uncached_formula_count: usize,
     skipped_hidden_sheets: usize,
+    unmapped_ranges: usize,
     warnings: Vec<Value>,
 }
 
@@ -46,14 +47,43 @@ impl Coverage {
         }
     }
 
+    fn worksheet(&mut self, page: &crate::xlsx::ingest::XlsxPage) {
+        if page.chunks.is_empty() {
+            self.no_text(json!({"sheet":page.sheet}));
+            return;
+        }
+        let covered = page
+            .chunks
+            .iter()
+            .filter_map(|chunk| chunk.locator["region_id"].as_str())
+            .collect::<std::collections::HashSet<_>>();
+        for node in page.nodes.iter().filter(|node| node.node_type == "REGION") {
+            if !node.locator["region_id"]
+                .as_str()
+                .is_some_and(|id| covered.contains(id))
+            {
+                self.unmapped_ranges += 1;
+                self.warn(
+                    "REGION_TEXT_NOT_EXTRACTED",
+                    json!({
+                        "sheet":page.sheet, "range": node.locator["range"],
+                    }),
+                );
+            }
+        }
+    }
+
     fn receipt(self, units_total: i64) -> Value {
-        let count =
-            self.units_without_text + self.uncached_formula_count + self.skipped_hidden_sheets;
+        let count = self.units_without_text
+            + self.uncached_formula_count
+            + self.skipped_hidden_sheets
+            + self.unmapped_ranges;
         json!({
             "units_total": units_total,
             "units_without_text": self.units_without_text,
             "uncached_formula_count": self.uncached_formula_count,
             "skipped_hidden_sheets": self.skipped_hidden_sheets,
+            "unmapped_ranges": self.unmapped_ranges,
             "warnings_total": count,
             "warnings_truncated": count > self.warnings.len(),
             "warnings": self.warnings,
@@ -62,7 +92,7 @@ impl Coverage {
     }
 }
 
-const EXTRACTION_FORMAT: &str = "fumishiru-extract-v2";
+const EXTRACTION_FORMAT: &str = "fumishiru-extract-v3";
 
 async fn begin(
     app: &App,
@@ -126,27 +156,33 @@ pub(super) async fn parse(app: &App, job: &app::JobRow) -> Result<(), app::AppEr
         return Ok(());
     };
     if is_docx(&target) {
-        return process_docx(app, &target, &bytes, start_page, start_chunks).await;
+        return process_docx(app, &target, bytes, start_page, start_chunks).await;
     }
     if is_pptx(&target) {
-        return process_pptx(app, &target, &bytes, start_page, start_chunks).await;
+        return process_pptx(app, &target, bytes, start_page, start_chunks).await;
     }
-    let pages = match crate::pdf::extract_bytes(&bytes) {
-        Ok(pages) => pages,
-        Err(error) => {
-            return app
-                .finish_parse_failure(&target, "E-PDF-001", &error.to_string())
-                .await
-        }
+    let control = extraction_budget();
+    let _guard = CancelOnDrop(control.clone());
+    let signal = control.clone();
+    let Some(pages) = work(
+        app,
+        &target,
+        &control,
+        |_| "E-PDF-001",
+        move || crate::pdf::extract_controlled(&bytes, &signal),
+    )
+    .await?
+    else {
+        return Ok(());
     };
     let page_count = pages.len() as i64;
     let mut coverage = Coverage::default();
 
     let mut chunks_done = start_chunks;
-    for (index, text) in pages.iter().enumerate() {
+    for (index, text) in pages.into_iter().enumerate() {
         let page = (index + 1) as i32;
         if page <= start_page {
-            if engine_rag::tokenize(text).is_empty() {
+            if engine_rag::tokenize(&text).is_empty() {
                 coverage.no_text(json!({"page":page}));
             }
             continue;
@@ -160,20 +196,32 @@ pub(super) async fn parse(app: &App, job: &app::JobRow) -> Result<(), app::AppEr
                 .finish_parse_cancelled(&target, (page - 1) as i64, chunk_count)
                 .await;
         }
-        let nodes = page_nodes(&target, page, text);
-        let plans = engine_rag::chunk_page(target.revision_id.0, page, text, chunks_done as i32);
+        let owner = target.clone();
+        let Some((nodes, plans)) = work(
+            app,
+            &target,
+            &control,
+            |_| "E-PDF-001",
+            move || {
+                let nodes = page_nodes(&owner, page, &text);
+                let plans =
+                    engine_rag::chunk_page(owner.revision_id.0, page, &text, chunks_done as i32);
+                if plans.iter().any(|plan| !text.contains(&plan.text)) {
+                    return Err("本文と引用が一致しません");
+                }
+                Ok((nodes, plans))
+            },
+        )
+        .await?
+        else {
+            return Ok(());
+        };
         if plans.is_empty() {
             coverage.no_text(json!({"page":page}));
         }
         let mut chunks = Vec::with_capacity(plans.len());
         let mut evidence = Vec::with_capacity(plans.len());
         for plan in &plans {
-            if !text.contains(&plan.text) {
-                return Err(app::AppError::Validation(
-                    "evidence quote is not a substring of page text".into(),
-                ));
-            }
-            let embedding = engine_rag::embed(&plan.text);
             let locator = json!({
                 "kind": "pdf",
                 "page": plan.page,
@@ -197,7 +245,7 @@ pub(super) async fn parse(app: &App, job: &app::JobRow) -> Result<(), app::AppEr
                 locator: locator.clone(),
                 node_path: vec!["DOCUMENT".into(), format!("SECTION:{page}")],
                 metadata: json!({"page": page, "parser": "in-process-pdf", "tokenizer": "lindera-ipadic", "tokenizer_version": engine_rag::TOKENIZER_VERSION}),
-                embedding,
+                embedding: vec![],
             });
             evidence.push(app::EvidenceDraft {
                 id: Uuid::new_v5(&ID_NAMESPACE, format!("evidence:{chunk_id}").as_bytes()),
@@ -281,23 +329,29 @@ struct OfficePageView<'a> {
 async fn process_docx(
     app: &App,
     target: &ParseTarget,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     start_page: i32,
     start_chunks: i64,
 ) -> Result<(), app::AppError> {
-    let ingest = match crate::docx::read(
+    let control = extraction_budget();
+    let _guard = CancelOnDrop(control.clone());
+    let signal = control.clone();
+    let (project, document, revision) = (
         target.project_id.0,
         target.document_id.0,
         target.revision_id.0,
-        &target.object_key,
-        bytes,
-    ) {
-        Ok(ingest) => ingest,
-        Err(error) => {
-            app.finish_parse_failure(target, error.code(), &error.message())
-                .await?;
-            return Ok(());
-        }
+    );
+    let key = target.object_key.clone();
+    let Some(ingest) = work(
+        app,
+        target,
+        &control,
+        crate::docx::DocxError::code,
+        move || crate::docx::read_controlled(project, document, revision, &key, bytes, signal),
+    )
+    .await?
+    else {
+        return Ok(());
     };
     let pages: Vec<OfficePageView<'_>> = ingest
         .pages
@@ -316,23 +370,29 @@ async fn process_docx(
 async fn process_pptx(
     app: &App,
     target: &ParseTarget,
-    bytes: &[u8],
+    bytes: Vec<u8>,
     start_page: i32,
     start_chunks: i64,
 ) -> Result<(), app::AppError> {
-    let ingest = match crate::pptx::read(
+    let control = extraction_budget();
+    let _guard = CancelOnDrop(control.clone());
+    let signal = control.clone();
+    let (project, document, revision) = (
         target.project_id.0,
         target.document_id.0,
         target.revision_id.0,
-        &target.object_key,
-        bytes,
-    ) {
-        Ok(ingest) => ingest,
-        Err(error) => {
-            app.finish_parse_failure(target, error.code(), &error.message())
-                .await?;
-            return Ok(());
-        }
+    );
+    let key = target.object_key.clone();
+    let Some(ingest) = work(
+        app,
+        target,
+        &control,
+        crate::pptx::PptxError::code,
+        move || crate::pptx::read_controlled(project, document, revision, &key, bytes, signal),
+    )
+    .await?
+    else {
+        return Ok(());
     };
     let pages: Vec<OfficePageView<'_>> = ingest
         .pages
@@ -416,11 +476,21 @@ impl Drop for CancelOnDrop {
     }
 }
 
-async fn work<T: Send + 'static>(
+fn extraction_budget() -> Control {
+    Control {
+        deadline: Some(Instant::now() + Duration::from_secs(300)),
+        ..Default::default()
+    }
+}
+
+// Heavy decoders run outside Tokio's reactor. A stop is cooperative: the
+// owner waits for its blocking step to exit before releasing the worker slot.
+async fn work<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
     app: &App,
     target: &ParseTarget,
     control: &Control,
-    step: impl FnOnce() -> Result<T, IngestError> + Send + 'static,
+    code: fn(&E) -> &'static str,
+    step: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<Option<T>, app::AppError> {
     let mut task = tokio::task::spawn_blocking(step);
     let outcome = loop {
@@ -436,15 +506,32 @@ async fn work<T: Send + 'static>(
             }
         }
     };
+    if control
+        .deadline
+        .is_some_and(|deadline| Instant::now() >= deadline)
+    {
+        let timeout = if is_xlsx(target) {
+            "E-XLSX-006"
+        } else {
+            "E-PARSE-TIMEOUT"
+        };
+        app.finish_parse_failure(
+            target,
+            timeout,
+            "抽出時間が5分を超えました。原本の分割を検討してください",
+        )
+        .await?;
+        return Ok(None);
+    }
     match outcome {
         Ok(Ok(value)) => Ok(Some(value)),
         Ok(Err(error)) => {
-            app.finish_parse_failure(target, error.code(), &error.message())
+            app.finish_parse_failure(target, code(&error), &error.to_string())
                 .await?;
             Ok(None)
         }
         Err(error) => Err(app::AppError::Validation(format!(
-            "表計算ワーカーの処理が中断されました: {error}"
+            "文書ワーカーの処理が中断されました: {error}"
         ))),
     }
 }
@@ -458,14 +545,11 @@ async fn process_xlsx(
     let include_hidden = std::env::var("XLSX_INCLUDE_HIDDEN")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let control = Control {
-        deadline: Some(Instant::now() + Duration::from_secs(300)),
-        ..Default::default()
-    };
+    let control = extraction_budget();
     let _guard = CancelOnDrop(control.clone());
     let file_size = u64::try_from(target.file_size).unwrap_or(u64::MAX);
     let signal = control.clone();
-    let Some(mut reader) = work(app, target, &control, move || {
+    let Some(mut reader) = work(app, target, &control, IngestError::code, move || {
         WorkbookReader::open(file_size, bytes, include_hidden, signal)
     })
     .await?
@@ -493,19 +577,18 @@ async fn process_xlsx(
             return app.finish_parse_cancelled(target, 0, 0).await;
         }
         let name = target.object_key.clone();
-        let Some((next, (page, warnings))) = work(app, target, &control, move || {
-            let result = reader.next_page(project, document, revision, &name)?;
-            Ok((reader, result))
-        })
-        .await?
+        let Some((next, (page, warnings))) =
+            work(app, target, &control, IngestError::code, move || {
+                let result = reader.next_page(project, document, revision, &name)?;
+                Ok((reader, result))
+            })
+            .await?
         else {
             return Ok(());
         };
         reader = next;
         coverage.workbook(&warnings, &[]);
-        if page.chunks.is_empty() {
-            coverage.no_text(json!({"sheet":page.sheet}));
-        }
+        coverage.worksheet(&page);
         chunks_done += page.chunks.len() as i64;
         if page.index <= start_page {
             // Recompute coverage and ordinals only. Never replace previously staged pages.

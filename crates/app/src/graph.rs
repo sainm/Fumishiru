@@ -241,7 +241,13 @@ impl App {
         project: ProjectId,
     ) -> Result<GraphStatsResponse, AppError> {
         self.require_graph_read(auth, project).await?;
-        let mut tx = self.store().begin_scoped(project).await?;
+        let projection_mode = self.store().projection_mode();
+        let mut tx = self.store().begin_graph_snapshot(project).await?;
+        let rebuild_required = self
+            .store()
+            .projection_gap(&mut tx, project.0)
+            .await?
+            .is_some();
         let (pg_nodes, pg_relationships) = self
             .store()
             .graph_project_counts(&mut tx, project.0)
@@ -263,13 +269,18 @@ impl App {
         store::commit(tx).await?;
         // **未接続と 0 件を区別する。** `unwrap_or((0,0))` だと Neo4j を止めただけで
         // drift_rate が 1.0 になり「100% 漂流」の誤報になる。
-        let counts = neo4j_counts(project.0).await;
+        let counts = neo4j_counts(projection_mode, project.0).await;
         let (neo4j_nodes, neo4j_relationships) = match counts {
             Some((nodes, relationships)) => (Some(nodes), Some(relationships)),
             None => (None, None),
         };
-        let drift_rate = counts.map(|counts| graph_drift((pg_nodes, pg_relationships), counts));
+        // 同数のまま内容が変わった場合も、再構築前は整合と表示しない。
+        let drift_rate = counts
+            .filter(|_| !rebuild_required)
+            .map(|counts| graph_drift((pg_nodes, pg_relationships), counts));
         Ok(GraphStatsResponse {
+            projection_mode,
+            rebuild_required,
             pg_nodes,
             pg_relationships,
             neo4j_nodes,
@@ -280,7 +291,8 @@ impl App {
             pending_events,
             last_drift_checked_at: drift.as_ref().map(|row| row.0),
             last_drift_rate: drift.as_ref().map(|row| row.1),
-            drift_degraded: drift.as_ref().map(|row| row.2).unwrap_or(false),
+            drift_degraded: projection_mode == contracts::GraphProjectionMode::Live
+                && (rebuild_required || drift.as_ref().is_some_and(|row| row.2)),
             last_build: build.map(|row| contracts::GraphBuildView {
                 build_id: row.0,
                 status: row.1,
@@ -813,6 +825,11 @@ impl App {
         if !Permission::ProviderManage.writable_by(role) {
             return Err(AppError::Forbidden("provider:manage がありません".into()));
         }
+        if self.store().projection_mode() != contracts::GraphProjectionMode::Live {
+            return Err(AppError::CapabilityUnsupported(
+                "Neo4j 投影は停止中です。PostgreSQL の文書構造は引き続き参照できます".into(),
+            ));
+        }
         let mut tx = self.store().begin_scoped(project).await?;
         self.store()
             .lock_import_key(&mut tx, project.0, "graph:rebuild")
@@ -882,7 +899,7 @@ impl App {
         project: ProjectId,
         claim: Option<crate::job::JobClaim>,
     ) -> Result<contracts::GraphRebuildResponse, AppError> {
-        let projector = neo4j_projector().ok_or_else(|| {
+        let projector = neo4j_projector(self.store().projection_mode()).ok_or_else(|| {
             AppError::CapabilityUnsupported("Neo4j projector が設定されていません".into())
         })?;
         projector
@@ -900,6 +917,10 @@ impl App {
             ));
         }
         let mut snapshot = self.store().begin_graph_snapshot(project).await?;
+        let gap = self
+            .store()
+            .projection_gap(&mut snapshot, project.0)
+            .await?;
         let base_seq = self
             .store()
             .graph_outbox_head_seq(&mut snapshot, project.0)
@@ -1087,6 +1108,7 @@ impl App {
                 return Ok(aborted(entity_count, relationship_count));
             }
             if shadow != expected
+                || self.store().projection_gap(&mut tx, project.0).await? != gap
                 || self
                     .store()
                     .graph_outbox_head_seq(&mut tx, project.0)
@@ -1127,6 +1149,11 @@ impl App {
                 .await?
             {
                 return Err(AppError::Validation("投影状態を確定できません".into()));
+            }
+            if let Some(generation) = gap {
+                if !self.store().acknowledge_projection_rebuild(&mut tx, project.0, build_id, generation).await? {
+                    return Err(AppError::Validation("再構築中に未投影の更新が発生しました。再実行してください".into()));
+                }
             }
             if let Some(c)=claim{
                 self.finish_claim_in(&mut tx,c,contracts::JobStatus::Succeeded,vec![],
@@ -1202,7 +1229,7 @@ impl App {
         let build_id = aborted.as_ref().map(|(id, _)| *id);
         let mut shadow_deleted = false;
         if let Some((_, label)) = &aborted {
-            if let Some(projector) = neo4j_projector() {
+            if let Some(projector) = neo4j_projector(self.store().projection_mode()) {
                 projector
                     .delete_label(&project.0.to_string(), label)
                     .await
@@ -1221,10 +1248,15 @@ impl App {
         &self,
         project: ProjectId,
     ) -> Result<contracts::GraphDriftView, AppError> {
-        let projector = neo4j_projector().ok_or_else(|| {
+        let projector = neo4j_projector(self.store().projection_mode()).ok_or_else(|| {
             AppError::CapabilityUnsupported("Neo4j projector が設定されていません".into())
         })?;
-        let mut tx = self.store().begin_scoped(project).await?;
+        let mut tx = self.store().begin_graph_snapshot(project).await?;
+        let rebuild_required = self
+            .store()
+            .projection_gap(&mut tx, project.0)
+            .await?
+            .is_some();
         let (pg_nodes, pg_relationships) = self
             .store()
             .graph_project_counts(&mut tx, project.0)
@@ -1238,7 +1270,7 @@ impl App {
             (pg_nodes, pg_relationships),
             (neo4j_nodes, neo4j_relationships),
         );
-        let degraded = drift_rate > 0.0;
+        let degraded = rebuild_required || drift_rate > 0.0;
         let mut tx = self.store().begin_scoped(project).await?;
         self.store()
             .insert_projection_drift(
@@ -1352,13 +1384,16 @@ fn edge(row: store::GraphEdgeRow) -> GraphEdge {
     }
 }
 
-async fn neo4j_counts(project_id: Uuid) -> Option<(i64, i64)> {
-    let projector = neo4j_projector()?;
+async fn neo4j_counts(
+    mode: contracts::GraphProjectionMode,
+    project_id: Uuid,
+) -> Option<(i64, i64)> {
+    let projector = neo4j_projector(mode)?;
     projector.count_project(&project_id.to_string()).await.ok()
 }
 
-fn neo4j_projector() -> Option<engine_graph::Neo4jProjector> {
-    if std::env::var("NEO4J_DISABLED").ok().as_deref() == Some("1") {
+fn neo4j_projector(mode: contracts::GraphProjectionMode) -> Option<engine_graph::Neo4jProjector> {
+    if mode != contracts::GraphProjectionMode::Live {
         return None;
     }
     let uri = std::env::var("NEO4J_URI").unwrap_or_else(|_| "bolt://localhost:7687".to_string());

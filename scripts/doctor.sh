@@ -40,6 +40,7 @@ if [ "$fail" = 0 ]; then
     echo 'ホストから接続できません。公開ポート 3000・8080 を確認してください' >&2
     exit 1
   fi
+  ./scripts/doctor-storage.sh dev "${compose[@]:2}"
   echo '準備完了: http://localhost:3000 — 新規環境のみ初回 OWNER を登録してください'
 fi
 exit "$fail"

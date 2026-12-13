@@ -1,0 +1,11 @@
+# Set all three client settings; do not silently fall back on incomplete OIDC config.
+services:
+  api:
+    environment:
+      FUMISHIRU_OIDC: "1"
+      OIDC_ISSUER: "${OIDC_ISSUER:?HTTPS issuer required}"
+      OIDC_CLIENT_ID: "${OIDC_CLIENT_ID:?OIDC client required}"
+      OIDC_ROLE_MODE: "${OIDC_ROLE_MODE:?Specify manual or directory}"
+    secrets: [oidc_client_secret]
+secrets:
+  oidc_client_secret: {file: "${FUMISHIRU_SECRETS_DIR:?External secrets directory required}/oidc_client_secret"}

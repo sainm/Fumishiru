@@ -5,8 +5,8 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use contracts::{
-    CreateIndexBuildRequest, CreateIndexBuildResponse, ErrorCode, IndexBuildListResponse,
-    IndexBuildSummary,
+    ActivateIndexBuildRequest, CreateIndexBuildRequest, CreateIndexBuildResponse, ErrorCode,
+    IndexBuildListResponse, IndexBuildSummary,
 };
 use uuid::Uuid;
 
@@ -80,8 +80,10 @@ pub(crate) async fn create_index_build(
         ("pid" = uuid::Uuid, Path, description = "Project ID"),
         ("bid_activate" = String, Path, description = "Index build ID with :activate suffix")
     ),
+    request_body = ActivateIndexBuildRequest,
     responses(
         (status = 200, body = IndexBuildSummary),
+        (status = 409, body = contracts::Problem),
         (status = 400, body = contracts::Problem),
         (status = 403, body = contracts::Problem)
     )
@@ -92,7 +94,9 @@ pub(crate) async fn activate_index_build(
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
     Path((_pid, bid)): Path<(String, String)>,
+    request: Result<Json<ActivateIndexBuildRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<IndexBuildSummary>, ApiError> {
+    let Json(req) = request.map_err(|_| ApiError::new(ErrorCode::ValidationSchema, &trace))?;
     let raw = bid
         .strip_suffix(":activate")
         .ok_or_else(|| ApiError::new(ErrorCode::ValidationSchema, &trace))?;
@@ -101,7 +105,13 @@ pub(crate) async fn activate_index_build(
         .map_err(|_| ApiError::new(ErrorCode::ValidationSchema, &trace))?;
     let response = state
         .app
-        .activate_index_build(&auth, scope.project, build_id, Some(trace.0.clone()))
+        .activate_index_build(
+            &auth,
+            scope.project,
+            build_id,
+            req.expected_active_build_id,
+            Some(trace.0.clone()),
+        )
         .await
         .map_err(|e| ApiError::from_app(e, &trace))?;
     Ok(Json(response))

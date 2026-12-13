@@ -482,25 +482,54 @@ impl App {
         ))
     }
 
-    /// 実行記録の一覧（管理画面の入口）。
+    /// 指定なしは本人のみ。プロジェクト全体の履歴を読む操作は権限を確認し、
+    /// 監査記録の保存が成功した場合に限り応答する。監査には検索文を複製しない。
     pub async fn retrieval_runs(
         &self,
         auth: &Authenticated,
         project: ProjectId,
         limit: i64,
+        project_audit: bool,
+        trace: &str,
     ) -> Result<RetrievalRunListResponse, AppError> {
+        let mut tx = self.store().begin_scoped(project).await?;
         let role = self
-            .role_in(auth.user_id, project)
+            .store()
+            .role_in(&mut tx, auth.user_id, project)
             .await?
             .ok_or(AppError::NotFound(ErrorCode::NotFound))?;
-        if !Permission::Search.access_for(role).can_read() {
-            return Err(AppError::Forbidden("knowledge:read がありません".into()));
+        let permission = if project_audit {
+            Permission::AuditQuery
+        } else {
+            Permission::Search
+        };
+        if !permission.access_for(role).can_read() {
+            return Err(AppError::Forbidden("検索履歴の参照権限がありません".into()));
         }
-        let mut tx = self.store().begin_scoped(project).await?;
+        let author = (!project_audit).then_some(auth.user_id.0);
         let rows = self
             .store()
-            .retrieval_runs(&mut tx, project.0, limit.clamp(1, 100))
+            .retrieval_runs(&mut tx, project.0, author, limit.clamp(1, 100))
             .await?;
+        if project_audit {
+            self.store()
+                .append_audit(
+                    &mut tx,
+                    &store::AuditDraft {
+                        project_id: Some(project.0),
+                        actor_type: "USER".into(),
+                        actor_id: auth.user_id.to_string(),
+                        action: "knowledge.retrieval_history.read".into(),
+                        target_type: Some("project".into()),
+                        target_id: Some(project.to_string()),
+                        input_digest: None,
+                        result: "SUCCESS".into(),
+                        detail: serde_json::json!({"scope":"project","returned":rows.len()}),
+                        trace_id: Some(trace.to_owned()),
+                    },
+                )
+                .await?;
+        }
         store::commit(tx).await?;
         Ok(RetrievalRunListResponse {
             items: rows

@@ -280,10 +280,18 @@ impl App {
         project: ProjectId,
         actor: UserId,
         user: UserId,
-        role: Role,
-        preserve_role: bool,
+        request: contracts::UpdateMemberRoleRequest,
         trace_id: &str,
     ) -> Result<(), AppError> {
+        let role = request.role;
+        if !matches!(request.expected_role_source.as_str(), "SCIM" | "MANUAL")
+            || (request.preserve_role
+                && (request.expected_role != role || request.expected_role_source != "SCIM"))
+        {
+            return Err(AppError::Validation(
+                "変更前のロールと設定元を確認してください".into(),
+            ));
+        }
         let mut tx = self.store().begin_scoped(project).await?;
         self.store().lock_role_changes(&mut tx, project).await?;
         let members = self.store().list_members(&mut tx, project).await?;
@@ -299,10 +307,11 @@ impl App {
             .iter()
             .find(|m| m.user_id == user)
             .ok_or(AppError::NotFound(ErrorCode::NotFound))?;
-        if preserve_role && (target.role != role || target.role_source != "SCIM") {
-            return Err(AppError::Validation(
-                "権限の設定が変わりました。一覧を更新してください".into(),
-            ));
+        // プロジェクトロック取得後、手動変更と同期からの切替を同じ条件で判定。
+        if target.role != request.expected_role
+            || target.role_source != request.expected_role_source
+        {
+            return Err(AppError::Conflict(ErrorCode::ConflictMemberChanged));
         }
         if !keeps_active_owner(&owners, user, role) {
             return Err(AppError::Validation(

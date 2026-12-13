@@ -24,6 +24,23 @@ pub const DOCX_MIME: &str =
 pub const PPTX_MIME: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.presentation";
 
+/// Validate only under the document lock, after checking durable replay receipts.
+/// An omitted pending ID means "there was no pending revision", never "discard any".
+fn check_revision_base(
+    current: Option<Uuid>,
+    pending: Option<Uuid>,
+    expected_current: Option<RevisionId>,
+    expected_pending: Option<RevisionId>,
+) -> Result<(), AppError> {
+    if current.is_none()
+        || expected_current.map(|id| id.0) != current
+        || expected_pending.map(|id| id.0) != pending
+    {
+        return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
+    }
+    Ok(())
+}
+
 pub fn is_supported_mime(mime: &str) -> bool {
     mime.eq_ignore_ascii_case(PDF_MIME)
         || mime.eq_ignore_ascii_case(XLSX_MIME)
@@ -168,6 +185,12 @@ impl App {
             .ok_or_else(Self::not_found_document)?;
         if !Permission::DocumentIngest.access_for(role).can_write() {
             return Err(AppError::Forbidden("document:write がありません".into()));
+        }
+        if req.expected_current_revision_id.is_some() || req.expected_pending_revision_id.is_some()
+        {
+            return Err(AppError::Validation(
+                "新規登録に改版条件は指定できません".into(),
+            ));
         }
         if req.title.trim().is_empty() || req.title.chars().count() > 500 {
             return Err(AppError::Validation("title は 1〜500 文字です".into()));
@@ -479,6 +502,16 @@ impl App {
         if doc.project_id != project.0 {
             return Err(AppError::NotFound(ErrorCode::NotFoundDocument));
         }
+        let pending = self
+            .store()
+            .pending_revision_of(&mut tx, document_id.0)
+            .await?;
+        check_revision_base(
+            doc.current_revision_id,
+            pending,
+            req.expected_current_revision_id,
+            req.expected_pending_revision_id,
+        )?;
         if let Some(label) = req
             .source_revision
             .as_deref()
@@ -528,7 +561,8 @@ impl App {
                 actor_id: auth.user_id.to_string(), action: "document.revision.reopen".into(),
                 target_type: Some("document".into()), target_id: Some(document_id.to_string()),
                 input_digest: Some(content_hash), result: "SUCCESS".into(),
-                detail: json!({"revision_id":existing_revision, "source_revision":old.source_revision}),
+                detail: json!({"revision_id":existing_revision, "source_revision":old.source_revision,
+                    "base_revision_id":doc.current_revision_id, "replaced_pending_revision_id":pending}),
                 trace_id: trace.clone(),
             }).await?;
             let job_id = if parse {
@@ -605,6 +639,8 @@ impl App {
                     result: "SUCCESS".into(),
                     detail: json!({
                         "revision_id": revision_id.to_string(),
+                        "base_revision_id": doc.current_revision_id,
+                        "replaced_pending_revision_id": pending,
                         "source_revision": req.source_revision,
                         "object_key": req.object_key,
                         "mime_type": mime_type,
@@ -775,11 +811,12 @@ impl App {
             .pending_revision_of(&mut tx, document_id.0)
             .await?;
         let preserve_pending = if let Some(request) = &request {
-            if previous != Some(request.expected_current_revision_id.0)
-                || pending != request.expected_pending_revision_id.map(|id| id.0)
-            {
-                return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
-            }
+            check_revision_base(
+                previous,
+                pending,
+                Some(request.expected_current_revision_id),
+                request.expected_pending_revision_id,
+            )?;
             request.pending_policy != PendingRevisionPolicy::Discard
         } else {
             true
@@ -906,6 +943,9 @@ impl App {
                     doc_type: parse_doc_type(&r.doc_type),
                     business_domain: r.business_domain,
                     current_revision_id: r.current_revision_id.map(RevisionId),
+                    pending_revision_id: r.pending_revision_id.map(RevisionId),
+                    pending_source_revision: r.pending_source_revision,
+                    pending_parse_status: r.pending_parse_status,
                     sheet_count: 0,
                     page_count: r.page_count,
                     chunk_count: r.chunk_count,
@@ -1345,5 +1385,38 @@ mod immutable_object_tests {
             Err(AppError::Validation(_))
         ));
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod revision_base_tests {
+    use super::*;
+
+    #[test]
+    fn append_requires_both_observed_ids_and_never_blindly_replaces_pending() {
+        let current = RevisionId::new();
+        let pending = RevisionId::new();
+        let other = RevisionId::new();
+        assert!(check_revision_base(Some(current.0), None, Some(current), None).is_ok());
+        assert!(check_revision_base(
+            Some(current.0),
+            Some(pending.0),
+            Some(current),
+            Some(pending)
+        )
+        .is_ok());
+        for (current_seen, pending_seen) in [
+            (None, None),
+            (Some(current), None),
+            (Some(other), Some(pending)),
+            (Some(current), Some(other)),
+        ] {
+            assert!(matches!(
+                check_revision_base(Some(current.0), Some(pending.0), current_seen, pending_seen),
+                Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded))
+            ));
+        }
+        assert!(check_revision_base(Some(pending.0), None, Some(current), None).is_err());
+        assert!(check_revision_base(Some(current.0), None, None, None).is_err());
     }
 }

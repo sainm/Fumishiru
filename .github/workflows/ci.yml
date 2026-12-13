@@ -113,13 +113,18 @@ jobs:
           docker compose config --quiet
           docker compose -f docker-compose.yml -f docker-compose.graph.yml config --quiet
           python3 scripts/test_disposable_db.py
+          python3 scripts/test_originals.py -v
+          python3 scripts/test_release_profile.py -v
       - name: clean deployment
         run: |
           docker compose up -d --build --wait --wait-timeout 120
           ./scripts/doctor.sh
+          FUMISHIRU_DISPOSABLE_COMPOSE=1 ./scripts/verify-shared-storage.sh
           docker compose exec -T db psql -X -U postgres -d systivra -Atc "SHOW server_version_num" | grep -E '^16[0-9]{4}$'
           curl --fail --retry 20 --retry-all-errors --retry-delay 2 http://127.0.0.1:8080/readyz
           curl --fail --retry 10 --retry-all-errors --retry-delay 2 http://127.0.0.1:3000/
+      - name: Release profile configuration and private TLS ingress against the CI API
+        run: FUMISHIRU_DISPOSABLE_COMPOSE=1 ./scripts/verify-release-ingress.sh
       - name: bootstrap and sign in as the first owner
         run: python3 scripts/verify-bootstrap-owner.py --compose --base http://localhost:3000
       - name: knowledge import and historical evidence
@@ -129,7 +134,9 @@ jobs:
           python3 scripts/knowledge-release-smoke.py --base http://localhost:3000 --seed-compose
           FUMISHIRU_DISPOSABLE_COMPOSE=1 python3 scripts/knowledge-edition-acceptance.py --compose --base http://localhost:3000
           FUMISHIRU_DISPOSABLE_COMPOSE=1 python3 scripts/bulk-import-smoke.py --compose --base http://localhost:3000
-      - name: Restore encrypted 036 and current fixtures into isolated PG16, Neo4j, API and worker
+          FUMISHIRU_DISPOSABLE_COMPOSE=1 python3 scripts/parser-publication-smoke.py --compose --base http://localhost:3000
+          ./scripts/doctor.sh
+      - name: Restore encrypted 036 and current on PG16 with and without Neo4j
         run: |
           set -euo pipefail
           export RESTORE_API_IMAGE="$(docker compose images -q api | head -1)"
@@ -151,13 +158,17 @@ jobs:
           test "$(docker inspect -f '{{.State.ExitCode}}' "$generator")" = 0
           docker cp "$generator:/tmp/fixtures/." "$fixture_root/"
           failed=0
-          for version in 036 current; do
-            if BACKUP_ENCRYPTION_KEY="$FUMISHIRU_DRILL_KEY" ./scripts/restore-drill.sh "$fixture_root/$version"; then
-              cp data/phase8/restore-drill.json "$RUNNER_TEMP/restore-$version.json"
-            else
-              echo "::error::Restore failed: $version"
-              failed=1
-            fi
+          for mode in pg-only graph; do
+            for version in 036 current; do
+              if RESTORE_MODE="$mode" BACKUP_ENCRYPTION_KEY="$FUMISHIRU_DRILL_KEY" ./scripts/restore-drill.sh "$fixture_root/$version"; then
+                report="$RUNNER_TEMP/restore-$mode-$version.json"
+                cp data/phase8/restore-drill.json "$report"
+                python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); graph=sys.argv[2]=="graph"; assert r["mode"]==sys.argv[2] and r["projection"]==("verified" if graph else "disabled") and r["projects"] and all(p["drift_rate"]==(0 if graph else None) for p in r["projects"])' "$report" "$mode"
+              else
+                echo "::error::Restore failed: $mode $version"
+                failed=1
+              fi
+            done
           done
           exit "$failed"
       - name: deployment logs

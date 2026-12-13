@@ -82,7 +82,104 @@ async fn bounded_read(path: &Path, limit: u64) -> Result<Vec<u8>, AppError> {
     Ok(bytes)
 }
 
+/// Compare normalized entries and their actual content, not just file names.
+/// Exact duplicates retain the existing SKIP/FAIL semantics. REINDEX must never
+/// schedule two independent attempts for the same source in a single batch.
+fn validate_source_rows(rows: &[Value], mode: BulkImportMode) -> Result<(), AppError> {
+    let mut sources = std::collections::HashMap::new();
+    for row in rows {
+        let Some(source) = row["entry"]["source_id"].as_str() else {
+            continue;
+        };
+        let first: &Value = sources.entry(source).or_insert(row);
+        if first["line"] != row["line"]
+            && (mode == BulkImportMode::Reindex
+                || first["entry"] != row["entry"]
+                || first["hash"] != row["hash"])
+        {
+            return Err(invalid(&format!(
+                "同じ source_id の明細が競合しています（{} 行目と {} 行目）。1 回の取込では 1 版だけを指定してください",
+                first["line"], row["line"]
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl App {
+    pub async fn rebind_import_source(
+        &self,
+        auth: &Authenticated,
+        project: ProjectId,
+        req: contracts::RebindImportSourceRequest,
+        trace: Option<String>,
+    ) -> Result<(), AppError> {
+        let db = self.store();
+        let mut tx = db.begin_scoped(project).await?;
+        if !db.lock_rebind_owner(&mut tx, auth.user_id.0).await? {
+            return Err(AppError::Forbidden(
+                "再紐付けはオーナーのみ実行できます".into(),
+            ));
+        }
+        let source = &req.source_id;
+        let prior = req.expected_deleted_document_id.0;
+        let target = req.replacement_document_id.0;
+        if source.trim().is_empty()
+            || source.len() > 512
+            || source.contains('\0')
+            || prior == target
+        {
+            return Err(invalid("取込元・削除済み文書・再登録先を確認してください"));
+        }
+        db.lock_import_key(&mut tx, project.0, &format!("source:{source}"))
+            .await?;
+        if !db.lock_document(&mut tx, target).await? {
+            return Err(Self::not_found_document());
+        }
+        check_revision_base(
+            db.current_revision_of(&mut tx, target).await?,
+            db.pending_revision_of(&mut tx, target).await?,
+            Some(req.expected_current_revision_id),
+            None,
+        )?;
+        let revision = db
+            .find_revision(&mut tx, req.expected_current_revision_id.0)
+            .await?
+            .ok_or_else(Self::not_found_document)?;
+        if revision.document_id != target
+            || revision.status != "CURRENT"
+            || revision.parsed_at.is_none()
+        {
+            return Err(invalid("再登録先には解析済みの現行版が必要です"));
+        }
+        self.verified_revision_bytes(&revision).await?;
+        if !db
+            .rebind_deleted_source(&mut tx, source, prior, target)
+            .await?
+        {
+            return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
+        }
+        db.append_audit(
+            &mut tx,
+            &store::AuditDraft {
+                project_id: Some(project.0),
+                actor_type: "USER".into(),
+                actor_id: auth.user_id.to_string(),
+                action: "document.import_source.rebind".into(),
+                target_type: Some("document".into()),
+                target_id: Some(target.to_string()),
+                input_digest: Some(revision.content_hash),
+                result: "SUCCESS".into(),
+                trace_id: trace,
+                detail: json!({"source_id":source, "deleted_document_id":prior,
+                "replacement_document_id":target, "current_revision_id":revision.id}),
+            },
+        )
+        .await?;
+        store::commit(tx).await?;
+        Ok(())
+    }
+
     pub async fn enqueue_bulk_import(
         &self,
         auth: &Authenticated,
@@ -113,6 +210,9 @@ impl App {
         let mut rows = Vec::new();
         let mut detached = None;
         let mut remaining = INLINE_BYTES;
+        // The inline payload budget is 16 MiB. Keep it in memory until all
+        // source identities have passed preflight, before writing any objects.
+        let mut staged = Vec::new();
         let mut inline_files = 0;
         for (i, raw) in text
             .lines()
@@ -165,7 +265,7 @@ impl App {
             let content = match bounded_read(&path, remaining).await {
                 Ok(content) => content,
                 Err(AppError::Validation(reason)) => {
-                    rows.push(json!({"line":line,"path":entry.path,"error":reason}));
+                    rows.push(json!({"line":line,"path":entry.path,"entry":entry,"error":reason}));
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -173,12 +273,16 @@ impl App {
             remaining -= content.len() as u64;
             let hash = digest(&content);
             let object = format!("raw/{project}/bulk/{hash}");
-            self.put_object(&object, &content).await?;
+            staged.push((object, content));
             rows.push(json!({"line":line,"path":entry.path,"entry":entry,"hash":hash}));
         }
         let estimated_files = rows.len() as i64;
         if rows.is_empty() {
             return Err(invalid("取込対象がありません"));
+        }
+        validate_source_rows(&rows, req.mode)?;
+        for (object, content) in staged {
+            self.put_object(&object, &content).await?;
         }
         let snapshot = serde_json::to_vec(&json!({
             "project_id":project, "manifest":req.manifest_url, "manifest_hash":digest(&bytes),
@@ -274,6 +378,8 @@ impl App {
         let rows = snapshot["rows"]
             .as_array()
             .ok_or_else(|| invalid("取込明細がありません"))?;
+        // Also protect queued manifests admitted by an older server before an upgrade.
+        validate_source_rows(rows, mode)?;
         if preflight.is_some() {
             let manifest = snapshot["manifest"]
                 .as_str()
@@ -527,7 +633,7 @@ impl App {
         let existing = db.source_document(tx, source).await?;
         if let Some(doc) = existing {
             if !db.lock_document(tx, doc).await? {
-                return Err(Self::not_found_document());
+                return Err(invalid("取込元に紐付く文書は削除済みです。オーナーが再登録先を確認し、再紐付けしてから再投入してください"));
             }
         }
         let label = item
@@ -574,12 +680,37 @@ impl App {
             if mode == BulkImportMode::Reindex {
                 return Err(invalid("再索引対象の版がありません"));
             }
+            let expected = item.entry.expected_current_revision_id;
+            let expected_pending = item.entry.expected_pending_revision_id;
             let doc = match existing {
                 Some(id) => {
-                    db.supersede_pending_revision(tx, id).await?;
+                    let doc = db
+                        .find_document(tx, id)
+                        .await?
+                        .ok_or_else(Self::not_found_document)?;
+                    let pending = db.pending_revision_of(tx, id).await?;
+                    // An unguarded feed can advance an idle, unchanged source.
+                    // It cannot discard a pending edition or overtake a publication
+                    // (or an owner rebind) made after this batch was accepted.
+                    if expected.is_some() || expected_pending.is_some() || pending.is_some() {
+                        check_revision_base(
+                            doc.current_revision_id,
+                            pending,
+                            expected,
+                            expected_pending,
+                        )?;
+                    } else if doc.updated_at > job.created_at {
+                        return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
+                    }
+                    if pending.is_some() {
+                        db.supersede_pending_revision(tx, id).await?;
+                    }
                     id
                 }
                 None => {
+                    if expected.is_some() || expected_pending.is_some() {
+                        return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
+                    }
                     let id = Uuid::new_v4();
                     let title = item
                         .entry
@@ -650,7 +781,9 @@ impl App {
             project_id:Some(project),actor_type:"SYSTEM".into(),actor_id:"fumishiru-worker".into(),
             action:"document.bulk_import.registered".into(),target_type:Some("document".into()),
             target_id:Some(document.to_string()),input_digest:Some(item.hash),result:"QUEUED".into(),
-            detail:json!({"batch_job_id":job.id,"source_id":source,"line":line,"job_id":child.job.id,"revision_id":revision}),
+            detail:json!({"batch_job_id":job.id,"source_id":source,"line":line,"job_id":child.job.id,"revision_id":revision,
+                "expected_current_revision_id":item.entry.expected_current_revision_id,
+                "expected_pending_revision_id":item.entry.expected_pending_revision_id}),
             trace_id:None,
         }).await?;
         Ok(ImportResult {
@@ -674,6 +807,23 @@ struct Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_editions_are_rejected_before_staging_but_exact_repeats_are_safe() {
+        let row = json!({"line":2,"entry":{"source_id":"M1","source_revision":"r2"},"hash":"h2"});
+        let mut repeat = row.clone();
+        repeat["line"] = json!(9);
+        let same = [row.clone(), repeat.clone()];
+        assert!(validate_source_rows(&same, BulkImportMode::Incremental).is_ok());
+        assert!(validate_source_rows(&same, BulkImportMode::Reindex).is_err());
+        repeat["hash"] = json!("h3");
+        let err =
+            validate_source_rows(&[row.clone(), repeat.clone()], BulkImportMode::Full).unwrap_err();
+        assert!(err.detail().contains("2 行目と 9 行目"));
+        repeat["hash"] = json!("h2");
+        repeat["entry"]["source_revision"] = json!("r3");
+        assert!(validate_source_rows(&[row, repeat], BulkImportMode::Incremental).is_err());
+    }
 
     #[test]
     fn detached_digest_matches_immutable_storage_keys() {

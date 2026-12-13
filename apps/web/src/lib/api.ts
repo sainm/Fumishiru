@@ -127,13 +127,18 @@ export function listMembers(projectId: string): Promise<MemberListResponse> {
 
 export function updateMemberRole(
   projectId: string,
-  userId: string,
+  member: MemberListResponse["members"][number],
   role: string,
-  preserveRole = false,
 ): Promise<void> {
+  const userId = member.user_id;
   return request<void>(`/projects/${projectId}/members/${userId}`, {
     method: "PATCH",
-    body: preserveRole ? { role, preserve_role: true } : { role },
+    body: {
+      role,
+      expected_role: member.role,
+      expected_role_source: member.role_source,
+      preserve_role: member.role === role,
+    },
   });
 }
 
@@ -243,6 +248,10 @@ export function getJob(jobId: string): Promise<JobResponse> {
 
 export type HistoryEntry = JobResponse & {
   created_at: string;
+  unresolved?: boolean;
+  bulk_counts?: {
+    parsed: number; failed: number; processing: number; skipped: number; unprocessed?: number;
+  } | null;
   document_id?: string | null;
   revision_id?: string | null;
   document_title?: string | null;
@@ -269,10 +278,14 @@ export type ImportLine = {
   retry_job_id?: string | null;
 };
 
-export function projectJobs(projectId: string, cursor?: string) {
+export function projectJobs(projectId: string, cursor?: string, scope: {
+  unresolved?: boolean; revisionId?: string;
+} = {}) {
   const params = new URLSearchParams({ limit: "25" });
   if (cursor) params.set("cursor", cursor);
-  return request<{items: HistoryEntry[]; next_cursor?: string | null}>(
+  if (scope.unresolved) params.set("unresolved", "true");
+  if (scope.revisionId) params.set("revision_id", scope.revisionId);
+  return request<{items: HistoryEntry[]; next_cursor?: string | null; unresolved_count?: number}>(
     "/projects/" + projectId + "/jobs?" + params);
 }
 
@@ -385,9 +398,11 @@ export function createIndexBuild(
 export function activateIndexBuild(
   projectId: string,
   buildId: string,
+  expectedActiveBuildId: string | null,
 ): Promise<IndexBuildSummary> {
   return request<IndexBuildSummary>(`/projects/${projectId}/index-builds/${buildId}:activate`, {
     method: "POST",
+    body: { expected_active_build_id: expectedActiveBuildId },
   });
 }
 

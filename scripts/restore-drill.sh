@@ -2,6 +2,10 @@
 # KB 復旧訓練。既存の PostgreSQL / Neo4j / API には接続しない。
 set -euo pipefail
 umask 077
+# 従来の無指定では Graph の照合を維持する。障害時の暗黙の縮退は禁止。
+MODE="${RESTORE_MODE:-graph}"
+case "$MODE" in graph|pg-only) ;; *) echo "RESTORE_MODE: graph または pg-only" >&2; exit 2 ;; esac
+TOTAL_START="$(python3 -c 'import time; print(time.monotonic())')"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CHECK="$ROOT/scripts/backup_integrity.py"
 BACKUP_ROOT="${BACKUP_ROOT:-$ROOT/backups}"
@@ -87,6 +91,8 @@ docker cp "$ROOT/scripts/migrate-catchup.sh" "$PG:/tmp/rehearsal/scripts/"
 docker cp "$ROOT/migrations" "$PG:/tmp/rehearsal/"
 docker cp "$ROOT/deployment/postgres" "$PG:/tmp/rehearsal/deployment/"
 docker exec -e PGUSER=postgres "$PG" bash /tmp/rehearsal/scripts/migrate-catchup.sh drill "${adoption[@]}"
+# 古い世代の監査分区は当月を含まない場合がある。worker 稼働前のログインに必要。
+sql < "$ROOT/deployment/postgres/prepare-audit.sql"
 for role in systivra_app systivra_scheduler; do
   result="$(sql -c "SET ROLE $role" -f - < "$ROOT/crates/store/src/readiness.sql")"
   [ "$result" = "$role|t" ] || { echo "更新後の権限・スキーマ不一致: $role" >&2; exit 1; }
@@ -117,20 +123,26 @@ with tarfile.open(sys.argv[1], 'r:gz') as archive:
     archive.extractall(sys.argv[2], filter='data')
 PY
 
-GRAPH="$(docker run -d --network "$NET" --network-alias graph \
-  -e NEO4J_AUTH="neo4j/$SECRET" neo4j:5.26-community)"
-ready() { docker exec -e NEO4J_USERNAME=neo4j -e NEO4J_PASSWORD="$SECRET" "$GRAPH" cypher-shell 'RETURN 1' >/dev/null 2>&1; }
-for _ in $(seq 1 60); do
-  if ready; then break; fi
-  sleep 1
-done
-ready || { echo "訓練用 Neo4j の起動失敗" >&2; exit 1; }
+worker_mode=off
+graph_env=(-e GRAPH_PROJECTION_MODE=off -e NEO4J_DISABLED=1)
+if [ "$MODE" = graph ]; then
+  GRAPH="$(docker run -d --network "$NET" --network-alias graph \
+    -e NEO4J_AUTH="neo4j/$SECRET" neo4j:5.26-community)"
+  ready() { docker exec -e NEO4J_USERNAME=neo4j -e NEO4J_PASSWORD="$SECRET" "$GRAPH" cypher-shell 'RETURN 1' >/dev/null 2>&1; }
+  for _ in $(seq 1 60); do
+    if ready; then break; fi
+    sleep 1
+  done
+  ready || { echo "訓練用 Neo4j の起動失敗" >&2; exit 1; }
+  worker_mode=paused
+  graph_env=(-e GRAPH_PROJECTION_MODE=live -e NEO4J_DISABLED=0 -e NEO4J_URI=bolt://graph:7687 -e NEO4J_USER=neo4j -e NEO4J_PASSWORD="$SECRET")
+fi
 # ホスト側ポートは Docker が決める。署名付き PUT には同一オリジンの相対 URL を返す。
 API="$(docker run -d --network "$NET" -p 127.0.0.1::8080 \
   -e DATABASE_URL="postgres://systivra_app:$SECRET@db:5432/drill" \
   -e SESSION_SECRET="$(openssl rand -hex 32)" -e SESSION_COOKIE_SECURE=false \
   -e PUBLIC_BASE_URL="" -e PORT=8080 -e FUMISHIRU_DATA_DIR=/data \
-  -e NEO4J_URI=bolt://graph:7687 -e NEO4J_USER=neo4j -e NEO4J_PASSWORD="$SECRET" "$API_IMAGE")"
+  "${graph_env[@]}" "$API_IMAGE")"
 docker cp "$TMP/data/." "$API:/data/"
 docker exec -u 0 "$API" chown -R 10001:10001 /data
 endpoint="$(docker port "$API" 8080/tcp)"
@@ -150,6 +162,16 @@ SQL
 printf '{"login_id":"%s","password":"%s"}' "$DRILL_USER" "$DRILL_PASSWORD" | \
   call -c "$TMP/cookie" -H 'Content-Type: application/json' --data-binary @- "$BASE/api/v1/auth/login" >/dev/null
 while IFS=$'\t' read -r pid expected; do
+  if [ "$MODE" = pg-only ]; then
+    # PG 正本の文書構造は必ず確認する。未実施の投影を drift=0 と報告しない。
+    sql -v project="$pid" <<'SQL' >> "$TMP/projects.jsonl"
+SELECT json_build_object('project', :'project',
+  'nodes', (SELECT count(*) FROM graph_meta.kb_entity WHERE project_id=:'project'::uuid),
+  'relationships', (SELECT count(*) FROM graph_meta.kb_relationship WHERE project_id=:'project'::uuid),
+  'drift_rate', NULL);
+SQL
+    continue
+  fi
   url="$BASE/api/v1/projects/$pid/graph"
   call -b "$TMP/cookie" -X POST "$url/rebuild" > "$TMP/rebuild.json"
   call -b "$TMP/cookie" "$url/stats" > "$TMP/stats.json"
@@ -188,16 +210,18 @@ SQL
 )"
 WORKER="$(docker run -d --network "$NET" --volumes-from "$API" --entrypoint fumishiru-worker \
   -e DATABASE_URL="postgres://systivra_scheduler:$SECRET@db:5432/drill" \
-  -e NEO4J_DISABLED=1 -e FUMISHIRU_DATA_DIR=/data "$API_IMAGE")"
+  -e GRAPH_PROJECTION_MODE="$worker_mode" -e NEO4J_DISABLED=1 -e FUMISHIRU_DATA_DIR=/data "$API_IMAGE")"
 printf '%s\n' "$DRILL_PASSWORD" | python3 "$ROOT/scripts/restore_workflow.py" "$BASE" "$DRILL_USER" "$smoke_project" "$TMP/originals"
 sql -c "UPDATE core.session SET revoked_at=now() WHERE revoked_at IS NULL"
-python3 - "$START" "$BACKUP_DIR" "$TMP" "$ROOT/data/phase8/restore-drill.json" <<'PY'
+python3 - "$START" "$BACKUP_DIR" "$TMP" "$ROOT/data/phase8/restore-drill.json" "$MODE" "$TOTAL_START" <<'PY'
 import json, sys, time
 from pathlib import Path
-start, backup, tmp, report = sys.argv[1:]
+start, backup, tmp, report, mode, total_start = sys.argv[1:]
 path = Path(report)
 path.parent.mkdir(parents=True, exist_ok=True)
-result = {"backup_dir": backup, "japanese_revision_workflow": "passed",
+result = {"mode": mode, "projection": "verified" if mode == "graph" else "disabled",
+          "drill_elapsed_sec": round(time.monotonic()-float(total_start), 2),
+          "backup_dir": backup, "japanese_revision_workflow": "passed",
           "restored_original_samples": len((Path(tmp)/"originals").read_text().splitlines()), "checks_failed": 0, "rto_sec": round(time.monotonic()-float(start), 2),
           "projects": [json.loads(row) for row in (Path(tmp)/"projects.jsonl").read_text().splitlines()]}
 path.write_text(json.dumps(result, indent=2)+"\n")

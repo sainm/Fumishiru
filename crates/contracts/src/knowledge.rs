@@ -116,6 +116,8 @@ pub struct ParseRunRef {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ChunkResponse {
     pub chunk_id: ChunkId,
+    pub document_id: DocumentId,
+    pub revision_id: RevisionId,
     pub chunk_type: String,
     pub text: String,
     pub locator: serde_json::Value,
@@ -182,6 +184,19 @@ pub struct CreateIndexBuildRequest {
     #[serde(default)]
     pub model_id: Option<Uuid>,
     pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ActivateIndexBuildRequest {
+    /// 直前に確認した有効ビルド ID。未選択の場合も明示的な null が必須。
+    #[schema(required = true, nullable = true)]
+    #[serde(deserialize_with = "required_active_build")]
+    pub expected_active_build_id: Option<Uuid>,
+}
+
+fn required_active_build<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Uuid>, D::Error> {
+    Option::<Uuid>::deserialize(d)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -262,4 +277,30 @@ pub struct DocumentChunkListResponse {
     pub items: Vec<DocumentChunkSummary>,
     pub next_cursor: Option<String>,
     pub has_more: bool,
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn activation_requires_explicit_previous_build_even_when_absent() {
+        let parse = serde_json::from_value::<ActivateIndexBuildRequest>;
+        assert!(parse(json!({})).is_err());
+        assert!(parse(json!({"expected_active_build_id":"unknown"})).is_err());
+        assert_eq!(
+            parse(json!({"expected_active_build_id":null}))
+                .unwrap()
+                .expected_active_build_id,
+            None
+        );
+        let id = Uuid::new_v4();
+        assert_eq!(
+            parse(json!({"expected_active_build_id":id}))
+                .unwrap()
+                .expected_active_build_id,
+            Some(id)
+        );
+    }
 }

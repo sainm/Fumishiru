@@ -576,7 +576,7 @@ pub(crate) async fn stats(
     post,
     path = "/api/v1/projects/{pid}/graph/rebuild-jobs",
     params(("pid" = uuid::Uuid, Path, description = "Project ID")),
-    responses((status = 202, body = contracts::IdempotentJob), (status = 403, body = contracts::Problem))
+    responses((status = 202, body = contracts::IdempotentJob), (status = 403, body = contracts::Problem), (status = 409, body = contracts::Problem))
 )]
 pub(crate) async fn rebuild_job(
     State(state): State<ApiState>,
@@ -596,7 +596,7 @@ pub(crate) async fn rebuild_job(
     post,
     path = "/api/v1/projects/{pid}/graph/rebuild",
     params(("pid" = uuid::Uuid, Path, description = "Project ID")),
-    responses((status = 200, body = GraphRebuildResponse), (status = 403, body = contracts::Problem))
+    responses((status = 200, body = GraphRebuildResponse), (status = 403, body = contracts::Problem), (status = 409, body = contracts::Problem))
 )]
 pub(crate) async fn rebuild(
     State(state): State<ApiState>,

@@ -79,7 +79,8 @@ pub struct BackchannelLogoutForm {
     path = "/api/v1/auth/oidc/backchannel-logout",
     responses(
         (status = 200, description = "logout token を受け付け、該当セッションを失効"),
-        (status = 400, body = contracts::Problem)
+        (status = 400, body = contracts::Problem),
+        (status = 503, body = contracts::Problem)
     )
 )]
 pub(crate) async fn oidc_backchannel_logout(
@@ -103,11 +104,6 @@ pub(crate) async fn oidc_backchannel_logout(
                 .detail("logout token is invalid")
         })?;
 
-    if !runtime.remember_logout_jti(&logout.jti).await {
-        return Err(ApiError::new(ErrorCode::AuthLogoutTokenInvalid, &trace)
-            .detail("logout token was already used"));
-    }
-
     let provider = runtime.config().issuer.clone();
     let revoked = state
         .app
@@ -122,11 +118,16 @@ pub(crate) async fn oidc_backchannel_logout(
                 trace_id: Some(trace.as_str()),
             },
             logout.sid.as_deref(),
+            Some((&logout.jti, logout.exp)),
         )
         .await
         .map_err(|e| {
+            if matches!(e, app::AuthError::Duplicate) {
+                return ApiError::new(ErrorCode::AuthLogoutTokenInvalid, &trace)
+                    .detail("logout token was already used");
+            }
             tracing::error!(error = %e, "session revoke failed");
-            ApiError::new(ErrorCode::Internal, &trace)
+            ApiError::new(ErrorCode::AuthLogoutUnavailable, &trace)
         })?;
     tracing::info!(revoked, "back-channel logout applied");
     Ok(StatusCode::OK)
@@ -177,6 +178,7 @@ async fn frontchannel_logout(
                 trace_id: Some(trace.as_str()),
             },
             Some(&sid),
+            None,
         )
         .await
         .map_err(|e| {
@@ -524,6 +526,7 @@ pub(crate) async fn oidc_callback(
                 provider: Some(&provider),
                 subject: Some(&identity.subject),
                 idp_sid: identity.sid.as_deref(),
+                password_version: None,
             },
             &app::AuthAudit {
                 actor: Some(authed.user_id),
@@ -652,7 +655,7 @@ pub(crate) async fn login(
             ApiError::new(ErrorCode::Internal, &trace)
         })?;
 
-    let Some(authed) = authed else {
+    let Some((authed, password_version)) = authed else {
         // ユーザー不在・パスワード誤り・無効化を**区別しない**。
         // 区別すると、ログイン画面がアカウントの存在確認に使われる。
         if let Err(e) = state
@@ -688,7 +691,10 @@ pub(crate) async fn login(
             now + state.session.ttl(),
             Some(&ip_hash),
             client.user_agent.as_deref(),
-            &app::SessionIdentity::default(),
+            &app::SessionIdentity {
+                password_version: Some(password_version),
+                ..Default::default()
+            },
             &app::AuthAudit {
                 actor: Some(authed.user_id),
                 action: "auth.password.login",
@@ -701,6 +707,9 @@ pub(crate) async fn login(
         )
         .await
         .map_err(|e| {
+            if matches!(e, app::AuthError::VersionChanged) {
+                return ApiError::new(ErrorCode::AuthTokenExpired, &trace);
+            }
             tracing::error!(error = %e, "session creation failed");
             ApiError::new(ErrorCode::Internal, &trace)
         })?;

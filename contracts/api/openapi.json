@@ -181,6 +181,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -415,6 +425,26 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "document_id",
+            "in": "query",
+            "description": "Pin document and revision together. Omit both to read only the current edition.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "revision_id",
+            "in": "query",
+            "description": "Use the same document_id and revision_id when following neighbors.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         ],
         "responses": {
@@ -424,6 +454,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ChunkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -1787,6 +1827,82 @@
         }
       }
     },
+    "/api/v1/projects/{pid}/documents:rebind-import-source": {
+      "post": {
+        "tags": [
+          "crate::routes::document"
+        ],
+        "summary": "Rebind an explicitly identified deleted source to a verified current document.",
+        "operationId": "rebind_import_source",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RebindImportSourceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Rebound and audited"
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects/{pid}/documents:upload-url": {
       "post": {
         "tags": [
@@ -2754,6 +2870,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -2788,6 +2914,16 @@
             }
           },
           "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
             "description": "",
             "content": {
               "application/json": {
@@ -3127,6 +3263,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActivateIndexBuildRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "",
@@ -3149,6 +3295,16 @@
             }
           },
           "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
             "description": "",
             "content": {
               "application/json": {
@@ -3193,6 +3349,23 @@
             "schema": {
               "type": "string",
               "format": "uuid"
+            }
+          },
+          {
+            "name": "revision_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "unresolved",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -3481,6 +3654,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -3511,6 +3694,18 @@
               "type": "integer",
               "format": "int64"
             }
+          },
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "mine（既定）: 本人の検索のみ。project: 監査権限が必要。閲覧を記録する。",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {
@@ -3520,6 +3715,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/RetrievalRunListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
                 }
               }
             }
@@ -3671,6 +3876,23 @@
   },
   "components": {
     "schemas": {
+      "ActivateIndexBuildRequest": {
+        "type": "object",
+        "required": [
+          "expected_active_build_id"
+        ],
+        "properties": {
+          "expected_active_build_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "直前に確認した有効ビルド ID。未選択の場合も明示的な null が必須。"
+          }
+        },
+        "additionalProperties": false
+      },
       "ActivateRevisionRequest": {
         "type": "object",
         "required": [
@@ -3906,6 +4128,38 @@
           }
         }
       },
+      "BulkCounts": {
+        "type": "object",
+        "required": [
+          "parsed",
+          "failed",
+          "processing",
+          "skipped",
+          "unprocessed"
+        ],
+        "properties": {
+          "failed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "parsed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "processing": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "skipped": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "unprocessed": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "BulkDuplicate": {
         "type": "string",
         "enum": [
@@ -4007,6 +4261,8 @@
         "type": "object",
         "required": [
           "chunk_id",
+          "document_id",
+          "revision_id",
           "chunk_type",
           "text",
           "locator",
@@ -4026,12 +4282,18 @@
           "chunk_type": {
             "type": "string"
           },
+          "document_id": {
+            "$ref": "#/components/schemas/DocumentId"
+          },
           "locator": {},
           "neighbors": {
             "$ref": "#/components/schemas/ChunkNeighbors"
           },
           "parse_run": {
             "$ref": "#/components/schemas/ParseRunRef"
+          },
+          "revision_id": {
+            "$ref": "#/components/schemas/RevisionId"
           },
           "text": {
             "type": "string"
@@ -4373,6 +4635,28 @@
           },
           "parse_status": {
             "type": "string"
+          },
+          "pending_parse_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending_revision_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RevisionId"
+              }
+            ]
+          },
+          "pending_source_revision": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "sheet_count": {
             "type": "integer",
@@ -4786,6 +5070,14 @@
           }
         }
       },
+      "GraphProjectionMode": {
+        "type": "string",
+        "enum": [
+          "off",
+          "paused",
+          "live"
+        ]
+      },
       "GraphRebuildAbortResponse": {
         "type": "object",
         "required": [
@@ -4852,6 +5144,8 @@
       "GraphStatsResponse": {
         "type": "object",
         "required": [
+          "projection_mode",
+          "rebuild_required",
           "pg_nodes",
           "pg_relationships",
           "last_event_seq",
@@ -4928,6 +5222,12 @@
           "pg_relationships": {
             "type": "integer",
             "format": "int64"
+          },
+          "projection_mode": {
+            "$ref": "#/components/schemas/GraphProjectionMode"
+          },
+          "rebuild_required": {
+            "type": "boolean"
           }
         }
       },
@@ -5223,6 +5523,7 @@
       "JobHistory": {
         "type": "object",
         "required": [
+          "unresolved_count",
           "items"
         ],
         "properties": {
@@ -5238,6 +5539,11 @@
               "null"
             ],
             "format": "uuid"
+          },
+          "unresolved_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "All matching actionable jobs, not just the visible page."
           }
         }
       },
@@ -5249,11 +5555,23 @@
           {
             "type": "object",
             "required": [
+              "unresolved",
               "created_at",
               "can_cancel",
               "can_retry"
             ],
             "properties": {
+              "bulk_counts": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/BulkCounts",
+                    "description": "Registration decisions plus the latest linked parse result across all lines."
+                  }
+                ]
+              },
               "can_cancel": {
                 "type": "boolean"
               },
@@ -5304,6 +5622,9 @@
                   "null"
                 ],
                 "format": "uuid"
+              },
+              "unresolved": {
+                "type": "boolean"
               }
             }
           }
@@ -5962,6 +6283,30 @@
           }
         }
       },
+      "RebindImportSourceRequest": {
+        "type": "object",
+        "description": "Owner-only maintenance. Does not revive a deleted document or rewrite history.",
+        "required": [
+          "source_id",
+          "expected_deleted_document_id",
+          "replacement_document_id",
+          "expected_current_revision_id"
+        ],
+        "properties": {
+          "expected_current_revision_id": {
+            "$ref": "#/components/schemas/RevisionId"
+          },
+          "expected_deleted_document_id": {
+            "$ref": "#/components/schemas/DocumentId"
+          },
+          "replacement_document_id": {
+            "$ref": "#/components/schemas/DocumentId"
+          },
+          "source_id": {
+            "type": "string"
+          }
+        }
+      },
       "RegisterDocumentRequest": {
         "type": "object",
         "required": [
@@ -5984,6 +6329,28 @@
           },
           "doc_type": {
             "$ref": "#/components/schemas/DocType"
+          },
+          "expected_current_revision_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RevisionId",
+                "description": "Required for appending a revision: compare with the current edition seen by the caller."
+              }
+            ]
+          },
+          "expected_pending_revision_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RevisionId",
+                "description": "Absence means no pending edition. Supply its exact ID to explicitly replace it."
+              }
+            ]
           },
           "mime_type": {
             "type": [
@@ -6933,9 +7300,18 @@
       "UpdateMemberRoleRequest": {
         "type": "object",
         "required": [
-          "role"
+          "role",
+          "expected_role",
+          "expected_role_source"
         ],
         "properties": {
+          "expected_role": {
+            "$ref": "#/components/schemas/Role",
+            "description": "確認画面で参照した変更前のロールと設定元。保存直前に両方を再照合する。"
+          },
+          "expected_role_source": {
+            "type": "string"
+          },
           "preserve_role": {
             "type": "boolean",
             "description": "true の場合、同期中かつ確認したロールと一致するときだけ管理元を手動に変更する。"

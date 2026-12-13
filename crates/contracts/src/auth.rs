@@ -79,6 +79,9 @@ pub struct MemberListResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct UpdateMemberRoleRequest {
     pub role: Role,
+    /// 確認画面で参照した変更前のロールと設定元。保存直前に両方を再照合する。
+    pub expected_role: Role,
+    pub expected_role_source: String,
     /// true の場合、同期中かつ確認したロールと一致するときだけ管理元を手動に変更する。
     #[serde(default)]
     pub preserve_role: bool,

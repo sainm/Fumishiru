@@ -228,31 +228,39 @@ export function GraphPage({
             <>
               <span className="chip num">{t("graph.nodes")}: {stats.pg_nodes}</span>
               <span className="chip num">{t("graph.relationships")}: {stats.pg_relationships}</span>
-              <span className="chip num">
-                Neo4j:{" "}
-                {stats.neo4j_nodes == null
-                  ? t("graph.neo4jUnavailable")
-                  : `${stats.neo4j_nodes}/${stats.neo4j_relationships}`}
-              </span>
-              <span className="chip num">
-                {t("graph.drift")}:{" "}
-                {stats.drift_rate == null ? "—" : stats.drift_rate.toFixed(3)}
-              </span>
-              <span className="chip num">{t("graph.pendingEvents")}: {stats.pending_events}</span>
-              <span className="chip num">
-                {t("graph.lastDrift")}: {stats.last_drift_checked_at ? new Date(stats.last_drift_checked_at).toLocaleString("ja-JP") : "-"}
-              </span>
-              {stats.drift_degraded ? <span className="chip chip-warn">{t("graph.driftDegraded")}</span> : null}
-              <span className="chip num">
-                {t("graph.lastBuild")}: {stats.last_build ? `${stats.last_build.status}${stats.last_build.drift_rate != null ? ` / ${stats.last_build.drift_rate.toFixed(3)}` : ""}` : "-"}
-              </span>
+              {stats.projection_mode === "off" && <span className="chip">{t("graph.projectionOff")}</span>}
+              {stats.projection_mode === "paused" && <span className="chip">{t("graph.projectionPaused")}</span>}
+              {stats.projection_mode === "live" && (
+                <>
+                  <span className="chip num">
+                    Neo4j:{" "}
+                    {stats.neo4j_nodes == null
+                      ? t("graph.neo4jUnavailable")
+                      : `${stats.neo4j_nodes}/${stats.neo4j_relationships}`}
+                  </span>
+                  <span className="chip num">
+                    {t("graph.drift")}:{" "}
+                    {stats.drift_rate == null ? "—" : stats.drift_rate.toFixed(3)}
+                  </span>
+                  <span className="chip num">
+                    {t("graph.lastDrift")}: {stats.last_drift_checked_at ? new Date(stats.last_drift_checked_at).toLocaleString("ja-JP") : "-"}
+                  </span>
+                  {stats.drift_degraded ? <span className="chip chip-warn">{t("graph.driftDegraded")}</span> : null}
+                  <span className="chip num">
+                    {t("graph.lastBuild")}: {stats.last_build ? `${stats.last_build.status}${stats.last_build.drift_rate != null ? ` / ${stats.last_build.drift_rate.toFixed(3)}` : ""}` : "-"}
+                  </span>
+                </>
+              )}
+              {(stats.projection_mode !== "off" || stats.pending_events > 0) && (
+                <span className="chip num">{t("graph.pendingEvents")}: {stats.pending_events}</span>
+              )}
               <span className="chip">{t("graph.ontologyVersion")}: {stats.ontology_version}</span>
             </>
           ) : null}
           <Link className="btn btn-sm" to={`/projects/${membership.project_id}/ontology`}>
             {t("graph.openOntology")}
           </Link>
-          {membership.role === "OWNER" && (
+          {membership.role === "OWNER" && stats?.projection_mode === "live" && (
             <button className="btn btn-sm" disabled={loading || !!job} onClick={() => void enqueueRebuild()}>
               {t("graph.rebuild")}
             </button>
@@ -260,6 +268,9 @@ export function GraphPage({
         </div>
       </div>
 
+      {stats?.projection_mode === "live" && stats.rebuild_required && (
+        <div className="page-notice" role="status">{t("graph.rebuildRequired")}</div>
+      )}
       {jobStatus && <div role="status">{t("graph.rebuild")}: {jobStatus}</div>}
       {jobError ? <ErrorNotice error={jobError} /> : null}
       {listError ? <div className="page-error"><ErrorNotice error={listError} onRetry={() => void load(query.trim(), entityType)} /></div> : null}

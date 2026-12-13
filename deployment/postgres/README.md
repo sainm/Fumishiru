@@ -17,16 +17,19 @@ worker は scheduler ロールでの確認に失敗するとジョブを取得�
 
 1. [切替前の確認](../../docs/operations/knowledge-only-upgrade-ja.md) に従い、受付・API・worker・管理作業を止める。
 2. 停止後に DB、原本文書、アプリ設定を保全し、[隔離復旧訓練](../../docs/phase8/operations.md#2-復旧訓練)
-   で元の世代の照合と現行版への移行を確認する。既存ボリュームは削除しない。履歴未記録時は
-   実際の適用履歴を確認できた版だけを指定する（例: `RESTORE_ADOPT_LEGACY_THROUGH=033`）。
+   で運用構成に合わせて RESTORE_MODE=pg-only または graph を指定し、元の世代の照合と現行版への移行を確認する。既存ボリュームは削除しない。履歴未記録時は
+   実際の適用履歴を確認できた版だけを指定する（例: `RESTORE_MODE=pg-only RESTORE_ADOPT_LEGACY_THROUGH=033`）。
 3. 接続先を確認して、管理権限を持つ接続で次を実行する。
 
 ```sh
 export PGHOST=127.0.0.1 PGPORT=15432 PGUSER=postgres
 ./scripts/verify-pg16.sh systivra
 ./scripts/migrate-catchup.sh systivra
+# 初回ログインより前に、旧バックアップに無い当月以降の監査領域を追加する。
+psql -X -v ON_ERROR_STOP=1 -d systivra -f deployment/postgres/prepare-audit.sql
 ```
 
+監査領域の準備は、移行と権限更新の成功後に限り実施する。保存期限を指定せず、旧監査を削除しない。
 初回は DDL 全体と適用台帳を同一トランザクションで実行する。既存環境では一つの DDL ファイルと適用台帳は同じトランザクションで更新され、失敗時はそのファイルの変更が残らない。
 履歴が欠ける旧 DB は自動更新しない。実際に適用済みであることを照合できた場合だけ、たとえば
 `--adopt-legacy-through=033` を指定する。適用履歴が不明な場合は、推測して補わない。

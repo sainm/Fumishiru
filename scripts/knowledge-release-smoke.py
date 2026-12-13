@@ -139,6 +139,10 @@ def main():
             "object_key": grant["object_key"], "doc_type": "BASIC_DESIGN", "title": title,
             "source_revision": f"v{number}", "mime_type": mime,
         }
+        if did:
+            observed = c.call("GET", f"/api/v1/documents/{did}/revisions")["items"]
+            metadata["expected_current_revision_id"] = next(x["id"] for x in observed if x["status"] == "CURRENT")
+            metadata["expected_pending_revision_id"] = next((x["id"] for x in observed if x["status"] == "PENDING"), None)
         if number == 1:
             registration += "?parse=true"
         created = c.call("POST", registration, metadata)
@@ -154,15 +158,18 @@ def main():
         job = {"job_id": created["job_id"]} if created.get("job_id") else c.call(
             "POST", created["next"]["parse"], b"", headers={"idempotency-key": str(uuid.uuid4())}
         )
+        wait_for(job, "parse")
+
+    def wait_for(job, operation):
         start = time.monotonic()
         while time.monotonic() - start < 75:
             response = c.call("GET", f"/api/v1/jobs/{job['job_id']}")
             if response["status"] == "SUCCEEDED":
                 return
             if response["status"] not in {"QUEUED", "PENDING", "RUNNING"}:
-                raise RuntimeError(f"parse did not succeed: {response}")
+                raise RuntimeError(f"{operation} did not succeed: {response}")
             time.sleep(0.25)
-        raise RuntimeError("worker parse timed out")
+        raise RuntimeError(f"worker {operation} timed out")
 
     v1, first = ingest(1)
     document = first["document"]["id"]
@@ -199,6 +206,20 @@ def main():
             "query": word, "mode": "lexical", "filters": {"revision_id": rid},
         })["results"]
         assert hits and all(x["revision"]["id"] == rid for x in hits), (rid, hits)
+        chunk_path = f"/api/v1/chunks/{hits[0]['chunk_id']}"
+        pin = urllib.parse.urlencode({"document_id": document, "revision_id": rid})
+        detail = c.call("GET", f"{chunk_path}?{pin}")
+        assert (detail["document_id"], detail["revision_id"]) == (document, rid)
+        assert detail["chunk_id"] == hits[0]["chunk_id"] and word in detail["text"]
+        for neighbor in detail["neighbors"]["prev"] + detail["neighbors"]["next"]:
+            adjacent = c.call("GET", f"/api/v1/chunks/{neighbor}?{pin}")
+            assert (adjacent["document_id"], adjacent["revision_id"]) == (document, rid)
+        if rid == rid1:
+            c.call("GET", chunk_path, status=404)
+            c.call("GET", f"{chunk_path}?revision_id={rid}", status=400)
+            c.call("GET", f"{chunk_path}?document_id={document}&revision_id={rid2}", status=404)
+        else:
+            assert c.call("GET", chunk_path)["revision_id"] == rid2
         selected.append((uuid.UUID(hits[0]["chunk_id"]), uuid.UUID(hits[0]["evidence_id"])))
         evidence = c.call("GET", f"/api/v1/evidence/{hits[0]['evidence_id']}")
         assert evidence["revision_id"] == rid and evidence["document_id"] == document
@@ -222,6 +243,21 @@ def main():
         ).strip()
         assert preserved == "1", "Reparse removed a curated evidence relation"
         print("Curated relation and evidence persisted after reparse")
+
+        # Change the active index only in a project just seeded by this test.
+        indexes = prefix + "/index-builds"
+        created = c.call("POST", indexes, {"model": "local-hash-1024-v2"}, status=202)
+        wait_for(created, "index build")
+        bid = created["build"]["id"]
+        activation = f"{indexes}/{bid}:activate"
+        c.call("POST", activation, {}, status=400)
+        initial = {"expected_active_build_id": None}
+        switched = c.call("POST", activation, initial)
+        assert switched["is_active"] and switched["id"] == bid
+        c.call("POST", activation, initial, status=409)
+        current = [item["id"] for item in c.call("GET", indexes)["items"] if item["is_active"]]
+        assert current == [bid], "Stale index confirmation changed the active build"
+        print("Fixed revision details and index cutover preconditions verified")
 
     for path in ("/code/repositories", "/impacts", "/change-inquiries", "/test/overview", "/agents", "/workflows"):
         c.call("GET", prefix + path, status=404)

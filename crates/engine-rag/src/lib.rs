@@ -468,8 +468,11 @@ pub fn sha256(input: &[u8]) -> Vec<u8> {
 }
 
 pub fn sha256_hex(input: &[u8]) -> String {
-    let digest = Sha256::digest(input);
-    let mut out = String::with_capacity(64);
+    hex_digest(&Sha256::digest(input))
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
         out.push_str(&format!("{b:02x}"));
     }
@@ -480,8 +483,9 @@ pub fn quote_hash(quote: &str) -> Vec<u8> {
     Sha256::digest(normalize_nfc(quote).as_bytes()).to_vec()
 }
 
-pub fn hash_to_sha256(value: &[u8]) -> String {
-    format!("sha256:{}", sha256_hex(value))
+/// Format a stored digest for external verification; the input is not plaintext.
+pub fn hash_to_sha256(digest: &[u8]) -> String {
+    format!("sha256:{}", hex_digest(digest))
 }
 
 pub fn filter_doc_types(filter: &SearchFilter) -> Vec<String> {
@@ -603,6 +607,17 @@ mod tests {
         let texts: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(texts, vec!["第", "37", "章"]);
         assert_eq!(tokens[0].start, 0);
+    }
+
+    #[test]
+    fn receipt_exposes_the_original_sha256_not_a_rehashed_digest() {
+        let known = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(hash_to_sha256(&sha256(b"abc")), known);
+        assert_eq!(hash_to_sha256(&quote_hash("abc")), known);
+        assert_eq!(
+            hash_to_sha256(&quote_hash("カ\u{3099}")),
+            format!("sha256:{}", sha256_hex("ガ".as_bytes()))
+        );
     }
 
     #[test]

@@ -152,11 +152,15 @@ fn parse_job(raw: &str, trace: &TraceId) -> Result<JobId, ApiError> {
 pub(crate) struct Page {
     limit: Option<i64>,
     cursor: Option<uuid::Uuid>,
+    revision_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    unresolved: bool,
     after: Option<i32>,
 }
 
 #[utoipa::path(get,path="/api/v1/projects/{pid}/jobs",
-    params(("pid"=uuid::Uuid,Path),("limit"=Option<i64>,Query),("cursor"=Option<uuid::Uuid>,Query)),
+    params(("pid"=uuid::Uuid,Path),("limit"=Option<i64>,Query),("cursor"=Option<uuid::Uuid>,Query),
+        ("revision_id"=Option<uuid::Uuid>,Query),("unresolved"=Option<bool>,Query)),
     responses((status=200,body=contracts::JobHistory),(status=404,body=contracts::Problem)))]
 pub(crate) async fn history(
     State(state): State<ApiState>,
@@ -167,7 +171,14 @@ pub(crate) async fn history(
 ) -> Result<Json<contracts::JobHistory>, ApiError> {
     state
         .app
-        .project_jobs(&auth, scope.project, page.cursor, page.limit.unwrap_or(50))
+        .project_jobs(
+            &auth,
+            scope.project,
+            page.cursor,
+            page.limit.unwrap_or(50),
+            page.unresolved,
+            page.revision_id,
+        )
         .await
         .map(Json)
         .map_err(|e| ApiError::from_app(e, &trace))

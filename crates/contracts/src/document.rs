@@ -35,6 +35,15 @@ pub struct BulkImportRequest {
     pub on_duplicate: BulkDuplicate,
 }
 
+/// Owner-only maintenance. Does not revive a deleted document or rewrite history.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct RebindImportSourceRequest {
+    pub source_id: String,
+    pub expected_deleted_document_id: DocumentId,
+    pub replacement_document_id: DocumentId,
+    pub expected_current_revision_id: RevisionId,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct BulkImportResponse {
     pub job_id: JobId,
@@ -62,6 +71,12 @@ pub struct UploadUrlResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RegisterDocumentRequest {
+    /// Required for appending a revision: compare with the current edition seen by the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_current_revision_id: Option<RevisionId>,
+    /// Absence means no pending edition. Supply its exact ID to explicitly replace it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_pending_revision_id: Option<RevisionId>,
     pub object_key: String,
     pub doc_type: DocType,
     pub title: String,
@@ -184,6 +199,9 @@ pub struct DocumentSummary {
     pub doc_type: DocType,
     pub business_domain: Option<String>,
     pub current_revision_id: Option<RevisionId>,
+    pub pending_revision_id: Option<RevisionId>,
+    pub pending_source_revision: Option<String>,
+    pub pending_parse_status: Option<String>,
     pub sheet_count: i64,
     pub page_count: i64,
     pub chunk_count: i64,
@@ -216,6 +234,12 @@ pub struct DocumentListQuery {
 /// One line from an approved JSONL import. File paths never become raw object keys.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BulkManifestEntry {
+    /// Optional base guard; required when replacing a pending edition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_current_revision_id: Option<RevisionId>,
+    /// Absence means no pending edition. Supply its exact ID to explicitly replace it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_pending_revision_id: Option<RevisionId>,
     /// Lower/uppercase 64-digit SHA-256; required for detached staging.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,

@@ -500,6 +500,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{pid}/documents:rebind-import-source": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rebind an explicitly identified deleted source to a verified current document. */
+        post: operations["rebind_import_source"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{pid}/documents:upload-url": {
         parameters: {
             query?: never;
@@ -1019,6 +1036,13 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        ActivateIndexBuildRequest: {
+            /**
+             * Format: uuid
+             * @description 直前に確認した有効ビルド ID。未選択の場合も明示的な null が必須。
+             */
+            expected_active_build_id: string | null;
+        };
         ActivateRevisionRequest: {
             expected_current_revision_id: components["schemas"]["RevisionId"];
             expected_pending_revision_id?: null | components["schemas"]["RevisionId"];
@@ -1069,6 +1093,18 @@ export interface components {
             job_id?: null | components["schemas"]["JobId"];
             revision_id?: null | components["schemas"]["RevisionId"];
         };
+        BulkCounts: {
+            /** Format: int64 */
+            failed: number;
+            /** Format: int64 */
+            parsed: number;
+            /** Format: int64 */
+            processing: number;
+            /** Format: int64 */
+            skipped: number;
+            /** Format: int64 */
+            unprocessed: number;
+        };
         /** @enum {string} */
         BulkDuplicate: "SKIP" | "FAIL";
         /** @enum {string} */
@@ -1106,9 +1142,11 @@ export interface components {
             char_count: number;
             chunk_id: components["schemas"]["ChunkId"];
             chunk_type: string;
+            document_id: components["schemas"]["DocumentId"];
             locator: unknown;
             neighbors: components["schemas"]["ChunkNeighbors"];
             parse_run: components["schemas"]["ParseRunRef"];
+            revision_id: components["schemas"]["RevisionId"];
             text: string;
             /** Format: int64 */
             token_count: number;
@@ -1220,6 +1258,9 @@ export interface components {
             /** Format: int64 */
             page_count: number;
             parse_status: string;
+            pending_parse_status?: string | null;
+            pending_revision_id?: null | components["schemas"]["RevisionId"];
+            pending_source_revision?: string | null;
             /** Format: int64 */
             sheet_count: number;
             title: string;
@@ -1344,6 +1385,8 @@ export interface components {
             nodes: components["schemas"]["GraphEntity"][];
             relations: string[];
         };
+        /** @enum {string} */
+        GraphProjectionMode: "off" | "paused" | "live";
         GraphRebuildAbortResponse: {
             /** Format: uuid */
             build_id?: string | null;
@@ -1393,6 +1436,8 @@ export interface components {
             pg_nodes: number;
             /** Format: int64 */
             pg_relationships: number;
+            projection_mode: components["schemas"]["GraphProjectionMode"];
+            rebuild_required: boolean;
         };
         GraphSubgraphResponse: {
             edges: components["schemas"]["GraphEdge"][];
@@ -1476,8 +1521,14 @@ export interface components {
             items: components["schemas"]["JobHistoryEntry"][];
             /** Format: uuid */
             next_cursor?: string | null;
+            /**
+             * Format: int64
+             * @description All matching actionable jobs, not just the visible page.
+             */
+            unresolved_count: number;
         };
         JobHistoryEntry: components["schemas"]["JobResponse"] & {
+            bulk_counts?: null | components["schemas"]["BulkCounts"];
             can_cancel: boolean;
             can_retry: boolean;
             /** Format: date-time */
@@ -1493,6 +1544,7 @@ export interface components {
             retry_job_id?: string | null;
             /** Format: uuid */
             revision_id?: string | null;
+            unresolved: boolean;
         };
         /**
          * Format: uuid
@@ -1699,10 +1751,19 @@ export interface components {
             score: number;
             source: string;
         };
+        /** @description Owner-only maintenance. Does not revive a deleted document or rewrite history. */
+        RebindImportSourceRequest: {
+            expected_current_revision_id: components["schemas"]["RevisionId"];
+            expected_deleted_document_id: components["schemas"]["DocumentId"];
+            replacement_document_id: components["schemas"]["DocumentId"];
+            source_id: string;
+        };
         RegisterDocumentRequest: {
             acl_groups?: string[];
             business_domain?: string | null;
             doc_type: components["schemas"]["DocType"];
+            expected_current_revision_id?: null | components["schemas"]["RevisionId"];
+            expected_pending_revision_id?: null | components["schemas"]["RevisionId"];
             mime_type?: string | null;
             object_key: string;
             source_revision?: string | null;
@@ -1982,6 +2043,9 @@ export interface components {
             truncated: boolean;
         };
         UpdateMemberRoleRequest: {
+            /** @description 確認画面で参照した変更前のロールと設定元。保存直前に両方を再照合する。 */
+            expected_role: components["schemas"]["Role"];
+            expected_role_source: string;
             /** @description true の場合、同期中かつ確認したロールと一致するときだけ管理元を手動に変更する。 */
             preserve_role?: boolean;
             role: components["schemas"]["Role"];
@@ -2172,6 +2236,14 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     oidc_callback: {
@@ -2340,7 +2412,12 @@ export interface operations {
     };
     chunk: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Pin document and revision together. Omit both to read only the current edition. */
+                document_id?: string;
+                /** @description Use the same document_id and revision_id when following neighbors. */
+                revision_id?: string;
+            };
             header?: never;
             path: {
                 /** @description Chunk ID */
@@ -2356,6 +2433,14 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ChunkResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
             404: {
@@ -3180,6 +3265,63 @@ export interface operations {
             };
         };
     };
+    rebind_import_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                pid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RebindImportSourceRequest"];
+            };
+        };
+        responses: {
+            /** @description Rebound and audited */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     create_upload_url: {
         parameters: {
             query?: never;
@@ -3776,6 +3918,14 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     rebuild_job: {
@@ -3799,6 +3949,14 @@ export interface operations {
                 };
             };
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4002,7 +4160,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ActivateIndexBuildRequest"];
+            };
+        };
         responses: {
             200: {
                 headers: {
@@ -4028,6 +4190,14 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     history: {
@@ -4035,6 +4205,8 @@ export interface operations {
             query?: {
                 limit?: number;
                 cursor?: string;
+                revision_id?: string;
+                unresolved?: boolean;
             };
             header?: never;
             path: {
@@ -4242,12 +4414,22 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     list_runs: {
         parameters: {
             query?: {
                 limit?: number;
+                /** @description mine（既定）: 本人の検索のみ。project: 監査権限が必要。閲覧を記録する。 */
+                scope?: string | null;
             };
             header?: never;
             path: {
@@ -4264,6 +4446,14 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RetrievalRunListResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
                 };
             };
             403: {

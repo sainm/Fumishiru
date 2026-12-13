@@ -160,7 +160,10 @@ async fn switched_revision_and_model_are_observed_together() -> Result<(), store
     let build = db.create_index_build(&mut writer, pid.0, new_model).await?;
     db.update_index_build(&mut writer, build, "READY", 1, None)
         .await?;
-    assert!(db.activate_index_build(&mut writer, pid.0, build).await?);
+    assert!(
+        db.activate_index_build(&mut writer, pid.0, build, None)
+            .await?
+    );
     store::commit(writer).await?;
 
     assert_eq!(
@@ -196,14 +199,45 @@ async fn switched_revision_and_model_are_observed_together() -> Result<(), store
         b.id
     );
     assert_eq!(
-        db.complete_revision_model(&mut after, pid.0, a.id, new_model)
+        db.complete_revision_model(&mut after, pid.0, a.id, Some(new_model))
             .await?,
         Some((old_model, "1".into()))
     );
     assert_eq!(
-        db.complete_revision_model(&mut after, pid.0, b.id, new_model)
+        db.complete_revision_model(&mut after, pid.0, b.id, Some(new_model))
             .await?,
         Some((new_model, "2".into()))
     );
-    store::commit(after).await
+    store::commit(after).await?;
+
+    // Another owner still looking at an empty list, or at another build,
+    // must refresh. A refused switch cannot deactivate the incumbent.
+    let mut owner = db.begin_scoped(pid).await?;
+    let alternative = db.create_index_build(&mut owner, pid.0, new_model).await?;
+    assert!(
+        !db.activate_index_build(&mut owner, pid.0, alternative, Some(build))
+            .await?
+    );
+    db.update_index_build(&mut owner, alternative, "READY", 1, None)
+        .await?;
+    for stale in [None, Some(Uuid::new_v4())] {
+        assert!(
+            !db.activate_index_build(&mut owner, pid.0, alternative, stale)
+                .await?
+        );
+        assert_eq!(
+            db.active_index_build_id(&mut owner, pid.0).await?,
+            Some(build)
+        );
+    }
+    assert!(
+        db.activate_index_build(&mut owner, pid.0, alternative, Some(build))
+            .await?
+    );
+    assert_eq!(
+        db.active_index_build_id(&mut owner, pid.0).await?,
+        Some(alternative)
+    );
+    owner.rollback().await?;
+    Ok(())
 }

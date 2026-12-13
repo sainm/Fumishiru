@@ -18,7 +18,7 @@ const rev = { id: "old", status: "CURRENT", parse_status: "SUCCEEDED", acquired_
   mime_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
   file_size: 20, content_hash: "sample" };
 const doc = { title: "顧客管理", id: "d", project_id: "demo", doc_type: "REQUIREMENT",
-  current_revision: rev, parse_status: "SUCCEEDED", updated_at: now, chunk_count: 2, page_count: 2 };
+  current_revision_id: rev.id, current_revision: rev, parse_status: "SUCCEEDED", updated_at: now, chunk_count: 2, page_count: 2 };
 const progress = { phase: "DONE", files_done: 1, files_total: 1, chunks_done: 2 };
 const job = { job_id: "j", kind: "DOCUMENT_PARSE", created_at: now, status: "SUCCEEDED", progress, errors: [] };
 const locator = { kind: "docx", section_path: ["章1"], paragraph: 1 };

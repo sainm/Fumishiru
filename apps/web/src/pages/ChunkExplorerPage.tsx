@@ -157,6 +157,7 @@ export function ChunkExplorerPage({
   }
 
   const scope = revisionId ? "?revision=" + encodeURIComponent(revisionId) : "";
+  const searchScope = revisionId ? "?" + new URLSearchParams({ revision: revisionId, document: did }) : "";
 
   return (
     <AppShell me={me} project={membership} active="documents" onLoggedOut={onLoggedOut}>
@@ -171,7 +172,7 @@ export function ChunkExplorerPage({
           <Link className="btn btn-sm" to={`/projects/${membership.project_id}/documents/${did}${scope}`}>
             {t("document.title")}
           </Link>
-          <Link className="btn btn-sm" to={`/projects/${membership.project_id}/search${scope}`}>
+          <Link className="btn btn-sm" to={`/projects/${membership.project_id}/search${searchScope}`}>
             {t("search.title")}
           </Link>
         </div>

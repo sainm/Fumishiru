@@ -1,0 +1,93 @@
+# Single-host PG16 release candidate; never merge with the development Compose.
+name: fumishiru-release
+x-runtime: &runtime
+  user: "10001:10001"
+  init: true
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,mode=1777
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  stop_grace_period: 90s
+x-app-env: &app-env
+  FUMISHIRU_PG_HOST: "${FUMISHIRU_PG_HOST:?External PG16 hostname required}"
+  FUMISHIRU_DATA_DIR: /data
+  FUMISHIRU_VOLUME_ID: "${FUMISHIRU_VOLUME_ID:?Expected original volume ID required}"
+  FUMISHIRU_MIN_FREE_MIB: "${FUMISHIRU_MIN_FREE_MIB:-1024}"
+  GRAPH_PROJECTION_MODE: "off"
+  NEO4J_DISABLED: "1"
+  RUST_LOG: info
+x-app-volumes: &app-volumes
+  - ./runtime:/opt/fumi:ro
+  - type: bind
+    source: "${FUMISHIRU_ORIGINALS:?Persistent original volume required}"
+    target: /data
+    bind: {create_host_path: false}
+services:
+  api:
+    <<: *runtime
+    image: "${FUMISHIRU_APP_IMAGE:?Release image required}"
+    entrypoint: ["/bin/sh", "/opt/fumi/start.sh", "api"]
+    environment:
+      <<: *app-env
+      FUMISHIRU_FQDN: "${FUMISHIRU_FQDN:?Private DNS name required}"
+      PUBLIC_BASE_URL: "https://${FUMISHIRU_FQDN:?Private DNS name required}"
+      PORT: "8080"
+      SESSION_COOKIE_SECURE: "true"
+      SESSION_IDLE_MINUTES: "${SESSION_IDLE_MINUTES:-60}"
+      TRUST_PROXY: "1"
+      AUTH_RATE_LIMIT_BACKEND: pg
+    volumes: *app-volumes
+    secrets: [api_password, session_key, pg_ca]
+    healthcheck:
+      test: ["CMD-SHELL", "fumishiru-check-originals --readable && curl -fsS --max-time 3 http://127.0.0.1:8080/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  worker:
+    <<: *runtime
+    image: "${FUMISHIRU_APP_IMAGE:?Release image required}"
+    entrypoint: ["/bin/sh", "/opt/fumi/start.sh", "worker"]
+    environment:
+      <<: *app-env
+      WORKER_HEARTBEAT_FILE: /tmp/fumishiru-worker-ready
+    volumes: *app-volumes
+    secrets: [worker_password, pg_ca]
+    healthcheck:
+      test: ["CMD-SHELL", "fumishiru-check-originals && test -n \"$$(find /tmp/fumishiru-worker-ready -mmin -1 -type f -print)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  web:
+    <<: *runtime
+    image: "${FUMISHIRU_WEB_IMAGE:?Release web image required}"
+    entrypoint: ["/bin/sh", "/opt/fumi/start-web.sh"]
+    environment:
+      FUMISHIRU_FQDN: "${FUMISHIRU_FQDN:?Private DNS name required}"
+      FUMISHIRU_BIND_IP: "${FUMISHIRU_BIND_IP:?RFC1918 or loopback only}"
+    ports:
+      - target: 8443
+        published: "443"
+        host_ip: "${FUMISHIRU_BIND_IP:?RFC1918 or loopback only}"
+        protocol: tcp
+    volumes:
+      - ./runtime:/opt/fumi:ro
+    secrets: [web_certificate, web_key]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "nginx", "-qt", "-c", "/tmp/fumi-nginx.conf"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+
+secrets:
+  api_password: {file: "${FUMISHIRU_SECRETS_DIR:?External secrets directory required}/api_password"}
+  worker_password: {file: "${FUMISHIRU_SECRETS_DIR:?External secrets directory required}/worker_password"}
+  session_key: {file: "${FUMISHIRU_SECRETS_DIR:?External secrets directory required}/session_key"}
+  pg_ca: {file: "${FUMISHIRU_SECRETS_DIR:?External secrets directory required}/pg_ca.pem"}
+  web_certificate: {file: "${FUMISHIRU_SECRETS_DIR:?External secrets directory required}/web_certificate.pem"}
+  web_key: {file: "${FUMISHIRU_SECRETS_DIR:?External secrets directory required}/web_key.pem"}

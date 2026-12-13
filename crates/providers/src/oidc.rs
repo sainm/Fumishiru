@@ -69,6 +69,7 @@ pub struct OidcLogout {
     pub subject: Option<String>,
     pub sid: Option<String>,
     pub jti: String,
+    pub exp: i64,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -76,6 +77,7 @@ struct LogoutClaims {
     sub: Option<String>,
     sid: Option<String>,
     jti: Option<String>,
+    exp: i64,
     nonce: Option<serde_json::Value>,
     events: Option<std::collections::HashMap<String, serde_json::Value>>,
 }
@@ -184,7 +186,6 @@ fn non_empty(key: &str) -> Option<String> {
 pub struct OidcRuntime {
     config: OidcConfig,
     client: Mutex<Option<Arc<OidcClient>>>,
-    logout_jti: Mutex<std::collections::HashMap<String, i64>>,
 }
 
 impl OidcRuntime {
@@ -192,20 +193,7 @@ impl OidcRuntime {
         Self {
             config,
             client: Mutex::new(None),
-            logout_jti: Mutex::new(std::collections::HashMap::new()),
         }
-    }
-
-    /// logout token の `jti` を記録する。既知（リプレイ）なら `false`。
-    pub async fn remember_logout_jti(&self, jti: &str) -> bool {
-        let now = chrono::Utc::now().timestamp();
-        let mut seen = self.logout_jti.lock().await;
-        seen.retain(|_, expires| *expires >= now);
-        if seen.contains_key(jti) {
-            return false;
-        }
-        seen.insert(jti.to_owned(), now + 600);
-        true
     }
 
     pub fn config(&self) -> &OidcConfig {
@@ -359,12 +347,14 @@ impl OidcClient {
         }
         let jti = claims
             .jti
+            .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| OidcError::InvalidLogoutToken("jti がありません".into()))?;
 
         Ok(OidcLogout {
             subject: claims.sub,
             sid: claims.sid,
             jti,
+            exp: claims.exp,
         })
     }
 

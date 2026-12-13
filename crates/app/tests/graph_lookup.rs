@@ -1,4 +1,5 @@
 //! SQL の複数シード・プロジェクト分離を検証。専用 DB、終了時ロールバック。
+use contracts::GraphProjectionMode;
 use domain::ProjectId;
 use serde_json::json;
 use store::{NewDocument, NodeDraft, Store};
@@ -9,7 +10,8 @@ use uuid::Uuid;
 async fn all_section_keys_are_resolved_and_body_is_not_a_label() {
     let db = Store::connect(&std::env::var("FUMISHIRU_JOB_TEST_DATABASE_URL").unwrap())
         .await
-        .unwrap();
+        .unwrap()
+        .with_projection_mode(GraphProjectionMode::Live);
     let project = ProjectId(Uuid::new_v4());
     let mut tx = db.begin_scoped(project).await.unwrap();
     let document = Uuid::new_v4();
@@ -212,4 +214,130 @@ async fn rebuild_status_cannot_cross_abort_or_roll_back_after_cutover() {
         .await
         .unwrap());
     tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a migrated disposable FUMISHIRU_JOB_TEST_DATABASE_URL"]
+async fn optional_projection_preserves_backlog_and_fences_until_verified_rebuild(
+) -> Result<(), store::StoreError> {
+    let off = Store::connect(&std::env::var("FUMISHIRU_JOB_TEST_DATABASE_URL").unwrap())
+        .await?
+        .with_projection_mode(GraphProjectionMode::Off);
+    let paused = off
+        .clone()
+        .with_projection_mode(GraphProjectionMode::Paused);
+    let live = off.clone().with_projection_mode(GraphProjectionMode::Live);
+    let project = ProjectId(Uuid::new_v4());
+    let pid = project.0;
+    let mut tx = off.begin_scoped(project).await?;
+    let doc = Uuid::new_v4();
+    let rev = Uuid::new_v4();
+    off.insert_document(
+        &mut tx,
+        &NewDocument {
+            id: doc,
+            project_id: pid,
+            doc_type: "BASIC_DESIGN".into(),
+            title: "構造の投影".into(),
+            business_domain: None,
+            acl_groups: vec![],
+        },
+    )
+    .await?;
+    let mut nodes = [1, 2].map(|page| NodeDraft {
+        id: Uuid::new_v4(),
+        revision_id: rev,
+        parent_id: None,
+        node_type: "SECTION".into(),
+        locator: json!({"page":page}),
+        ordinal: page,
+        text: None,
+        meta: json!({}),
+    });
+    nodes[1].parent_id = Some(nodes[0].id);
+    off.sync_document_nodes(&mut tx, pid, doc, rev, &nodes)
+        .await?;
+    assert_eq!(off.graph_project_counts(&mut tx, pid).await?, (2, 1));
+    assert_eq!(off.pending_event_count(&mut tx, pid).await?, 0);
+    assert_eq!(off.projection_gap(&mut tx, pid).await?, Some(1));
+
+    paused
+        .sync_document_nodes(&mut tx, pid, doc, rev, &nodes)
+        .await?;
+    assert_eq!(paused.pending_event_count(&mut tx, pid).await?, 3);
+    assert!(paused
+        .claim_graph_events(&mut tx, "waiting", 10)
+        .await?
+        .is_empty());
+    assert!(live
+        .claim_graph_events(&mut tx, "fenced", 10)
+        .await?
+        .is_empty());
+    off.sync_document_nodes(&mut tx, pid, doc, rev, &nodes)
+        .await?;
+    assert_eq!(off.pending_event_count(&mut tx, pid).await?, 3);
+    assert_eq!(off.projection_gap(&mut tx, pid).await?, Some(2));
+
+    let build = Uuid::new_v4();
+    let head = live.graph_outbox_head_seq(&mut tx, pid).await?;
+    live.create_projection_build(&mut tx, build, pid, "shadow", head)
+        .await?;
+    for state in ["VERIFYING", "READY", "SWITCHED"] {
+        assert!(
+            !live
+                .acknowledge_projection_rebuild(&mut tx, pid, build, 2)
+                .await?
+        );
+        assert!(
+            live.update_projection_build(&mut tx, build, state, 2, 1, Some(0.0))
+                .await?
+        );
+    }
+    assert!(
+        !live
+            .acknowledge_projection_rebuild(&mut tx, pid, build, 1)
+            .await?
+    );
+    for _ in 0..2 {
+        assert!(
+            live.acknowledge_projection_rebuild(&mut tx, pid, build, 2)
+                .await?
+        );
+    }
+    assert_eq!(live.projection_gap(&mut tx, pid).await?, None);
+    let stale = live.claim_graph_events(&mut tx, "resume", 10).await?;
+    assert_eq!(stale.len(), 3);
+    for event in stale {
+        assert!(!event.apply_now);
+        for _ in 0..2 {
+            live.mark_event_published(&mut tx, event.event_id).await?;
+        }
+    }
+    assert_eq!(live.pending_event_count(&mut tx, pid).await?, 0);
+    paused
+        .sync_document_nodes(&mut tx, pid, doc, rev, &nodes)
+        .await?;
+    assert!(paused
+        .claim_graph_events(&mut tx, "paused", 10)
+        .await?
+        .is_empty());
+    let fresh = live.claim_graph_events(&mut tx, "live", 10).await?;
+    assert_eq!(fresh.len(), 3);
+    for event in fresh {
+        assert!(event.apply_now);
+        live.mark_event_published(&mut tx, event.event_id).await?;
+    }
+    off.supersede_document_revision(&mut tx, pid, doc, rev, Uuid::new_v4())
+        .await?;
+    assert_eq!(off.graph_project_counts(&mut tx, pid).await?, (0, 0));
+    assert_eq!(off.projection_gap(&mut tx, pid).await?, Some(3));
+    off.sync_document_nodes(&mut tx, pid, doc, rev, &nodes)
+        .await?;
+    assert_eq!(off.tombstone_document(&mut tx, pid, doc).await?, 2);
+    assert_eq!(off.tombstone_document(&mut tx, pid, doc).await?, 0);
+    assert_eq!(off.graph_project_counts(&mut tx, pid).await?, (0, 0));
+    assert_eq!(off.projection_gap(&mut tx, pid).await?, Some(5));
+    assert_eq!(off.pending_event_count(&mut tx, pid).await?, 0);
+    tx.rollback().await?;
+    Ok(())
 }

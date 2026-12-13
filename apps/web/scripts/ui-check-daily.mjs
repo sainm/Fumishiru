@@ -39,6 +39,7 @@ try {
     if (path === docs && req.method() === "GET") {
       queries.push(Object.fromEntries(url.searchParams));
       return send({ items: [{ ...doc, parse_status: "SUCCEEDED", updated_at: now, page_count: 1,
+        current_revision_id: "current", pending_revision_id: "incoming", pending_source_revision: "incoming-label",
         chunk_count: 1, coverage }], has_more: false });
     }
     if (path === project + "/jobs") return send({items: [
@@ -125,11 +126,16 @@ try {
   assert.equal(grants, 0);
   assert.equal(await rows.locator('[role="alert"]').count(), 2);
   await rows.nth(5).locator(".batch-target").selectOption("");
+  assert.ok(await submit.isDisabled(), "replacing pending content needs explicit confirmation");
+  await rows.first().locator(".confirm-replace").check();
   await submit.click();
   await rows.nth(49).locator("a").waitFor({timeout: 30000});
   assert.equal(requests.length, 10);
   assert.ok(requests.every((group) => group.length === 5));
   assert.equal(requests[0][0].target_document_id, "d");
+  assert.equal(requests[0][0].expected_current_revision_id, "current");
+  assert.equal(requests[0][0].expected_pending_revision_id, "incoming");
+  assert.equal(requests[0][1].expected_current_revision_id, undefined);
   assert.equal(requests[0][1].business_domain, "支払");
   assert.equal(await rows.locator("a").count(), 48);
   await rows.nth(1).getByText(/分類不明/).waitFor();

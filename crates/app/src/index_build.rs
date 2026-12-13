@@ -134,11 +134,31 @@ impl App {
         }
     }
 
+    /// A completed or queued build can outlive a model configuration change.
+    /// Verify and hold the model row before computing or publishing vectors.
+    async fn require_build_model(
+        &self,
+        tx: &mut store::Tx<'_>,
+        build: &store::IndexBuildRow,
+    ) -> Result<(), AppError> {
+        let model = self
+            .store()
+            .resolve_embedding_model(tx, &build.model_name, Some(build.model_id))
+            .await?;
+        if !model.is_some_and(|(_, _, rev)| rev == build.revision) {
+            return Err(AppError::CapabilityUnsupported(
+                "この索引のモデルは現在使用できません。索引一覧を再読込してください".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn activate_index_build(
         &self,
         auth: &Authenticated,
         project: ProjectId,
         build_id: Uuid,
+        expected_active: Option<Uuid>,
         trace: Option<String>,
     ) -> Result<IndexBuildSummary, AppError> {
         let role = self
@@ -157,19 +177,32 @@ impl App {
             .index_build(&mut tx, build_id)
             .await?
             .ok_or(AppError::NotFound(contracts::ErrorCode::NotFound))?;
-        if build.status != "READY" {
+        if self
+            .store()
+            .active_index_build_id(&mut tx, project.0)
+            .await?
+            != expected_active
+        {
+            return Err(AppError::Conflict(
+                contracts::ErrorCode::ConflictRevisionSuperseded,
+            ));
+        }
+        if build.project_id != project.0 || build.status != "READY" {
             return Err(AppError::Validation(
                 "READY の索引だけを有効化できます".into(),
             ));
         }
+        self.require_build_model(&mut tx, &build).await?;
         self.fill_missing_embeddings(&mut tx, project, build.model_id, &build.revision)
             .await?;
         let activated = self
             .store()
-            .activate_index_build(&mut tx, project.0, build_id)
+            .activate_index_build(&mut tx, project.0, build_id, expected_active)
             .await?;
         if !activated {
-            return Err(AppError::Validation("索引を有効化できません".into()));
+            return Err(AppError::Conflict(
+                contracts::ErrorCode::ConflictRevisionSuperseded,
+            ));
         }
         let row = self
             .store()
@@ -188,7 +221,7 @@ impl App {
                     target_id: Some(build_id.to_string()),
                     input_digest: None,
                     result: "SUCCESS".into(),
-                    detail: json!({"model": row.model_name, "revision": row.revision}),
+                    detail: json!({"model": row.model_name, "revision": row.revision, "previous_build_id": expected_active}),
                     trace_id: trace,
                 },
             )
@@ -243,6 +276,7 @@ impl App {
                 "索引の対象または状態が一致しません".into(),
             ));
         }
+        self.require_build_model(&mut tx, &build).await?;
         let batch = self
             .store()
             .chunks_pending_embedding(&mut tx, project.0, model_id, limit)
@@ -316,6 +350,7 @@ impl App {
             if build.project_id != project.0 || build.status != "BUILDING" {
                 return Err(AppError::Validation("作成中の索引ではありません".into()));
             }
+            self.require_build_model(&mut tx, &build).await?;
             let total = self
                 .store()
                 .embedding_count(&mut tx, project.0, build.model_id)

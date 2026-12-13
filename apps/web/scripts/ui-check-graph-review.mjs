@@ -116,11 +116,32 @@ try {
   await page.locator(".page-error").waitFor();
   assert.equal(await page.locator(".graph-layout .empty").count(), 0);
 
-  await page.goto(base + project + "/ontology");
-  await button("型を編集").click();
+  // Build a same-document history stack around the editor. No page reload
+  // or DOM click is involved when the browser moves Back or Forward.
+  await page.locator('a[href$="/ontology"]').click();
+  const graphLink = page.locator('.page-head a[href$="/graph"]');
+  await graphLink.click();
+  await page.locator('a[href$="/ontology"]').waitFor();
+  await page.goBack();
   const names = page.getByPlaceholder("名前", { exact: true });
   const displays = page.getByPlaceholder("表示名", { exact: true });
   const publish = button("この版を公開");
+  await button("型を編集").click();
+  await names.first().fill("DraftType");
+  const warningDialog = page.getByRole("dialog", {name: "入力中の内容を破棄しますか？"});
+  for (const leave of [() => page.goBack(), () => page.goForward(), () => graphLink.click()]) {
+    await leave();
+    await warningDialog.getByRole("button", {name: "キャンセル"}).click();
+    await page.waitForURL(base + project + "/ontology");
+    assert.equal(await names.first().inputValue(), "DraftType");
+  }
+  await page.goBack();
+  await warningDialog.getByRole("button", {name: "保存せずに移動"}).click();
+  await page.waitForURL(base + project + "/graph");
+  await page.locator('a[href$="/ontology"]').click();
+  await button("型を編集").click();
+  assert.equal(await names.first().inputValue(), "");
+  assert.equal(writes.length, 0, "Discarding unsaved input must not alter the shared draft");
   await names.first().fill("Invoice");
   await displays.first().fill("別名");
   assert.ok(await button("型を追加").isDisabled());

@@ -40,6 +40,10 @@ pub fn project_router() -> Router<ApiState> {
             "/api/v1/projects/{pid}/documents:browser-import",
             post(browser_import),
         )
+        .route(
+            "/api/v1/projects/{pid}/documents:rebind-import-source",
+            post(rebind_import_source),
+        )
         .route("/api/v1/projects/{pid}/audit-logs", get(audit_logs))
 }
 
@@ -372,6 +376,35 @@ pub(crate) async fn activate_revision(
         .await
         .map_err(|e| ApiError::from_app(e, &trace))?;
     Ok(Json(response))
+}
+
+/// Rebind an explicitly identified deleted source to a verified current document.
+#[utoipa::path(
+    post,
+    path = "/api/v1/projects/{pid}/documents:rebind-import-source",
+    params(("pid" = uuid::Uuid, Path, description = "Project ID")),
+    request_body = contracts::RebindImportSourceRequest,
+    responses(
+        (status = 204, description = "Rebound and audited"),
+        (status = 400, body = contracts::Problem),
+        (status = 403, body = contracts::Problem),
+        (status = 404, body = contracts::Problem),
+        (status = 409, body = contracts::Problem)
+    )
+)]
+pub(crate) async fn rebind_import_source(
+    State(state): State<ApiState>,
+    scope: ProjectScope,
+    Extension(trace): Extension<TraceId>,
+    Extension(auth): Extension<Authenticated>,
+    Json(req): Json<contracts::RebindImportSourceRequest>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .app
+        .rebind_import_source(&auth, scope.project, req, Some(trace.0.clone()))
+        .await
+        .map_err(|e| ApiError::from_app(e, &trace))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(

@@ -16,19 +16,21 @@ const revision = {
 const node = (id) => ({ id, name: "Node" + id, entity_type: "Section", revision: "r1", resolution: "EXACT" });
 const modelOptions = ["1", "2"].map((rev) => ({ model_id: "m" + rev, name: "local", revision: rev, dim: 1024 }));
 const builds = [
-  { id: "B1", status: "READY", model_name: "local", revision: "1", is_active: false, chunk_count: 210 },
-  { id: "B2", status: "BUILDING", model_name: "local", revision: "2", is_active: false,
+  { id: "B1", model_id: "m1", status: "READY", model_name: "local", revision: "1", is_active: false, chunk_count: 210 },
+  { id: "B2", model_id: "m2", status: "BUILDING", model_name: "local", revision: "2", is_active: false,
     chunk_count: 200, target_chunks: 210, job_id: "J2", job_status: "RUNNING" },
-  { id: "B3", status: "FAILED", model_name: "local", revision: "1", is_active: false,
+  { id: "B3", model_id: "m1", status: "FAILED", model_name: "local", revision: "1", is_active: false,
     chunk_count: 0, target_chunks: 210, job_id: "J3", job_status: "FAILED", error_message: "Model offline" },
 ];
 let locator = { kind: "pptx", slide: 7, shape_ids: ["2"] };
 let quote = "スライドの根拠";
 let role = "OWNER";
+let projection = "off";
 let attempts = 0;
 let holdB;
 const blocked = new Promise((resolve) => { holdB = resolve; });
 const models = [];
+const activations = [];
 const errors = [];
 page.on("pageerror", (error) => errors.push(error.message));
 try {
@@ -59,6 +61,13 @@ try {
       return send({ status: "CANCELLED" });
     }
     if (path === project + "/index-builds/B1:activate") {
+      activations.push(req.postDataJSON());
+      if (activations.length === 1) {
+        builds.push({ id: "B4", model_id: "retired", model_name: "old", revision: "3",
+          status: "READY", is_active: true, chunk_count: 210 });
+        return route.fulfill({ status: 409, json: { code: "CONFLICT_REVISION_SUPERSEDED" } });
+      }
+      builds[3].is_active = false;
       builds[0].is_active = true;
       return send(builds[0]);
     }
@@ -78,7 +87,10 @@ try {
     if (path === "/evidence/E") return send({
       document_id: document.id, revision_id: revision.id, locator, evidence_id: "E", quote,
     });
-    if (path.endsWith("/graph/stats")) return send({ pg_nodes: 3, pg_relationships: 1 });
+    if (path.endsWith("/graph/stats")) return send({
+      pg_nodes: 3, pg_relationships: 1, projection_mode: projection, rebuild_required: true,
+      pending_events: projection === "off" ? 0 : 3, ontology_version: "1",
+    });
     if (path.endsWith("/graph/ontology")) return send({ entity_types: [
       { name: "Section", display_name_ja: "節" }, { name: "Custom", display_name_ja: "独自定義" },
     ], relation_types: [] });
@@ -126,8 +138,15 @@ try {
     await accepted;
   }
   assert.deepEqual(models, [{ model: "local", model_id: "m1" }, { model: "local", model_id: "m2" }]);
-  await page.locator("tbody tr").first().locator("button").click();
+  const switchIndex = page.locator("tbody tr").first().locator("button");
+  await switchIndex.click();
+  await page.getByText("モデル利用不可").waitFor();
+  assert.deepEqual(activations, [{ expected_active_build_id: null }]);
+  assert.equal(builds[0].is_active, false);
+  await switchIndex.click();
   await page.locator("tbody tr").first().getByText("有効", { exact: true }).waitFor();
+  assert.deepEqual(activations[1], { expected_active_build_id: "B4" });
+  assert.ok(await page.locator("tbody tr").last().locator("button").isDisabled());
   assert.equal(builds[0].is_active, true);
   await page.goBack();
   await card.getByText("result 4").waitFor();
@@ -165,6 +184,19 @@ try {
   assert.equal(await second.locator('a[href="/api/v1/jobs/J2"]').count(), 1);
 
   await page.goto(base + project + "/graph");
+  const rebuild = page.getByRole("button", { name: "再構築", exact: true });
+  await page.getByText("PostgreSQL のみ", { exact: true }).waitFor();
+  assert.equal(await rebuild.count(), 0);
+  assert.equal(await page.getByText("未消費イベント", { exact: false }).count(), 0);
+  projection = "paused";
+  await page.reload();
+  await page.getByText("Neo4j 投影を一時停止中", { exact: true }).waitFor();
+  await page.getByText("未消費イベント: 3").waitFor();
+  assert.equal(await rebuild.count(), 0);
+  projection = "live";
+  await page.reload();
+  await page.getByText("差分の反映が再開します", { exact: false }).waitFor();
+  await rebuild.waitFor();
   await page.locator("svg.graph-canvas").waitFor();
   assert.equal(await page.locator('option[value="Custom"]').count(), 0);
   const slow = page.waitForResponse((res) => res.url().includes("subgraph?root=B"));

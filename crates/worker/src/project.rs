@@ -23,9 +23,6 @@ fn worker_id() -> &'static str {
 fn projector() -> Option<&'static Neo4jProjector> {
     PROJECTOR
         .get_or_init(|| {
-            if std::env::var("NEO4J_DISABLED").ok().as_deref() == Some("1") {
-                return None;
-            }
             let uri =
                 std::env::var("NEO4J_URI").unwrap_or_else(|_| "bolt://localhost:7687".to_string());
             let user = std::env::var("NEO4J_USER").unwrap_or_else(|_| "neo4j".to_string());
@@ -45,6 +42,9 @@ fn projector() -> Option<&'static Neo4jProjector> {
 }
 
 pub async fn drain(app: &App) -> Result<(), app::AppError> {
+    if app.store().projection_mode() != contracts::GraphProjectionMode::Live {
+        return Ok(());
+    }
     let Some(projector) = projector() else {
         return Ok(());
     };

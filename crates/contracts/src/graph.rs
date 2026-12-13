@@ -108,8 +108,21 @@ pub struct OntologyResponse {
     pub relation_types: Vec<OntologyRelationType>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum GraphProjectionMode {
+    /// PostgreSQL のみ。新しい投影イベントは作成しない。
+    Off,
+    /// 一時停止。イベントは保持するが Neo4j に接続しない。
+    Paused,
+    /// Neo4j を利用。未投影期間があれば全再構築後に差分投影を再開する。
+    Live,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct GraphStatsResponse {
+    pub projection_mode: GraphProjectionMode,
+    pub rebuild_required: bool,
     pub pg_nodes: i64,
     pub pg_relationships: i64,
     /// Neo4j に接続できないときは `null`。**0 と混同しない**（0 は「実在する 0 件」）。

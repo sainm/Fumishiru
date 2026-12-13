@@ -30,6 +30,7 @@ use utoipa::OpenApi;
         crate::routes::document::revision_content,
         crate::routes::document::activate_revision,
         crate::routes::document::bulk_import,
+        crate::routes::document::rebind_import_source,
         crate::routes::document::browser_import,
         crate::routes::document::list,
         crate::routes::document::detail,

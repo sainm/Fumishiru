@@ -51,7 +51,8 @@ def exercise(base, login, project, samples, password):
         client.call("PUT", url["upload_url"], content, headers={"Content-Type": "application/octet-stream"}, raw=True)
         registered = client.call("POST", docs if document is None else f"{docs}/{document}/revisions", {
             "object_key": url["object_key"], "doc_type": "BASIC_DESIGN", "title": "復旧確認用設計書",
-            "source_revision": f"v{number}", "mime_type": mime})
+            "source_revision": f"v{number}", "mime_type": mime,
+            **({"expected_current_revision_id": revisions[-1][0]} if document else {})})
         if document is None:
             document = registered["document"]["id"]
         job = client.call("POST", registered["next"]["parse"], b"", headers={"idempotency-key": str(uuid.uuid4())})

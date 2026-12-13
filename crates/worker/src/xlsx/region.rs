@@ -340,12 +340,18 @@ fn detect_header(
 ) -> Option<u32> {
     let mut best: Option<(u32, u32)> = None;
     for row in region.row_start..=region.row_end.min(region.row_start + 2) {
+        // A single horizontal key/value pair is data, even if both cells
+        // are bold text. Empty, styled or uncached rows are not a table body.
+        if row == region.row_end {
+            break;
+        }
         let score = header_score(region, row, cells, merged, styles);
         if score >= 3 && best.is_none_or(|(_, current)| score > current) {
             best = Some((row, score));
         }
     }
     best.map(|(row, _)| row)
+        .filter(|row| cells.has_body(*row + 1, region.row_end, region.col_start, region.col_end))
 }
 
 fn header_score(
@@ -458,8 +464,9 @@ fn row_lines(
     keys: &[Option<String>],
     cells: &SheetCells,
     map: &HashMap<(u32, u32), (u32, u32)>,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<u32>) {
     let mut out = Vec::new();
+    let mut columns = Vec::new();
     for col in region.col_start..=region.col_end {
         if map
             .get(&(row, col))
@@ -480,8 +487,9 @@ fn row_lines(
             .filter(|key| !key.trim().is_empty())
             .unwrap_or_else(|| format!("R{}C{}", row + 1, col + 1));
         out.push(format!("{key}: {value}"));
+        columns.push(col);
     }
-    out
+    (out, columns)
 }
 
 fn title_text(
@@ -572,13 +580,13 @@ fn plan_chunks(
         let mut blocks = Vec::new();
         for row in data_start..=region.row_end {
             control.check()?;
-            let lines = row_lines(region, row, &keys, cells, &map);
+            let (lines, columns) = row_lines(region, row, &keys, cells, &map);
             if !lines.is_empty() {
                 render_bytes += lines.iter().map(String::len).sum::<usize>();
                 if control.deadline.is_some() && render_bytes > 32 * 1024 * 1024 {
                     return Err(OfficeError::Limit("1シートの展開テキストが32 MiB超"));
                 }
-                blocks.push((row, lines));
+                blocks.push((row, lines, columns));
             }
         }
         if blocks.is_empty() {
@@ -625,17 +633,24 @@ fn plan_chunks(
                 .collect();
             let text = chunk_text(sheet, region, title.as_deref(), &group_blocks);
             if group_blocks.len() == 1 && token_count(&text) > CHUNK_TOKENS {
-                for line in &group_blocks[0] {
+                // Different physical cells can have identical headings and values.
+                // Split the evidence and identifier range as well as the search text.
+                for (line, &col) in group_blocks[0].iter().zip(&blocks[group[0]].2) {
                     control.check()?;
                     let single = chunk_text(sheet, region, title.as_deref(), &[vec![line.clone()]]);
+                    let field = Region {
+                        col_start: col,
+                        col_end: col,
+                        ..region.clone()
+                    };
                     push_chunk(
                         &mut out,
                         &mut ordinal,
                         sheet,
-                        region,
+                        &field,
                         row_start,
                         row_end,
-                        row_texts.clone(),
+                        vec![(row_start, line.clone())],
                         single,
                         merged,
                     );
@@ -779,6 +794,58 @@ mod tests {
         assert_eq!((region.row_start, region.row_end), (0, 13));
         assert_eq!((region.col_start, region.col_end), (0, 2));
         assert_eq!(region.id, "画面項目定義:1:1-14:3");
+    }
+
+    #[test]
+    fn isolated_screen_id_is_data_even_above_another_table() {
+        let mut cells =
+            SheetCells::from_cells(vec![text_cell(0, 0, "画面ID"), text_cell(0, 1, "ABC001")]);
+        for len in [1, 2] {
+            let plan = plan_sheet(&sheet("仕様"), &cells, &[], &Styles::default(), 0);
+            assert_eq!(plan.regions[0].header_row, None);
+            assert_eq!(plan.chunks.len(), len);
+            assert_eq!(plan.chunks[0].locator["range"], "A1:B1");
+            assert!(plan.chunks[0].text.contains("画面ID"));
+            assert!(plan.chunks[0].text.contains("ABC001"));
+            if len == 2 {
+                assert_eq!(plan.chunks[1].locator["range"], "A6:B6");
+                assert!(plan.chunks[1].text.contains("桁数: 25"));
+            }
+            cells.insert(text_cell(4, 0, "項目"));
+            cells.insert(text_cell(4, 1, "桁数"));
+            cells.insert(text_cell(5, 0, "住所"));
+            cells.insert(number_cell(5, 1, 25.0));
+        }
+    }
+
+    #[test]
+    fn header_requires_a_displayable_value_below_it() {
+        let cells = SheetCells::from_cells(vec![
+            text_cell(0, 0, "画面ID"),
+            text_cell(0, 1, "ABC001"),
+            text_cell(1, 0, "　"),
+        ]);
+        let plan = plan_sheet(&sheet("仕様"), &cells, &[], &Styles::default(), 0);
+        assert_eq!(plan.regions[0].header_row, None);
+        assert_eq!(plan.chunks[0].locator["range"], "A1:B1");
+    }
+
+    #[test]
+    fn repeated_values_in_oversized_row_keep_distinct_physical_ranges() {
+        let cells = SheetCells::from_cells(vec![
+            text_cell(0, 0, "部署"),
+            text_cell(0, 1, "部署"),
+            text_cell(0, 2, "説明"),
+            text_cell(1, 0, "総務"),
+            text_cell(1, 1, "総務"),
+            text_cell(1, 2, &"あ".repeat(1800)),
+        ]);
+        let plan = plan_sheet(&sheet("仕様"), &cells, &[], &Styles::default(), 0);
+        assert_eq!(plan.chunks.len(), 3);
+        assert_eq!(plan.chunks[0].text, plan.chunks[1].text);
+        assert_eq!(plan.chunks[0].locator["range"], "A2:A2");
+        assert_eq!(plan.chunks[1].locator["range"], "B2:B2");
+        assert_eq!(plan.chunks[2].locator["range"], "C2:C2");
     }
 
     #[test]

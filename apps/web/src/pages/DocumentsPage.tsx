@@ -25,7 +25,7 @@ import { EmptyState, ErrorNotice, JobStrip, StatusBadge, statusText } from "../c
 
 const TERMINAL = new Set(["SUCCEEDED", "SUCCEEDED_WITH_ERRORS", "FAILED", "CANCELLED", "TIMEOUT"]);
 const emptyFilters = { q: "", docType: "", domain: "", status: "" };
-const statuses = ["NOT_PARSED", "PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"];
+const statuses = ["NOT_PARSED", "PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "TIMEOUT", "CANCELLED"];
 
 export function DocumentsPage({
   me,
@@ -38,7 +38,8 @@ export function DocumentsPage({
 }) {
   const { t, lang } = useT();
   const navigate = useNavigate();
-  const { state } = useLocation();
+  const { state, search, hash } = useLocation();
+  const jobRevision = new URLSearchParams(search).get("revision_id") ?? "";
   const initial: ImportTarget | undefined = state?.append?.project_id === membership.project_id ? state.append : undefined;
   const [retryUpload, setRetryUpload] = useState<(() => void) | null>(null);
   const [refresh, setRefresh] = useState(0);
@@ -178,6 +179,9 @@ export function DocumentsPage({
       } catch (cause) {
         if (generation.current !== run) return;
         setUploadError(cause);
+        if (initial && cause instanceof ApiError && cause.code === "CONFLICT_REVISION_SUPERSEDED") {
+          navigate("/projects/" + membership.project_id + "/documents", { replace: true });
+        }
         if (!(cause instanceof ApiError) || cause.status >= 500 || cause.status === 429) {
           setRetryUpload(() => resume);
         }
@@ -302,7 +306,8 @@ export function DocumentsPage({
         </div>
       ) : null}
       {job ? <JobStrip job={job} /> : null}
-      {canWrite && <JobHistory projectId={membership.project_id} refresh={refresh}
+      {canWrite && <JobHistory key={jobRevision + hash} revisionId={jobRevision}
+        projectId={membership.project_id} refresh={refresh}
         onChanged={() => void load(false)} />}
       {error ? (
         <div className="page-error">
@@ -392,8 +397,15 @@ export function DocumentsPage({
                     <td className="num">{formatNumber(document.page_count, lang)}</td>
                     <td className="num">{formatNumber(document.chunk_count, lang)}</td>
                     <td>
+                      {document.pending_revision_id && <>{t("daily.current")} </>}
                       <StatusBadge status={document.parse_status} />
                       <ExtractionNote source={document} showUnknown={document.parse_status === "SUCCEEDED" || document.chunk_count > 0} />
+                      {document.pending_revision_id && <div className="row pending-revision">
+                        <Link to={`/projects/${membership.project_id}/documents/${document.id}?revision=${document.pending_revision_id}`}>
+                          {t("daily.pending")} · {document.pending_source_revision || document.pending_revision_id.slice(0, 8)}
+                        </Link>
+                        {document.pending_parse_status && <StatusBadge status={document.pending_parse_status} />}
+                      </div>}
                     </td>
                     <td className="muted num">{formatDate(document.updated_at, lang)}</td>
                   </tr>

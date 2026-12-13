@@ -28,7 +28,7 @@ export function StatusBadge({ status }: { status: string }) {
       ? "badge-ok"
       : status === "RUNNING"
         ? "badge-run"
-        : status === "FAILED"
+        : status === "FAILED" || status === "TIMEOUT"
           ? "badge-danger"
           : status === "SUCCEEDED_WITH_ERRORS" || status === "PARTIAL"
             ? "badge-warn"
@@ -48,7 +48,7 @@ export function ErrorNotice({ error, onRetry }: { error: unknown; onRetry?: () =
   const human =
     apiError?.code === "CONFLICT_ALREADY_IMPORTED"
       ? t("error.conflictAlreadyImported")
-      : null;
+      : apiError?.code === "CONFLICT_REVISION_SUPERSEDED" ? t("upload.stale") : null;
   return (
     <div className="error-box" role="alert">
       <div className="error-title">{title}</div>

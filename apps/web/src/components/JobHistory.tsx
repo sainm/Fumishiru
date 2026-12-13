@@ -7,7 +7,7 @@ import {
 import { formatDate } from "../lib/format";
 import { useAsyncAction } from "../lib/useAsyncAction";
 import { ErrorNotice, StatusBadge } from "./ui";
-import { CoverageNote, coverageOf, ExtractionNote } from "./Coverage";
+import { CoverageNote, ExtractionNote } from "./Coverage";
 
 const kindLabels: Record<string, MessageKey> = {
   BULK_IMPORT: "ux.batch", DOCUMENT_PARSE: "phase.PARSE",
@@ -39,8 +39,31 @@ function Edition({ item, projectId }: { item: ImportLine | HistoryEntry; project
   </Link>;
 }
 
-function Lines({ id, projectId, onChanged }: { id: string; projectId: string; onChanged: () => void }) {
+function processing(item: HistoryEntry) {
+  return ["PENDING", "RUNNING", "QUEUED"].includes(item.status) || (item.bulk_counts?.processing ?? 0) > 0;
+}
+
+function BatchStatus({ item }: { item: HistoryEntry }) {
   const { t } = useT();
+  const counts = item.bulk_counts;
+  return <>
+    {item.status === "RUNNING" ? <span className="badge badge-run">
+      {t(item.progress.phase === "PINNING" ? "ux.pinning" : "ux.registering")}
+    </span> : <span>{t("ux.registration")}: <StatusBadge status={item.status} /></span>}
+    {item.progress.files_total > 0 && <span>{item.progress.files_done} / {item.progress.files_total}</span>}
+    {counts ? <span className="row row-wrap batch-counts">
+      <span>{t("ux.parsed")} {counts.parsed}</span>
+      <span className={counts.failed ? "badge badge-danger" : ""}>{t("ux.batchFailed")} {counts.failed}</span>
+      <span>{t("ux.processing")} {counts.processing}</span>
+      <span>{t("ux.skipped")} {counts.skipped}</span>
+      {!!counts.unprocessed && <span>{t("ux.unprocessed")} {counts.unprocessed}</span>}
+    </span> : <span className="muted">{t("ux.checkLines")}</span>}
+  </>;
+}
+
+function Lines({ batch, projectId, onChanged }: { batch: HistoryEntry; projectId: string; onChanged: () => void }) {
+  const { t } = useT();
+  const id = batch.job_id;
   const [lines, setLines] = useState<ImportLine[]>([]);
   const [next, setNext] = useState<number | null>(null);
   const [pages, setPages] = useState([0]);
@@ -53,19 +76,30 @@ function Lines({ id, projectId, onChanged }: { id: string; projectId: string; on
     setLines(result.items);
     setNext(result.next_after ?? null);
   }), [id, after, run]);
-  useEffect(() => { setLines([]); setNext(null); void fetchLines(); }, [fetchLines]);
+  useEffect(() => { setLines([]); setNext(null); }, [fetchLines]);
+  // Follow every parent refresh, including the final one. There may be no
+  // child rows yet when the operator expands a running registration.
+  const observed = useRef<{ batch: HistoryEntry; fetchLines: typeof fetchLines } | null>(null);
+  useEffect(() => {
+    if (loading || action.loading) return;
+    // Coalesce ticks on a slow connection instead of invalidating an
+    // in-flight page on every poll. Never skip the last parent update.
+    if (observed.current?.batch === batch && observed.current.fetchLines === fetchLines) return;
+    observed.current = { batch, fetchLines };
+    void fetchLines();
+  }, [fetchLines, batch, loading, action.loading]);
   const inFlight = lines.some((line) => ["PENDING", "QUEUED", "RUNNING"].includes(line.effective_status ?? line.child_status ?? ""));
   useEffect(() => {
-    if (!inFlight || loading || error || action.loading) return;
+    if (processing(batch) || !inFlight || loading || error || action.loading) return;
     const timer = window.setTimeout(() => void fetchLines(), 4000);
     return () => window.clearTimeout(timer);
-  }, [lines, inFlight, loading, error, action.loading, fetchLines]);
+  }, [batch, lines, inFlight, loading, error, action.loading, fetchLines]);
 
   const busy = loading || action.loading;
   return <div className="stack-sm">
     <p>{t("ux.batchHint")}</p>
     <div className="row row-wrap">
-      <button className="btn btn-sm" disabled={busy} onClick={() => void fetchLines()}>{t("ux.refresh")}</button>
+      <button className="btn btn-sm" disabled={busy} onClick={() => { void fetchLines(); onChanged(); }}>{t("ux.refresh")}</button>
       {after > 0 && <button className="btn btn-sm" disabled={busy}
         onClick={() => setPages(pages.slice(0, -1))}>{t("document.prev")}</button>}
       {next != null && <button className="btn btn-sm" disabled={busy}
@@ -100,14 +134,16 @@ function Lines({ id, projectId, onChanged }: { id: string; projectId: string; on
   </div>;
 }
 
-export function JobHistory({ projectId, refresh, onChanged }: {
-  projectId: string; refresh: number; onChanged: () => void;
+export function JobHistory({ projectId, revisionId, refresh, onChanged }: {
+  projectId: string; revisionId: string; refresh: number; onChanged: () => void;
 }) {
   const { t, lang } = useT();
   const [rows, setRows] = useState<HistoryEntry[]>([]);
   const [next, setNext] = useState<string | null>(null);
   const [cursors, setCursors] = useState<string[]>([]);
   const [expanded, setExpanded] = useState("");
+  const [unresolvedOnly, setUnresolvedOnly] = useState(false);
+  const [review, setReview] = useState<number>();
   const [open, setOpen] = useState(() => window.location.hash === "#history");
   const [notice, setNotice] = useState("");
   const { run, loading, error } = useAsyncAction();
@@ -117,34 +153,41 @@ export function JobHistory({ projectId, refresh, onChanged }: {
   const handleCompletion = useRef(onChanged);
   handleCompletion.current = onChanged;
   const load = useCallback(() => run(async (current) => {
-    const result = await projectJobs(projectId, cursor);
+    const result = await projectJobs(projectId, cursor, { revisionId, unresolved: unresolvedOnly });
     if (!current()) return;
-    const running = new Set(result.items.filter((item) =>
-      ["PENDING", "RUNNING", "QUEUED"].includes(item.status)).map((item) => item.job_id));
+    const running = new Set(result.items.filter(processing).map((item) => item.job_id));
     if (result.items.some((item) => pending.current.has(item.job_id) && !running.has(item.job_id))) {
       handleCompletion.current();
     }
     pending.current = running;
+    setReview(result.unresolved_count);
     setRows(result.items);
     setNext(result.next_cursor ?? null);
-  }), [projectId, cursor, run]);
+  }), [projectId, revisionId, unresolvedOnly, cursor, run]);
 
   useEffect(() => { void load(); }, [load, refresh]);
-  const active = rows.some((item) => ["PENDING", "RUNNING", "QUEUED"].includes(item.status));
-  const review = rows.filter((item) => item.status === "FAILED" || item.status === "SUCCEEDED_WITH_ERRORS"
-    || item.status === "TIMEOUT" || coverageOf(item)?.needs_review).length;
+  const active = rows.some(processing);
   useEffect(() => {
     if (!active || loading || error || action.loading) return;
     const timeout = window.setTimeout(() => void load(), 4000);
     return () => window.clearTimeout(timeout);
   }, [active, load, loading, error, action.loading, rows]);
 
+  function filter(only: boolean) {
+    setRows([]);
+    setExpanded("");
+    setNext(null);
+    setCursors([]);
+    setUnresolvedOnly(only);
+  }
+
   function act(item: HistoryEntry, retry: boolean) {
     setNotice("");
     void action.run(async () => {
       const result = await (retry ? retryJob(item.job_id) : cancelJob(item.job_id));
       setNotice(t(retry ? "ux.retried" : "ux.cancelRequested") + " · " + result.job_id.slice(0, 8));
-      if (cursor) { setRows([]); setCursors([]); } else await load();
+      if (cursor || unresolvedOnly) filter(false);
+      else await load();
       onChanged();
     });
   }
@@ -155,21 +198,37 @@ export function JobHistory({ projectId, refresh, onChanged }: {
         {t("ux.history")} {open ? "−" : "+"}
       </button>
       {active && <span role="status">{t("status.RUNNING")}</span>}
-      {review > 0 && <span className="badge badge-warn">{t("ux.review")} · {review}</span>}
+      {!error && review != null && review > 0 && <span className="badge badge-warn">
+        {t(revisionId ? "ux.reviewEdition" : "ux.reviewAll")} · {review}
+      </span>}
       <button className="btn btn-sm" disabled={loading || action.loading} onClick={() => void load()}>{t("ux.refresh")}</button>
     </div>
     {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
     {open && <div className="panel-body stack">
+      <div className="row row-wrap">
+        {revisionId && <>
+          <span>{t("ux.editionScope")} · {revisionId.slice(0, 8)}</span>
+          <Link to={"/projects/" + projectId + "/documents#history"}>{t("ux.allEditions")}</Link>
+        </>}
+        {(review != null || unresolvedOnly) && <label className="check">
+          <input type="checkbox" checked={unresolvedOnly} disabled={loading || action.loading}
+            onChange={(event) => filter(event.target.checked)} />
+          {t("ux.onlyUnresolved")}
+        </label>}
+      </div>
       {action.error ? <ErrorNotice error={action.error} /> : null}
       {notice && <div role="status">{notice}</div>}
-      {!loading && !error && !rows.length && <span>{t("ux.noJobs")}</span>}
+      {!loading && !error && !rows.length && <span>{t(unresolvedOnly ? "ux.noUnresolved" : "ux.noJobs")}</span>}
       {rows.map((item) => <article className="stack-sm" key={item.job_id}>
         <div className="row row-wrap">
           <span className="muted">{formatDate(item.created_at, lang)}</span>
           <strong>{Object.hasOwn(kindLabels, item.kind) ? t(kindLabels[item.kind]) : item.kind}</strong>
           <Edition item={item} projectId={projectId} />
-          <StatusBadge status={item.status} />
-          {item.progress.files_total > 0 && <span>{item.progress.files_done} / {item.progress.files_total}</span>}
+          {item.kind === "BULK_IMPORT" ? <BatchStatus item={item} /> : <>
+            <StatusBadge status={item.status} />
+            {item.progress.files_total > 0 && <span>{item.progress.files_done} / {item.progress.files_total}</span>}
+          </>}
+          {item.unresolved && <span className="badge badge-warn">{t("ux.review")}</span>}
           <small className="num faint">{item.job_id.slice(0, 8)}</small>
           {item.can_retry && <button className="btn btn-sm" disabled={action.loading}
             onClick={() => act(item, true)}>{t("ux.retryParse")}</button>}
@@ -182,7 +241,7 @@ export function JobHistory({ projectId, refresh, onChanged }: {
         {item.errors.map((issue, i) => <div key={i}>{issue.message || issue.code}</div>)}
         <NextAction code={item.next_action} projectId={projectId} />
         <CoverageNote job={item} />
-        {expanded === item.job_id && <Lines id={item.job_id} projectId={projectId} onChanged={() => { void load(); onChanged(); }} />}
+        {expanded === item.job_id && <Lines batch={item} projectId={projectId} onChanged={() => { void load(); onChanged(); }} />}
       </article>)}
       <div className="row row-wrap">
         {cursor && <button className="btn btn-sm" disabled={loading || action.loading}

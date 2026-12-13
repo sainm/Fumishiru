@@ -106,7 +106,7 @@ pub enum AuthError {
     VersionChanged,
     #[error("directory member not found")]
     UnknownMember,
-    #[error("directory resource already exists")]
+    #[error("resource already exists")]
     Duplicate,
     #[error("store error: {0}")]
     Store(#[from] store::StoreError),
@@ -121,7 +121,7 @@ impl App {
         &self,
         login_id: &str,
         password: &str,
-    ) -> Result<Option<Authenticated>, AuthError> {
+    ) -> Result<Option<(Authenticated, i64)>, AuthError> {
         let mut tx = self.store().begin_unscoped().await?;
         let user = self.store().find_user_by_login(&mut tx, login_id).await?;
         store::commit(tx).await?;
@@ -147,13 +147,16 @@ impl App {
             return Ok(None);
         }
 
-        Ok(Some(Authenticated {
-            user_id: user.id,
-            display_name: user.display_name,
-            via: Credential::Session,
-            session_id: None,
-            token_id: None,
-        }))
+        Ok(Some((
+            Authenticated {
+                user_id: user.id,
+                display_name: user.display_name,
+                via: Credential::Session,
+                session_id: None,
+                token_id: None,
+            },
+            user.version,
+        )))
     }
 
     /// セッションを発行し、DB に実体を残す。
@@ -168,7 +171,8 @@ impl App {
     ) -> Result<Uuid, AuthError> {
         let id = Uuid::new_v4();
         let mut tx = self.store().begin_unscoped().await?;
-        self.store()
+        let issued = self
+            .store()
             .insert_session(
                 &mut tx,
                 &store::NewSession {
@@ -181,6 +185,9 @@ impl App {
                 },
             )
             .await?;
+        if !issued {
+            return Err(AuthError::VersionChanged);
+        }
         if let (Some(provider), Some(subject)) = (identity.provider, identity.subject) {
             self.store()
                 .touch_external_identity(&mut tx, provider, subject, user)
@@ -293,8 +300,21 @@ impl App {
         &self,
         audit: &AuthAudit<'_>,
         idp_sid: Option<&str>,
+        receipt: Option<(&str, i64)>,
     ) -> Result<u64, AuthError> {
         let mut tx = self.store().begin_unscoped().await?;
+        // 同一 issuer の jti を全 API インスタンスで共有。失効が失敗したら
+        // 受付記録もロールバックされ、IdP から同じ通知を再送できる。
+        if let Some((jti, exp)) = receipt {
+            let digest = Sha256::digest(format!("{}\0{jti}", audit.provider).as_bytes());
+            if !self
+                .store()
+                .reserve_oidc_logout(&mut tx, &digest, exp)
+                .await?
+            {
+                return Err(AuthError::Duplicate);
+            }
+        }
         let revoked = self
             .store()
             .revoke_sessions_by_identity(&mut tx, audit.provider, audit.subject, idp_sid)

@@ -1,12 +1,12 @@
 use app::Authenticated;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use contracts::{
     ChunkResponse, EmbeddingModelListResponse, ErrorCode, EvidenceResponse, RetokenizeResponse,
     SearchRequest, SearchResponse,
 };
-use domain::{ChunkId, EvidenceId};
+use domain::{ChunkId, DocumentId, EvidenceId, RevisionId};
 
 use crate::auth::ProjectScope;
 use crate::error::ApiError;
@@ -106,24 +106,49 @@ pub(crate) async fn search(
     Ok(Json(response))
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct ChunkQuery {
+    document_id: Option<DocumentId>,
+    revision_id: Option<RevisionId>,
+}
+
+impl ChunkQuery {
+    fn pin(self) -> Result<Option<(DocumentId, RevisionId)>, ErrorCode> {
+        match (self.document_id, self.revision_id) {
+            (None, None) => Ok(None),
+            (Some(doc), Some(revision)) => Ok(Some((doc, revision))),
+            _ => Err(ErrorCode::ValidationSchema),
+        }
+    }
+}
+
 #[utoipa::path(
     get,
     path = "/api/v1/chunks/{cid}",
-    params(("cid" = uuid::Uuid, Path, description = "Chunk ID")),
-    responses((status = 200, body = ChunkResponse), (status = 404, body = contracts::Problem))
+    params(
+        ("cid" = uuid::Uuid, Path, description = "Chunk ID"),
+        ("document_id" = Option<uuid::Uuid>, Query, description = "Pin document and revision together. Omit both to read only the current edition."),
+        ("revision_id" = Option<uuid::Uuid>, Query, description = "Use the same document_id and revision_id when following neighbors.")
+    ),
+    responses((status = 200, body = ChunkResponse), (status = 400, body = contracts::Problem), (status = 404, body = contracts::Problem))
 )]
 pub(crate) async fn chunk(
     State(state): State<ApiState>,
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
     Path(cid): Path<String>,
+    Query(query): Query<ChunkQuery>,
 ) -> Result<Json<ChunkResponse>, ApiError> {
     let chunk_id: ChunkId = cid
         .parse()
         .map_err(|_| ApiError::new(ErrorCode::NotFoundChunk, &trace))?;
     let response = state
         .app
-        .chunk_for_user(&auth, chunk_id)
+        .chunk_for_user(
+            &auth,
+            chunk_id,
+            query.pin().map_err(|e| ApiError::new(e, &trace))?,
+        )
         .await
         .map_err(|e| ApiError::from_app(e, &trace))?;
     Ok(Json(response))
@@ -150,4 +175,26 @@ pub(crate) async fn evidence(
         .await
         .map_err(|e| ApiError::from_app(e, &trace))?;
     Ok(Json(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_requires_a_complete_pin_or_neither_field() {
+        let doc = DocumentId(uuid::Uuid::new_v4());
+        let rev = RevisionId(uuid::Uuid::new_v4());
+        let pin = |document_id, revision_id| {
+            ChunkQuery {
+                document_id,
+                revision_id,
+            }
+            .pin()
+        };
+        assert_eq!(pin(None, None), Ok(None));
+        assert_eq!(pin(Some(doc), Some(rev)), Ok(Some((doc, rev))));
+        assert_eq!(pin(Some(doc), None), Err(ErrorCode::ValidationSchema));
+        assert_eq!(pin(None, Some(rev)), Err(ErrorCode::ValidationSchema));
+    }
 }

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use contracts::GraphProjectionMode;
 use domain::{ProjectId, UserId};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, Transaction};
@@ -9,6 +10,9 @@ pub type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
+    #[error("使用できるローカル埋め込みモデルがありません。索引設定を確認してください")]
+    EmbeddingUnavailable,
+
     #[error("job claim lost (job {job_id}, attempt {attempt})")]
     JobClaimLost { job_id: uuid::Uuid, attempt: i16 },
 
@@ -29,9 +33,51 @@ pub enum StoreError {
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
+    projection_mode: GraphProjectionMode,
+}
+
+fn projection_setting(
+    mode: Option<&str>,
+    disabled: bool,
+    configured: bool,
+) -> Result<GraphProjectionMode, StoreError> {
+    // Legacy NEO4J_DISABLED=1 meant "pause". Never discard pending work by
+    // inferring permanent opt-out from a missing password or transient outage.
+    match mode {
+        Some("off") => Ok(GraphProjectionMode::Off),
+        Some("paused") => Ok(GraphProjectionMode::Paused),
+        Some("live") if disabled || !configured => Err(StoreError::Pool(
+            "GRAPH_PROJECTION_MODE=live requires NEO4J_PASSWORD and NEO4J_DISABLED != 1".into(),
+        )),
+        Some("live") => Ok(GraphProjectionMode::Live),
+        None if disabled || !configured => Ok(GraphProjectionMode::Paused),
+        None => Ok(GraphProjectionMode::Live),
+        _ => Err(StoreError::Pool(
+            "GRAPH_PROJECTION_MODE must be off, paused or live".into(),
+        )),
+    }
+}
+
+fn configured_projection_mode() -> Result<GraphProjectionMode, StoreError> {
+    projection_setting(
+        std::env::var("GRAPH_PROJECTION_MODE").ok().as_deref(),
+        std::env::var("NEO4J_DISABLED").ok().as_deref() == Some("1"),
+        std::env::var_os("NEO4J_PASSWORD").is_some_and(|v| !v.is_empty()),
+    )
 }
 
 impl Store {
+    pub fn projection_mode(&self) -> GraphProjectionMode {
+        self.projection_mode
+    }
+
+    /// Explicitly configured per store so tests and processes share no mutable
+    /// global mode. Both the API and worker normally use the startup setting.
+    pub fn with_projection_mode(mut self, mode: GraphProjectionMode) -> Self {
+        self.projection_mode = mode;
+        self
+    }
+
     /// `DATABASE_URL` から接続する。起動時は DB が落ちていてもよい
     /// （`/healthz` を 200 で返し、`/readyz` で 503 にする）。
     pub async fn connect(database_url: &str) -> Result<Self, StoreError> {
@@ -40,7 +86,10 @@ impl Store {
             .acquire_timeout(Duration::from_secs(5))
             .connect(database_url)
             .await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            projection_mode: configured_projection_mode()?,
+        })
     }
 
     /// 接続を確立せずにプールを作る。`connect_lazy` は起動を DB に依存させない。
@@ -50,7 +99,10 @@ impl Store {
             .acquire_timeout(Duration::from_secs(5))
             .connect_lazy(database_url)
             .map_err(|e| StoreError::Pool(e.to_string()))?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            projection_mode: configured_projection_mode()?,
+        })
     }
 
     /// 実際の接続ロールと現行 KB スキーマの両方を要求する。
@@ -156,4 +208,31 @@ impl Store {
 pub async fn commit(tx: Tx<'_>) -> Result<(), StoreError> {
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_mode_never_drops_a_backlog_on_missing_credentials() {
+        use GraphProjectionMode::{Live, Off, Paused};
+        for (setting, disabled, credentials, expected) in [
+            (Some("off"), true, false, Off),
+            (Some("off"), false, true, Off),
+            (Some("paused"), false, true, Paused),
+            (Some("live"), false, true, Live),
+            (None, false, false, Paused),
+            (None, true, true, Paused),
+            (None, false, true, Live),
+        ] {
+            assert_eq!(
+                projection_setting(setting, disabled, credentials).unwrap(),
+                expected
+            );
+        }
+        assert!(projection_setting(Some("live"), true, true).is_err());
+        assert!(projection_setting(Some("live"), false, false).is_err());
+        assert!(projection_setting(Some("invalid"), false, true).is_err());
+    }
 }

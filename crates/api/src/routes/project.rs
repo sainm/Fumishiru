@@ -70,7 +70,7 @@ pub(crate) async fn list_members(
         ("uid" = uuid::Uuid, Path, description = "User ID")
     ),
     request_body = UpdateMemberRoleRequest,
-    responses((status = 204), (status = 400, body = contracts::Problem), (status = 403, body = contracts::Problem), (status = 404, body = contracts::Problem))
+    responses((status = 204), (status = 400, body = contracts::Problem), (status = 403, body = contracts::Problem), (status = 404, body = contracts::Problem), (status = 409, body = contracts::Problem))
 )]
 pub(crate) async fn update_member_role(
     State(state): State<ApiState>,
@@ -78,27 +78,25 @@ pub(crate) async fn update_member_role(
     Extension(actor): Extension<app::Authenticated>,
     Extension(trace): Extension<TraceId>,
     Path((_pid, raw_uid)): Path<(String, String)>,
-    Json(request): Json<UpdateMemberRoleRequest>,
+    request: Result<Json<UpdateMemberRoleRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     if scope.role != Role::Owner {
         return Err(ApiError::new(ErrorCode::ForbiddenProjectScope, &trace));
     }
+    let Json(request) = request.map_err(|_| {
+        ApiError::new(ErrorCode::ValidationSchema, &trace)
+            .detail("変更先と、確認したロール・設定元が必要です")
+    })?;
     let user: UserId = raw_uid
         .parse()
         .map_err(|_| ApiError::new(ErrorCode::NotFound, &trace))?;
     state
         .app
-        .set_member_role(
-            scope.project,
-            actor.user_id,
-            user,
-            request.role,
-            request.preserve_role,
-            trace.as_str(),
-        )
+        .set_member_role(scope.project, actor.user_id, user, request, trace.as_str())
         .await
         .map_err(|error| match error {
             app::AppError::Validation(_)
+            | app::AppError::Conflict(_)
             | app::AppError::Forbidden(_)
             | app::AppError::NotFound(_) => ApiError::from_app(error, &trace),
             _ => {

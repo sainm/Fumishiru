@@ -132,7 +132,8 @@ try {
   await confirm.click();
   await page.locator(".job-strip .badge-danger").waitFor();
   assert.equal(uploads, 2);
-  assert.deepEqual(registrations[1], { ...registrations[0], source_revision: "R2", object_key: "object-2" });
+  assert.deepEqual(registrations[1], { ...registrations[0], source_revision: "R2", object_key: "object-2",
+    expected_current_revision_id: "old", expected_pending_revision_id: null });
   const oldParse = detail + "/revisions/old:parse";
   const newParse = detail + "/revisions/new:parse";
   assert.deepEqual(parses, [oldParse, newParse]);

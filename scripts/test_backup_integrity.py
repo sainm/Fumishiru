@@ -190,6 +190,15 @@ class BackupChecks(unittest.TestCase):
             INSERT INTO code.repository(project_id,kind,url)
               SELECT id,'DIR','legacy-fixture' FROM core.project WHERE code='P1';
         """, text=True, check=True)
+        if version == "036":
+            # Simulate an archive made before today's audit partition was provisioned.
+            # Use only the empty monthly partition of this test's disposable database.
+            month = subprocess.check_output([*psql, "-c", "SELECT to_char(now(),'YYYYMM')"], text=True).strip()
+            self.assertRegex(month, r"^[0-9]{6}$")
+            partition = "core.audit_log_" + month
+            self.assertEqual(subprocess.check_output([*psql, "-c", f"SELECT count(*) FROM {partition}"],
+                                                     text=True).strip(), "0")
+            subprocess.run([*psql, "-c", f"DROP TABLE {partition}"], check=True)
         if version == "033":
             subprocess.run([*psql, "-c", "DELETE FROM core.schema_migration WHERE filename <> '000_baseline'"],
                            check=True)
@@ -245,7 +254,7 @@ class BackupChecks(unittest.TestCase):
         manifest = integrity.preflight(offsite)
         self.assertEqual(manifest, integrity.preflight(directory))
         self.assertEqual(manifest["table_counts"]["corpus.document_revision"], 3 if interrupted else 2)
-        expected = "051" if version == "current" else version
+        expected = max(path.name[:3] for path in migrations.glob("*.sql")) if version == "current" else version
         self.assertEqual(manifest["schema"]["verified_through"], expected)
         self.assertEqual("corpus.chunk_relation" in manifest["table_counts"], version != "033")
         self.assertTrue(manifest["encrypted"])
@@ -275,6 +284,11 @@ class BackupChecks(unittest.TestCase):
         adopt = ["--adopt-legacy-through=033"] if version == "033" else []
         subprocess.run([ROOT / "scripts/migrate-catchup.sh", restored, *adopt], check=True,
                        stdout=subprocess.DEVNULL)
+        for _ in range(2):  # post-restore setup must be idempotent, and must not remove old logs
+            subprocess.run([*psql, "-d", restored, "-f", ROOT / "deployment/postgres/prepare-audit.sql"], check=True)
+        subprocess.run([*psql, "-d", restored, "-c",
+                        "BEGIN; INSERT INTO core.audit_log(actor_type,actor_id,action,result) "
+                        "VALUES ('SYSTEM','drill','restore.test','SUCCESS'); ROLLBACK;"], check=True)
         for role in ("systivra_app", "systivra_scheduler"):
             result = subprocess.check_output([*psql, "-d", restored, "-c", "SET ROLE " + role,
                                               "-f", ROOT / "crates/store/src/readiness.sql"], text=True)

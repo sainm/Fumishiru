@@ -380,6 +380,8 @@ table.data tbody tr:hover {
   color: var(--accent);
 }
 
+.pending-revision { margin-top: 4px; overflow-wrap: anywhere; }
+
 .num {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;

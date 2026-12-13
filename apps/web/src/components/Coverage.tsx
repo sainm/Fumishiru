@@ -6,6 +6,7 @@ interface Coverage {
   units_without_text: number;
   uncached_formula_count: number;
   skipped_hidden_sheets: number;
+  unmapped_ranges?: number;
   warnings: { code: string; locator: Record<string, unknown> }[];
   warnings_total?: number;
   warnings_truncated?: boolean;
@@ -16,6 +17,7 @@ const labels: Record<string, MessageKey> = {
   TEXT_NOT_EXTRACTED: "ux.noText",
   NO_CACHED_VALUE: "ux.noValue",
   HIDDEN_SHEET_EXCLUDED: "ux.hidden",
+  REGION_TEXT_NOT_EXTRACTED: "ux.unmapped",
 };
 
 export function coverageOf(job: JobResponse) {
@@ -39,7 +41,7 @@ export function ExtractionNote({ source, showUnknown = false }: {
     <summary>{t("ux.review")} · {t("ux.coverage", {
       empty: coverage.units_without_text, total: coverage.units_total,
       formula: coverage.uncached_formula_count, hidden: coverage.skipped_hidden_sheets,
-    })}</summary>
+    })}{!!coverage.unmapped_ranges && <> · {t("ux.unmapped")} {coverage.unmapped_ranges}</>}</summary>
     <p>{t("ux.checkOriginal")}</p>
     {coverage.warnings_truncated && <p>{t("ux.sample", {
       shown: coverage.warnings?.length ?? 0, total: coverage.warnings_total,
@@ -49,7 +51,7 @@ export function ExtractionNote({ source, showUnknown = false }: {
         {Object.hasOwn(labels, code) ? t(labels[code]) : code} · {[
           locator.page && t("search.page") + " " + locator.page,
           locator.slide && t("search.slide") + " " + locator.slide,
-          locator.sheet, locator.cell, locator.section,
+          locator.sheet, locator.range, locator.cell, locator.section,
         ].filter(Boolean).join(" / ")}
       </li>
     ))}</ul>
