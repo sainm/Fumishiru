@@ -1,5 +1,9 @@
 """Disposable fixtures only; never connect to the caller's PostgreSQL or Neo4j."""
+import base64
 import hashlib
+import io
+import json
+import tarfile
 import os
 import secrets
 import shutil
@@ -15,6 +19,35 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class BackupChecks(unittest.TestCase):
+    def test_pending_frozen_manifest_and_originals(self):
+        def token(value):
+            return base64.urlsafe_b64encode(hashlib.sha256(value).digest()).decode().rstrip("=")
+        body = "保留中".encode()
+        manifest = json.dumps({"project_id": "KB", "rows": [
+            {"hash": token(body)}, {"hash": token(body)}, {"error": "入力エラー"}
+        ]}).encode()
+        refs = integrity.References()
+        path = f"raw/KB/bulk/{token(manifest)}.json"
+        refs.batches[path] = ("KB", token(manifest))
+        key = f"raw/KB/bulk/{token(body)}"
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp, "originals.tar.gz")
+            def pack(files):
+                with tarfile.open(archive, "w:gz") as out:
+                    for name, data in files:
+                        entry = tarfile.TarInfo("./" + name)
+                        entry.size = len(data)
+                        out.addfile(entry, io.BytesIO(data))
+            pack([(key, body), (path, manifest)])
+            integrity.verify_originals(archive, refs)
+            for files, reason in [([(path, manifest)], "missing originals"),
+                                  ([(key, body)], "missing frozen manifests"),
+                                  ([(path, manifest + b" ")], "frozen manifest mismatch"),
+                                  ([(key, b"changed"), (path, manifest)], "content mismatch")]:
+                pack(files)
+                with self.assertRaisesRegex(ValueError, reason):
+                    integrity.verify_originals(archive, refs)
+
     def test_incomplete_generation_rejected_before_docker(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
@@ -54,6 +87,9 @@ class BackupChecks(unittest.TestCase):
             for key in ("FUMISHIRU_DOCKER_DRILL", "RESTORE_API_IMAGE", "HOME"):
                 if key in os.environ:
                     env[key] = os.environ[key]
+            if "FUMISHIRU_DRILL_DIR" in os.environ:
+                env["FUMISHIRU_DRILL_DIR"] = os.environ["FUMISHIRU_DRILL_DIR"]
+                env["BACKUP_ENCRYPTION_KEY"] = os.environ["FUMISHIRU_DRILL_KEY"]
             with patch.dict(os.environ, env, clear=True):
                 data = Path(tmp, "cluster")
                 pw = Path(tmp, "secret")
@@ -130,6 +166,31 @@ class BackupChecks(unittest.TestCase):
             self.assertEqual(db.scalar("SELECT count(*) FROM core.project"), "2")
             subprocess.run([*psql, "-c", "UPDATE core.project SET name='modified' WHERE code='P1'"], check=True)
             self.assertEqual(db.scalar("SELECT count(*) FROM core.project WHERE name='modified'"), "0")
+        if version == "current":
+            # A new job can exist in the database before any revision is registered.
+            def digest(value):
+                return base64.urlsafe_b64encode(hashlib.sha256(value).digest()).decode().rstrip("=")
+            project = subprocess.check_output([*psql, "-c", "SELECT id FROM core.project WHERE code='P2'"], text=True).strip()
+            bulk = raw / project / "bulk"
+            bulk.mkdir(parents=True)
+            content = b"pending"
+            batch = json.dumps({"project_id": project, "rows": [{"hash": digest(content)}]}).encode()
+            subprocess.run(psql, input=f"""
+                INSERT INTO core.job(project_id,kind,status,idempotency_key,input)
+                VALUES ('{project}','BULK_IMPORT','QUEUED','pending',jsonb_build_object('preflight_key','pending'));
+            """, text=True, check=True)
+            failed = subprocess.run([ROOT / "scripts/backup.sh"], capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("bulk input not frozen", failed.stderr)
+            subprocess.run(psql, input=f"""
+                UPDATE core.job SET input=jsonb_build_object('batch','{digest(batch)}')
+                WHERE idempotency_key='pending';
+            """, text=True, check=True)
+            (bulk / (digest(batch) + ".json")).write_bytes(batch)
+            failed = subprocess.run([ROOT / "scripts/backup.sh"], capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("missing originals", failed.stderr)
+            (bulk / digest(content)).write_bytes(content)
         subprocess.run([ROOT / "scripts/backup.sh"], check=True)
         directory, = (tmp / "backup").iterdir()
         offsite = tmp / "offsite"
@@ -175,7 +236,9 @@ class BackupChecks(unittest.TestCase):
             integrity.verify_originals(tmp / "originals.tar.gz", refs)
         if version == "current":
             self.azure_transfer_fixture(tmp, directory)
-        if version == "036" and os.environ.get("FUMISHIRU_DOCKER_DRILL") == "1":
+        if version in ("036", "current") and os.environ.get("FUMISHIRU_DRILL_DIR"):
+            shutil.copytree(offsite, Path(os.environ["FUMISHIRU_DRILL_DIR"]) / version)
+        if version in ("036", "current") and os.environ.get("FUMISHIRU_DOCKER_DRILL") == "1":
             subprocess.run([ROOT / "scripts/restore-drill.sh", offsite], check=True)
         if version == "036":
             subprocess.run([*psql, "-c", "DROP TABLE corpus.retrieval_stage"], check=True)

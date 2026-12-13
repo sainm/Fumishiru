@@ -4,7 +4,9 @@ import { AppShell } from "../components/AppShell";
 import { OntologyMatrix } from "../components/OntologyMatrix";
 import { ErrorNotice } from "../components/ui";
 import {
+  ApiError,
   createOntologyDraft,
+  discardOntologyDraft,
   listOntologyVersions,
   deleteOntologyEntityType,
   deleteOntologyRelationType,
@@ -21,6 +23,13 @@ import type {
 } from "../lib/types";
 import { PROJECTED_TYPES } from "../lib/types";
 import { useT } from "../i18n";
+
+function changedNames<T extends {name: string}>(previous: T[], current: T[]) {
+  const old = new Map(previous.map((item) => [item.name, JSON.stringify(item)]));
+  const next = new Map(current.map((item) => [item.name, JSON.stringify(item)]));
+  return [...new Set([...old.keys(), ...next.keys()])].filter((key) => old.get(key) !== next.get(key))
+    .map((key) => (!old.has(key) ? "+ " : !next.has(key) ? "− " : "Δ ") + key);
+}
 
 export function OntologyPage({
   me,
@@ -55,6 +64,29 @@ export function OntologyPage({
   const [view, setView] = useState<"list" | "matrix">("list");
   const [typeFilter, setTypeFilter] = useState("");
 
+  const etag = draft && "draft_etag" in draft && typeof draft.draft_etag === "string" ? draft.draft_etag : "";
+  const conflict = error instanceof ApiError && error.status === 409;
+  const changes = draft && ontology ? [
+    ...changedNames(ontology.entity_types, draft.entity_types),
+    ...changedNames(ontology.relation_types, draft.relation_types),
+  ] : [];
+
+  async function discard() {
+    if (!draft || !window.confirm(t("ontology.discardConfirm"))) return;
+    setBusy(true);
+    try {
+      await discardOntologyDraft(pid, etag);
+      setDraft(null);
+      setNotice(null);
+      cancelEdit();
+      await load();
+    } catch (cause) {
+      setError(cause);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function load() {
     try {
       setOntology(await getOntology(pid));
@@ -78,7 +110,10 @@ export function OntologyPage({
     setBusy(true);
     setError(null);
     try {
-      setDraft(await createOntologyDraft(pid, baseVersion || null));
+      const updated = await createOntologyDraft(pid, baseVersion || null);
+      cancelEdit();
+      setDraft(updated);
+      setNotice(null);
     } catch (cause) {
       setError(cause);
     } finally {
@@ -92,12 +127,12 @@ export function OntologyPage({
     setError(null);
     try {
       // name は大文字始まりの英数字。サーバーでも検証するが、入力時に落とす。
-      const updated = await upsertOntologyEntityType(pid, {
+      const updated = await upsertOntologyEntityType(pid, etag, {
         name: typeName.trim(),
         display_name_ja: typeDisplay.trim(),
         parent_type: typeParent.trim() ? typeParent.trim() : null,
-        is_abstract: false,
-        properties_schema: {},
+        is_abstract: draft?.entity_types.find((row) => row.name === editingType)?.is_abstract ?? false,
+        properties_schema: draft?.entity_types.find((row) => row.name === editingType)?.properties_schema ?? {},
       });
       setDraft(updated);
       setTypeName("");
@@ -116,7 +151,7 @@ export function OntologyPage({
     setBusy(true);
     setError(null);
     try {
-      setDraft(await deleteOntologyEntityType(pid, name));
+      setDraft(await deleteOntologyEntityType(pid, etag, name));
     } catch (cause) {
       setError(cause);
     } finally {
@@ -167,13 +202,13 @@ export function OntologyPage({
     setError(null);
     try {
       setDraft(
-        await upsertOntologyRelationType(pid, {
+        await upsertOntologyRelationType(pid, etag, {
           name: relationName.trim(),
           display_name_ja: relationDisplay.trim(),
           source_types: source.length > 0 ? source : ["*"],
           target_types: target.length > 0 ? target : ["*"],
           cardinality: relationCardinality,
-          is_transitive: false,
+          is_transitive: draft?.relation_types.find((row) => row.name === editingRelation)?.is_transitive ?? false,
         }),
       );
       setRelationName("");
@@ -194,7 +229,7 @@ export function OntologyPage({
     setBusy(true);
     setError(null);
     try {
-      setDraft(await deleteOntologyRelationType(pid, name));
+      setDraft(await deleteOntologyRelationType(pid, etag, name));
     } catch (cause) {
       setError(cause);
     } finally {
@@ -206,7 +241,9 @@ export function OntologyPage({
     setBusy(true);
     setError(null);
     try {
-      const published = await publishOntology(pid, "", true);
+      const published = await publishOntology(pid, version.trim(), true, etag);
+      setVersion("");
+      cancelEdit();
       setNotice(t("ontology.published", { version: published.version }));
       setDraft(null);
       await load();
@@ -245,7 +282,10 @@ export function OntologyPage({
         </Link>
       </div>
 
-      {error ? <div className="page-error"><ErrorNotice error={error} onRetry={() => void load()} /></div> : null}
+      {conflict ? <div className="page-error" role="alert">
+        {t("ontology.conflict")}
+        <button className="btn btn-sm" onClick={() => window.location.reload()}>{t("ontology.reload")}</button>
+      </div> : error ? <div className="page-error"><ErrorNotice error={error} onRetry={() => void load()} /></div> : null}
 
       <div className="panel panel-body stack section-gap">
         <div className="row row-wrap">
@@ -266,6 +306,8 @@ export function OntologyPage({
         {membership.role === "OWNER" && <div className="filters">
           <input
             className="input"
+            maxLength={40}
+            aria-label={t("ontology.publishVersion")}
             placeholder={t("ontology.publishVersion")}
             value={version}
             onChange={(event) => setVersion(event.target.value)}
@@ -304,10 +346,14 @@ export function OntologyPage({
                     draft.based_on.slice(0, 8)}
                 </span>
               ) : null}
-              <button className="btn btn-primary btn-sm" onClick={() => void publishDraft()} disabled={busy}>
+              <span>{t("ontology.changeSummary")}: {changes.length} · {changes.join(" / ") || "—"}</span>
+              <button className="btn btn-primary btn-sm" onClick={() => void publishDraft()} disabled={busy || conflict || !etag || !!editingType || !!editingRelation}>
                 {t("ontology.publishDraft")}
               </button>
-              <button className="btn btn-ghost btn-sm" onClick={() => setDraft(null)}>
+              <button className="btn btn-ghost btn-sm" disabled={busy || conflict || !etag} onClick={() => void discard()}>
+                {t("ontology.discard")}
+              </button>
+              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => { cancelEdit(); setDraft(null); }}>
                 {t("ontology.closeDraft")}
               </button>
             </div>

@@ -2,15 +2,10 @@
 # 専用のローカル / CI PG でのみ実行。既存 DB やシステムのロールを削除しない。
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DB="systivra_upgrade_$$"
+source "$ROOT/scripts/disposable-db.sh"
 TEMP="$(mktemp -d)"
-cleanup() {
-  psql -X -d postgres -q -c "DROP DATABASE IF EXISTS $DB;" >/dev/null 2>&1 || true
-  rm -rf -- "$TEMP"
-}
-trap cleanup EXIT
-psql -X -d postgres -v ON_ERROR_STOP=1 -q -c "CREATE DATABASE $DB;"
-export PGDATABASE="$DB"
+trap 'dispose_test_db; rm -rf -- "$TEMP"' EXIT
+create_test_db upgrade
 sql() { psql -X -v ON_ERROR_STOP=1 -tAc "$1"; }
 
 ready() {
@@ -68,4 +63,13 @@ if MIGRATIONS_DIR="$TEMP" "$ROOT/scripts/migrate-catchup.sh" "$DB"; then
   echo "意図した検証用 DDL 失敗が見逃された" >&2; exit 1
 fi
 [ "$(sql "SELECT to_regclass('core.upgrade_rollback_probe') IS NULL AND NOT EXISTS (SELECT 1 FROM core.schema_migration WHERE filename = '999_upgrade_probe.sql');")" = t ]
-echo "既存データ、履歴未記録時の停止、再実行、権限、DDL ロールバックを確認"
+# Fail the last file of a clean installation. No earlier schema or ledger may survive.
+# Restore a fresh disposable target rather than reusing a database with existing rows.
+dispose_test_db
+TEST_DB_OID=""
+create_test_db upgrade
+if MIGRATIONS_DIR="$TEMP" "$ROOT/deployment/postgres/init/10-apply-migrations.sh"; then
+  echo "初回適用の失敗を見逃した" >&2; exit 1
+fi
+[ "$(sql "SELECT to_regnamespace('core') IS NULL AND to_regnamespace('corpus') IS NULL;")" = t ]
+echo "既存データ、履歴未記録時の停止、再実行、権限、初回・更新のロールバックを確認"

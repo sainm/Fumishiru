@@ -41,6 +41,7 @@
 |---|---|---|---|
 | `VALIDATION_SCHEMA` | 400 | 不可 | 入力型・列挙値の誤り |
 | `AUTH_TOKEN_EXPIRED` | 401 | 不可 | 再ログイン要求 |
+| `AUTH_LOGOUT_UNAVAILABLE` | 503 | 可 | サーバー側の失効未確認。現在の Cookie を保持して再試行 |
 | `AUTH_SSO_UNAVAILABLE` | 503 | 可 | OIDC 未設定または IdP 停止（Phase 8） |
 | `AUTH_RATE_LIMITED` | 429 | 可（`Retry-After`） | 認証エンドポイントの連続要求（Phase 8） |
 | `AUTH_LOGOUT_TOKEN_INVALID` | 400 | 不可 | OIDC logout token の不正・リプレイ（Phase 8） |
@@ -141,6 +142,8 @@ Content-Type: application/octet-stream
 - 本番は S3 presigned URL に置き換えるが、`upload_url` / `object_key` の契約は変えない。
 
 ### 1.2 文書登録
+
+Web は初回登録と改版（`POST /api/v1/projects/{pid}/documents/{did}/revisions`）の両方で `?parse=true` を指定する。201 の `job_id` が解析の受付番号。アプリ終了や通信切断時の再送・照合は [原本と版の公開境界](../../../knowledge-publication-ja.md) を参照する。以下は登録のみの従来例。
 
 ```http
 POST /api/v1/projects/{pid}/documents
@@ -454,7 +457,16 @@ POST /api/v1/projects/{pid}/index-builds/{bid}:activate
 - 有効化しても旧索引は `READY` のまま残り、再切替できる。`is_active` はプロジェクトごとに 1 件。
 - 検索は有効な `index_build.model_id` の埋め込みを使う。有効な build が無い場合は `local-hash-1024`（rev 1）へフォールバックする。
 
+### 2.5 Graph 再構築
+
+Web は `POST /api/v1/projects/{pid}/graph/rebuild-jobs` を使う。管理権限のある利用者に 202 と `{job_id,status,created}` を返す。進行中の同一プロジェクトの要求は既存ジョブに集約する。worker が投影先を構築し、件数・正本の更新位置・処理権と取消を再確認してから切り替える。完了はジョブ `SUCCEEDED`、`progress.phase=SWITCHED` を照合し、統計を再取得する。202 は切替済みを意味しない。失敗したらエラーと投影状況を確認する。外部 DB と PostgreSQL は分散トランザクションではなく、切替直後の障害時は実際の件数も点検する。
+
+旧 `POST /api/v1/projects/{pid}/graph/rebuild` は同期 200 の互換用で、長時間処理に使わない。
+
 ## 3. Job とイベント
+
+履歴は `GET /api/v1/projects/{pid}/jobs?limit=50&cursor={前ページ末尾のジョブ ID}`。初回は cursor を省略する。新着順、上限 100 件。各行は通常のジョブ情報に登録・終了日時、文書名、文書・版 ID、`can_cancel`、`can_retry`、`retry_job_id` を加えたもの。一括取込の個別結果と再試行は [一括取込の運用手順](../../../operations/bulk-import-ja.md) を参照する。
+
 
 ### 3.1 ジョブ
 

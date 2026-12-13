@@ -134,11 +134,31 @@ impl App {
         Ok(self.data_dir().join(object_key))
     }
 
+    // The signed upload key identifies a single registration attempt. Concurrent
+    // retries wait here, before creating any document, revision or parse rows.
+    async fn receipt_for_registration(
+        &self,
+        tx: &mut store::Tx<'_>,
+        project: ProjectId,
+        upload_key: &str,
+        digest: &[u8],
+    ) -> Result<Option<Value>, AppError> {
+        self.store()
+            .lock_import_key(tx, project.0, &format!("receipt:{upload_key}"))
+            .await?;
+        match self.store().registration_receipt(tx, upload_key).await? {
+            Some((saved, response)) if saved == digest => Ok(Some(response)),
+            Some(_) => Err(AppError::Conflict(ErrorCode::ConflictIdempotencyKey)),
+            None => Ok(None),
+        }
+    }
+
     pub async fn register_document(
         &self,
         auth: &Authenticated,
         project: ProjectId,
         req: RegisterDocumentRequest,
+        parse: bool,
         trace: Option<String>,
     ) -> Result<RegisterDocumentResponse, AppError> {
         if req.title.trim().is_empty() || req.title.chars().count() > 500 {
@@ -189,6 +209,28 @@ impl App {
         let now = Utc::now();
 
         let mut tx = self.store().begin_scoped(project).await?;
+        let request_digest = engine_rag::sha256(
+            json!([auth.user_id, None::<DocumentId>, req])
+                .to_string()
+                .as_bytes(),
+        );
+        if parse {
+            if let Some(cached) = self
+                .receipt_for_registration(&mut tx, project, &req.object_key, &request_digest)
+                .await?
+            {
+                return serde_json::from_value(cached)
+                    .map_err(|_| AppError::Conflict(ErrorCode::ConflictIdempotencyKey));
+            }
+        }
+        // Match bulk ingestion's ordering: project/hash before document.
+        self.store()
+            .lock_import_key(
+                &mut tx,
+                project.0,
+                &format!("hash:{}", URL_SAFE_NO_PAD.encode(&content_hash)),
+            )
+            .await?;
         if let Some((existing_document, _)) = self
             .store()
             .find_revision_by_hash(&mut tx, &content_hash)
@@ -252,11 +294,26 @@ impl App {
                         "doc_type": req.doc_type.as_str(),
                         "source_revision": req.source_revision,
                     }),
-                    trace_id: trace,
+                    trace_id: trace.clone(),
                 },
             )
             .await?;
-        store::commit(tx).await?;
+        let job_id = if parse {
+            Some(
+                self.enqueue_parse_in(
+                    &mut tx,
+                    auth,
+                    project,
+                    (document_id, revision_id),
+                    None,
+                    trace,
+                )
+                .await?
+                .job_id,
+            )
+        } else {
+            None
+        };
 
         let detail = DocumentDetail {
             id: document_id,
@@ -282,12 +339,27 @@ impl App {
             updated_at: doc.created_at,
         };
 
-        Ok(RegisterDocumentResponse {
+        let response = RegisterDocumentResponse {
+            job_id,
             next: NextLinks {
                 parse: format!("/api/v1/documents/{document_id}/revisions/{revision_id}:parse"),
             },
             document: detail,
-        })
+        };
+        if let Some(job) = job_id {
+            self.store()
+                .save_registration_receipt(
+                    &mut tx,
+                    &req.object_key,
+                    &request_digest,
+                    document_id.0,
+                    job.0,
+                    json!(response),
+                )
+                .await?;
+        }
+        store::commit(tx).await?;
+        Ok(response)
     }
 
     fn revision_summary(row: &store::RevisionRow) -> RevisionSummary {
@@ -312,6 +384,7 @@ impl App {
         project: ProjectId,
         document_id: DocumentId,
         req: RegisterDocumentRequest,
+        parse: bool,
         trace: Option<String>,
     ) -> Result<RegisterRevisionResponse, AppError> {
         let role = self
@@ -363,6 +436,28 @@ impl App {
         let revision_id = RevisionId::new();
         let now = Utc::now();
         let mut tx = self.store().begin_scoped(project).await?;
+        let request_digest = engine_rag::sha256(
+            json!([auth.user_id, Some(document_id), req])
+                .to_string()
+                .as_bytes(),
+        );
+        if parse {
+            if let Some(cached) = self
+                .receipt_for_registration(&mut tx, project, &req.object_key, &request_digest)
+                .await?
+            {
+                return serde_json::from_value(cached)
+                    .map_err(|_| AppError::Conflict(ErrorCode::ConflictIdempotencyKey));
+            }
+        }
+        // Match bulk ingestion's ordering: project/hash before document.
+        self.store()
+            .lock_import_key(
+                &mut tx,
+                project.0,
+                &format!("hash:{}", URL_SAFE_NO_PAD.encode(&content_hash)),
+            )
+            .await?;
         if !self.store().lock_document(&mut tx, document_id.0).await? {
             return Err(Self::not_found_document());
         }
@@ -373,6 +468,21 @@ impl App {
             .ok_or(AppError::NotFound(ErrorCode::NotFoundDocument))?;
         if doc.project_id != project.0 {
             return Err(AppError::NotFound(ErrorCode::NotFoundDocument));
+        }
+        if let Some(label) = req
+            .source_revision
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            if self
+                .store()
+                .source_revision_conflicts(&mut tx, Some(document_id.0), None, label, &content_hash)
+                .await?
+            {
+                return Err(AppError::Validation(
+                    "同じ source_revision の原本が異なります".into(),
+                ));
+            }
         }
         if let Some((existing_document, existing_revision)) = self
             .store()
@@ -409,19 +519,49 @@ impl App {
                 target_type: Some("document".into()), target_id: Some(document_id.to_string()),
                 input_digest: Some(content_hash), result: "SUCCESS".into(),
                 detail: json!({"revision_id":existing_revision, "source_revision":old.source_revision}),
-                trace_id: trace,
+                trace_id: trace.clone(),
             }).await?;
-            store::commit(tx).await?;
+            let job_id = if parse {
+                Some(
+                    self.enqueue_parse_in(
+                        &mut tx,
+                        auth,
+                        project,
+                        (document_id, RevisionId(existing_revision)),
+                        None,
+                        trace,
+                    )
+                    .await?
+                    .job_id,
+                )
+            } else {
+                None
+            };
             old.status = "PENDING".into();
             old.parse_status = "NOT_PARSED".into();
-            return Ok(RegisterRevisionResponse {
+            let response = RegisterRevisionResponse {
+                job_id,
                 revision: Self::revision_summary(&old),
                 next: NextLinks {
                     parse: format!(
                         "/api/v1/documents/{document_id}/revisions/{existing_revision}:parse"
                     ),
                 },
-            });
+            };
+            if let Some(job) = job_id {
+                self.store()
+                    .save_registration_receipt(
+                        &mut tx,
+                        &req.object_key,
+                        &request_digest,
+                        document_id.0,
+                        job.0,
+                        json!(response),
+                    )
+                    .await?;
+            }
+            store::commit(tx).await?;
+            return Ok(response);
         }
         self.store()
             .supersede_pending_revision(&mut tx, document_id.0)
@@ -459,13 +599,29 @@ impl App {
                         "object_key": req.object_key,
                         "mime_type": mime_type,
                     }),
-                    trace_id: trace,
+                    trace_id: trace.clone(),
                 },
             )
             .await?;
-        store::commit(tx).await?;
+        let job_id = if parse {
+            Some(
+                self.enqueue_parse_in(
+                    &mut tx,
+                    auth,
+                    project,
+                    (document_id, revision_id),
+                    None,
+                    trace,
+                )
+                .await?
+                .job_id,
+            )
+        } else {
+            None
+        };
 
-        Ok(RegisterRevisionResponse {
+        let response = RegisterRevisionResponse {
+            job_id,
             revision: RevisionSummary {
                 id: revision_id,
                 source_revision: req.source_revision,
@@ -482,7 +638,21 @@ impl App {
             next: NextLinks {
                 parse: format!("/api/v1/documents/{document_id}/revisions/{revision_id}:parse"),
             },
-        })
+        };
+        if let Some(job) = job_id {
+            self.store()
+                .save_registration_receipt(
+                    &mut tx,
+                    &req.object_key,
+                    &request_digest,
+                    document_id.0,
+                    job.0,
+                    json!(response),
+                )
+                .await?;
+        }
+        store::commit(tx).await?;
+        Ok(response)
     }
 
     pub async fn list_document_revisions(
@@ -859,18 +1029,48 @@ impl App {
             return Err(AppError::Forbidden("document:write がありません".into()));
         }
 
+        if idempotency_key.as_deref().is_some_and(|k| {
+            ["retry:", "bulk:", "index-build:", "graph-rebuild:"]
+                .iter()
+                .any(|p| k.starts_with(p))
+        }) {
+            return Err(AppError::Conflict(ErrorCode::ConflictIdempotencyKey));
+        }
         let mut tx = self.store().begin_scoped(project).await?;
-        if !self.store().lock_document(&mut tx, document_id.0).await? {
+        let response = self
+            .enqueue_parse_in(
+                &mut tx,
+                auth,
+                project,
+                (document_id, revision_id),
+                idempotency_key,
+                trace,
+            )
+            .await?;
+        store::commit(tx).await?;
+        Ok(response)
+    }
+
+    pub(crate) async fn enqueue_parse_in(
+        &self,
+        tx: &mut store::Tx<'_>,
+        auth: &Authenticated,
+        project: ProjectId,
+        (document_id, revision_id): (DocumentId, RevisionId),
+        idempotency_key: Option<String>,
+        trace: Option<String>,
+    ) -> Result<ParseAcceptedResponse, AppError> {
+        if !self.store().lock_document(tx, document_id.0).await? {
             return Err(Self::not_found_document());
         }
         let doc = self
             .store()
-            .find_document(&mut tx, document_id.0)
+            .find_document(tx, document_id.0)
             .await?
             .ok_or(AppError::NotFound(ErrorCode::NotFoundDocument))?;
         let revision = self
             .store()
-            .find_revision(&mut tx, revision_id.0)
+            .find_revision(tx, revision_id.0)
             .await?
             .ok_or(AppError::NotFound(ErrorCode::NotFoundDocument))?;
         if revision.document_id != document_id.0 {
@@ -880,7 +1080,7 @@ impl App {
         if !matches!(revision.status.as_str(), "CURRENT" | "PENDING") {
             return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
         }
-        let epoch = self.store().parse_epoch(&mut tx, revision_id.0).await?;
+        let epoch = self.store().parse_epoch(tx, revision_id.0).await?;
         let key = idempotency_key.unwrap_or_else(|| {
             if epoch == 0 {
                 format!("parse:{}", revision_id.0)
@@ -895,7 +1095,7 @@ impl App {
         }
         // Serialize the same key even across documents before creating any run.
         self.store()
-            .lock_import_key(&mut tx, project.0, &format!("parse:{key}"))
+            .lock_import_key(tx, project.0, &format!("parse:{key}"))
             .await?;
         let fingerprint = URL_SAFE_NO_PAD.encode(engine_rag::sha256(
             format!(
@@ -907,7 +1107,7 @@ impl App {
 
         if let Some(existing) = self
             .store()
-            .find_job_by_idempotency(&mut tx, project.0, &key)
+            .find_job_by_idempotency(tx, project.0, &key)
             .await?
         {
             let same_target = existing.kind == "DOCUMENT_PARSE"
@@ -922,7 +1122,7 @@ impl App {
             if !same_target {
                 return Err(AppError::Conflict(ErrorCode::ConflictIdempotencyKey));
             }
-            store::commit(tx).await?;
+
             return Ok(ParseAcceptedResponse {
                 job_id: domain::JobId(existing.id),
                 status: JobStatus::parse(&existing.status).unwrap_or(JobStatus::Queued),
@@ -943,7 +1143,7 @@ impl App {
         };
         let parse_run_id = self
             .store()
-            .insert_parse_run(&mut tx, revision_id.0, parser, "0.1.0")
+            .insert_parse_run(tx, revision_id.0, parser, "0.1.0")
             .await?;
         let input = json!({
             "project_id": project,
@@ -958,7 +1158,7 @@ impl App {
         let enqueued = self
             .store()
             .enqueue_job(
-                &mut tx,
+                tx,
                 &store::NewJob {
                     project_id: project.0,
                     kind: "DOCUMENT_PARSE".into(),
@@ -974,7 +1174,7 @@ impl App {
         }
         self.store()
             .append_audit(
-                &mut tx,
+                tx,
                 &store::AuditDraft {
                     project_id: Some(project.0),
                     actor_type: "USER".into(),
@@ -994,7 +1194,6 @@ impl App {
                 },
             )
             .await?;
-        store::commit(tx).await?;
 
         Ok(ParseAcceptedResponse {
             job_id: domain::JobId(enqueued.job.id),

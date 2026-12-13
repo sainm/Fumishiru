@@ -46,6 +46,8 @@ pub struct GraphNeighborsResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct GraphSubgraphResponse {
+    pub root_id: Uuid,
+    pub has_more: bool,
     pub nodes: Vec<GraphEntity>,
     pub edges: Vec<GraphEdge>,
 }
@@ -84,6 +86,9 @@ pub struct OntologyRelationType {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OntologyResponse {
+    /// 編集中は新しい応答ごとにこの値を保持し、更新・公開・破棄の If-Match にそのまま送る。
+    #[serde(default)]
+    pub draft_etag: Option<String>,
     /// 版の ID。DRAFT を編集するときに使う（公開版では従来どおり未設定でもよい）。
     #[serde(default)]
     pub id: Option<Uuid>,
@@ -137,7 +142,7 @@ pub struct CreateOntologyDraftRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PublishOntologyRequest {
-    /// 新しく公開する版の名前。`draft=true` のときは無視される。
+    /// 新しく公開する版の名前。草稿では空欄時に草稿名を使う。
     pub version: String,
     /// `true` なら編集中の DRAFT をそのまま公開する（型編集の成果を反映）。
     /// 既定は従来どおり「現在の公開版を複製して新しい版を作る」。

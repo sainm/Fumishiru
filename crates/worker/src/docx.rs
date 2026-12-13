@@ -19,6 +19,7 @@ struct DocxSection {
 
 #[derive(Debug, Clone)]
 struct DocxTable {
+    after_paragraphs: usize,
     index: usize,
     rows: Vec<Vec<String>>,
 }
@@ -125,7 +126,8 @@ pub fn read(
             text: section.heading_path.last().cloned(),
             meta: json!({"level": section.level}),
         });
-        for (paragraph_index, text) in &section.paragraphs {
+        let first_block = nodes.len();
+        for (index, (paragraph_index, text)) in section.paragraphs.iter().enumerate() {
             nodes.push(NodeDraft {
                 id: Uuid::new_v5(
                     &revision_id,
@@ -139,12 +141,16 @@ pub fn read(
                     "section_path": section.heading_path,
                     "paragraph": paragraph_index + 1,
                 }),
-                ordinal: *paragraph_index as i32,
+                ordinal: (index
+                    + section
+                        .tables
+                        .partition_point(|t| t.after_paragraphs <= index))
+                    as i32,
                 text: Some(engine_rag::normalize_nfc(text)),
                 meta: json!({}),
             });
         }
-        for table in &section.tables {
+        for (offset, table) in section.tables.iter().enumerate() {
             nodes.push(NodeDraft {
                 id: Uuid::new_v5(
                     &revision_id,
@@ -158,12 +164,13 @@ pub fn read(
                     "section_path": section.heading_path,
                     "table": table.index + 1,
                 }),
-                ordinal: table.index as i32,
+                ordinal: (table.after_paragraphs + offset) as i32,
                 text: None,
                 meta: json!({"rows": table.rows.len()}),
             });
         }
 
+        nodes[first_block..].sort_by_key(|node| node.ordinal);
         let mut chunks = Vec::new();
         let mut evidence = Vec::new();
         for (text, locator, chunk_type, original) in render_section(section) {
@@ -204,7 +211,9 @@ fn collect_sections(body: &Node) -> Vec<DocxSection> {
     let mut paragraph_index = 0usize;
     let mut table_index = 0usize;
 
-    for child in &body.children {
+    let mut blocks = Vec::new();
+    collect_blocks(body, &mut blocks);
+    for child in blocks {
         match child.name.as_str() {
             "p" => {
                 let text = paragraph_text(child);
@@ -272,7 +281,9 @@ fn collect_sections(body: &Node) -> Vec<DocxSection> {
                     current = Some(sections.len() - 1);
                     sections.len() - 1
                 });
+                let after_paragraphs = sections[index].paragraphs.len();
                 sections[index].tables.push(DocxTable {
+                    after_paragraphs,
                     index: table_index,
                     rows,
                 });
@@ -283,6 +294,18 @@ fn collect_sections(body: &Node) -> Vec<DocxSection> {
     }
 
     sections
+}
+
+// Only traverse block containers. Table paragraphs belong to the table, not
+// to the surrounding body. Do not index deleted content or control metadata.
+fn collect_blocks<'a>(parent: &'a Node, out: &mut Vec<&'a Node>) {
+    for child in &parent.children {
+        match child.name.as_str() {
+            "p" | "tbl" => out.push(child),
+            "sdt" | "sdtContent" | "customXml" | "ins" | "moveTo" => collect_blocks(child, out),
+            _ => {}
+        }
+    }
 }
 
 fn paragraph_text(paragraph: &Node) -> String {
@@ -369,57 +392,15 @@ fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, Stri
         format!("【{}】", section.heading_path.join(" / "))
     };
 
-    let heading = format!("{prefix}\n");
-    let mut current = String::new();
-    let mut first_paragraph = None;
-    for (paragraph_index, text) in &section.paragraphs {
-        let candidate = if current.is_empty() {
-            format!("{prefix}\n{text}")
-        } else {
-            format!("{current}\n\n{text}")
-        };
-        if !current.is_empty() && engine_rag::tokenize(&candidate).len() as i32 > CHUNK_TOKENS {
-            let original = current
-                .strip_prefix(&heading)
-                .unwrap_or(&current)
-                .to_owned();
-            out.push((
-                current,
-                json!({
-                    "kind": "docx",
-                    "section_path": section.heading_path,
-                    "paragraph": first_paragraph.unwrap_or(0) + 1,
-                }),
-                "TEXT".to_string(),
-                original,
-            ));
-            current = format!("{prefix}\n{text}");
-            first_paragraph = Some(*paragraph_index);
-        } else {
-            if current.is_empty() {
-                first_paragraph = Some(*paragraph_index);
-            }
-            current = candidate;
-        }
-    }
-    if !current.is_empty() {
-        let original = current
-            .strip_prefix(&heading)
-            .unwrap_or(&current)
-            .to_owned();
-        out.push((
-            current,
-            json!({
-                "kind": "docx",
-                "section_path": section.heading_path,
-                "paragraph": first_paragraph.unwrap_or(0) + 1,
-            }),
-            "TEXT".to_string(),
-            original,
-        ));
-    }
-
+    let mut start = 0;
     for table in &section.tables {
+        // A table always ends the previous contiguous quotation.
+        out.extend(render_paragraphs(
+            &section.paragraphs[start..table.after_paragraphs],
+            &prefix,
+            &section.heading_path,
+        ));
+        start = table.after_paragraphs;
         for (group, rows) in table.rows.chunks(TABLE_ROWS).enumerate() {
             let start = group * TABLE_ROWS;
             let mut lines = vec![format!(
@@ -451,6 +432,45 @@ fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, Stri
         }
     }
 
+    out.extend(render_paragraphs(
+        &section.paragraphs[start..],
+        &prefix,
+        &section.heading_path,
+    ));
+    out
+}
+
+fn render_paragraphs(
+    paragraphs: &[(usize, String)],
+    prefix: &str,
+    path: &[String],
+) -> Vec<(String, serde_json::Value, String, String)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < paragraphs.len() {
+        let mut end = start;
+        let mut original = paragraphs[start].1.clone();
+        while let Some((_, text)) = paragraphs.get(end + 1) {
+            let candidate = format!("{original}\n\n{text}");
+            if engine_rag::tokenize(&format!("{prefix}\n{candidate}")).len() as i32 > CHUNK_TOKENS {
+                break;
+            }
+            original = candidate;
+            end += 1;
+        }
+        let mut locator =
+            json!({"kind":"docx","section_path":path,"paragraph":paragraphs[start].0+1});
+        if end != start {
+            locator["paragraph_end"] = json!(paragraphs[end].0 + 1);
+        }
+        out.push((
+            format!("{prefix}\n{original}"),
+            locator,
+            "TEXT".into(),
+            original,
+        ));
+        start = end + 1;
+    }
     out
 }
 
@@ -567,6 +587,23 @@ mod tests {
             zw.finish().unwrap();
         }
         buf.into_inner()
+    }
+
+    #[test]
+    fn content_controls_and_tables_preserve_reading_order() {
+        let xml = r#"<document><body><p><r><t>開始条件</t></r></p>
+            <sdt><sdtPr/><sdtContent><p><r><t>承認済み</t></r></p>
+            <tbl><tr><tc><p><r><t>記録</t></r></p></tc></tr></tbl></sdtContent></sdt>
+            <p><r><t>終了条件</t></r></p></body></document>"#;
+        let root = crate::office::parse_tree(xml.as_bytes()).unwrap();
+        let sections = collect_sections(root.descendants("body").next().unwrap());
+        let pieces = render_section(&sections[0]);
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(pieces[0].3, "開始条件\n\n承認済み");
+        assert_eq!(pieces[0].1["paragraph_end"], 2);
+        assert_eq!(pieces[1].3, "記録");
+        assert_eq!(pieces[2].3, "終了条件");
+        assert_eq!(pieces[2].1["paragraph"], 3);
     }
 
     #[test]

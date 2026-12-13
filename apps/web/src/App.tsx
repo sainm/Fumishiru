@@ -1,31 +1,52 @@
-import { useEffect, useState } from "react";
-import { Navigate, Route, Routes, useParams } from "react-router-dom";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { useT } from "./i18n";
-import { me as fetchMe } from "./lib/api";
+import { ApiError, me as fetchMe } from "./lib/api";
 import type { Me } from "./lib/types";
-import { LoginPage } from "./pages/LoginPage";
+import { ErrorNotice } from "./components/ui";
+import { LoginPage, useReturnTo } from "./pages/LoginPage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { DocumentsPage } from "./pages/DocumentsPage";
 import { DocumentPage } from "./pages/DocumentPage";
 import { SearchPage } from "./pages/SearchPage";
-import { ChunkExplorerPage } from "./pages/ChunkExplorerPage";
-import { IndexesPage } from "./pages/IndexesPage";
-import { GraphPage } from "./pages/GraphPage";
-import { OntologyPage } from "./pages/OntologyPage";
-import { SecurityPage } from "./pages/SecurityPage";
-import { UsersPage } from "./pages/UsersPage";
+const ChunkExplorerPage = lazy(() => import("./pages/ChunkExplorerPage").then((module) => ({ default: module.ChunkExplorerPage })));
+const IndexesPage = lazy(() => import("./pages/IndexesPage").then((module) => ({ default: module.IndexesPage })));
+const GraphPage = lazy(() => import("./pages/GraphPage").then((module) => ({ default: module.GraphPage })));
+const OntologyPage = lazy(() => import("./pages/OntologyPage").then((module) => ({ default: module.OntologyPage })));
+const SecurityPage = lazy(() => import("./pages/SecurityPage").then((module) => ({ default: module.SecurityPage })));
+const UsersPage = lazy(() => import("./pages/UsersPage").then((module) => ({ default: module.UsersPage })));
+
+function SignIn() {
+  const { pathname, search } = useLocation();
+  const params = new URLSearchParams(search);
+  params.delete("quote");
+  const target = pathname + (params.size ? "?" + params : "");
+  return <Navigate to="/login" replace state={{ returnTo: target }} />;
+}
 
 export default function App() {
+  const returnTo = useReturnTo();
   const [me, setMe] = useState<Me | null>(null);
   const [loading, setLoading] = useState(true);
   const { t } = useT();
 
-  useEffect(() => {
+  const [error, setError] = useState<unknown>(null);
+  function refresh() {
+    setError(null);
     fetchMe()
       .then(setMe)
-      .catch(() => setMe(null))
+      .catch((cause) => {
+        if (cause instanceof ApiError && cause.status === 401) setMe(null);
+        else setError(cause);
+      })
       .finally(() => setLoading(false));
-  }, []);
+  }
+  useEffect(refresh, []);
+
+  if (error) return <main className="auth-screen"><ErrorNotice error={error} onRetry={() => {
+    setLoading(true);
+    refresh();
+  }} /></main>;
 
   if (loading) {
     return (
@@ -42,29 +63,33 @@ export default function App() {
   const onLoggedOut = () => {
     setMe(null);
   };
+  const signInDestination = returnTo === "/" && me?.memberships.length === 1
+    ? `/projects/${me.memberships[0].project_id}/documents`
+    : returnTo;
 
   return (
+    <Suspense fallback={<main role="status" className="page">{t("common.loading")}</main>}>
     <Routes>
       <Route
         path="/login"
-        element={me ? <Navigate to="/" replace /> : <LoginPage onLogin={setMe} />}
+        element={me ? <Navigate to={signInDestination} replace /> : <LoginPage onLogin={setMe} />}
       />
       <Route
         path="/"
         element={
-          me ? <ProjectsPage me={me} onLoggedOut={onLoggedOut} /> : <Navigate to="/login" replace />
+          me ? <ProjectsPage me={me} onLoggedOut={onLoggedOut} /> : <SignIn />
         }
       />
       <Route
         path="/security"
         element={
-          me ? <SecurityPage me={me} onLoggedOut={onLoggedOut} /> : <Navigate to="/login" replace />
+          me ? <SecurityPage me={me} onLoggedOut={onLoggedOut} /> : <SignIn />
         }
       />
       <Route
         path="/users"
         element={
-          me ? <UsersPage me={me} onLoggedOut={onLoggedOut} /> : <Navigate to="/login" replace />
+          me ? <UsersPage {...{ onMembershipChange: refresh }} me={me} onLoggedOut={onLoggedOut} /> : <SignIn />
         }
       />
       <Route path="/projects/:pid/documents" element={<DocumentsRoute me={me} onLoggedOut={onLoggedOut} />} />
@@ -82,12 +107,13 @@ export default function App() {
       <Route path="/projects/:pid/search" element={<SearchRoute me={me} onLoggedOut={onLoggedOut} />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
+    </Suspense>
   );
 }
 
 function DocumentsRoute({ me, onLoggedOut }: { me: Me | null; onLoggedOut: () => void }) {
   const { pid = "" } = useParams();
-  if (!me) return <Navigate to="/login" replace />;
+  if (!me) return <SignIn />;
   const membership = me.memberships.find((item) => item.project_id === pid);
   if (!membership) return <Navigate to="/" replace />;
   return <DocumentsPage key={pid} me={me} membership={membership} onLoggedOut={onLoggedOut} />;
@@ -95,7 +121,7 @@ function DocumentsRoute({ me, onLoggedOut }: { me: Me | null; onLoggedOut: () =>
 
 function DocumentRoute({ me, onLoggedOut }: { me: Me | null; onLoggedOut: () => void }) {
   const { pid = "", did = "" } = useParams();
-  if (!me) return <Navigate to="/login" replace />;
+  if (!me) return <SignIn />;
   const membership = me.memberships.find((item) => item.project_id === pid);
   if (!membership) return <Navigate to="/" replace />;
   return <DocumentPage key={pid + ":" + did} me={me} membership={membership} onLoggedOut={onLoggedOut} />;
@@ -103,15 +129,17 @@ function DocumentRoute({ me, onLoggedOut }: { me: Me | null; onLoggedOut: () => 
 
 function ExplorerRoute({ me, onLoggedOut }: { me: Me | null; onLoggedOut: () => void }) {
   const { pid = "" } = useParams();
-  if (!me) return <Navigate to="/login" replace />;
+  const { pathname, search } = useLocation();
+  const explorerKey = pathname + search;
+  if (!me) return <SignIn />;
   const membership = me.memberships.find((item) => item.project_id === pid);
   if (!membership) return <Navigate to="/" replace />;
-  return <ChunkExplorerPage key={pid} me={me} membership={membership} onLoggedOut={onLoggedOut} />;
+  return <ChunkExplorerPage key={pid + ":" + explorerKey} me={me} membership={membership} onLoggedOut={onLoggedOut} />;
 }
 
 function IndexesRoute({ me, onLoggedOut }: { me: Me | null; onLoggedOut: () => void }) {
   const { pid = "" } = useParams();
-  if (!me) return <Navigate to="/login" replace />;
+  if (!me) return <SignIn />;
   const membership = me.memberships.find((item) => item.project_id === pid);
   if (!membership) return <Navigate to="/" replace />;
   return <IndexesPage key={pid} me={me} membership={membership} onLoggedOut={onLoggedOut} />;
@@ -119,7 +147,7 @@ function IndexesRoute({ me, onLoggedOut }: { me: Me | null; onLoggedOut: () => v
 
 function GraphRoute({ me, onLoggedOut }: { me: Me | null; onLoggedOut: () => void }) {
   const { pid = "" } = useParams();
-  if (!me) return <Navigate to="/login" replace />;
+  if (!me) return <SignIn />;
   const membership = me.memberships.find((item) => item.project_id === pid);
   if (!membership) return <Navigate to="/" replace />;
   return <GraphPage key={pid} me={me} membership={membership} onLoggedOut={onLoggedOut} />;
@@ -127,7 +155,7 @@ function GraphRoute({ me, onLoggedOut }: { me: Me | null; onLoggedOut: () => voi
 
 function OntologyRoute({ me, onLoggedOut }: { me: Me | null; onLoggedOut: () => void }) {
   const { pid = "" } = useParams();
-  if (!me) return <Navigate to="/login" replace />;
+  if (!me) return <SignIn />;
   const membership = me.memberships.find((item) => item.project_id === pid);
   if (!membership) return <Navigate to="/" replace />;
   return <OntologyPage key={pid} me={me} membership={membership} onLoggedOut={onLoggedOut} />;
@@ -135,7 +163,7 @@ function OntologyRoute({ me, onLoggedOut }: { me: Me | null; onLoggedOut: () => 
 
 function SearchRoute({ me, onLoggedOut }: { me: Me | null; onLoggedOut: () => void }) {
   const { pid = "" } = useParams();
-  if (!me) return <Navigate to="/login" replace />;
+  if (!me) return <SignIn />;
   const membership = me.memberships.find((item) => item.project_id === pid);
   if (!membership) return <Navigate to="/" replace />;
   return <SearchPage key={pid} me={me} membership={membership} onLoggedOut={onLoggedOut} />;

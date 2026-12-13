@@ -11,6 +11,7 @@ SELECT current_user::text, COALESCE(
     AND has_table_privilege('corpus.parse_stage', 'SELECT')
     AND has_table_privilege('corpus.import_line', 'SELECT')
     AND has_table_privilege('corpus.import_source', 'SELECT')
+    AND has_table_privilege('corpus.import_revision_alias', 'SELECT')
     AND has_column_privilege('corpus.index_build', 'target_chunks', 'SELECT')
     AND has_column_privilege('corpus.document_revision', 'parse_epoch', 'SELECT')
     AND has_column_privilege('corpus.parse_run', 'parse_epoch', 'SELECT')
@@ -26,6 +27,8 @@ SELECT current_user::text, COALESCE(
             has_column_privilege('core.app_user', 'scim_version', 'UPDATE')
             AND has_column_privilege('core.external_group', 'scim_version', 'UPDATE')
             AND has_table_privilege('core.session', 'INSERT')
+            AND has_table_privilege('corpus.ingest_receipt', 'SELECT')
+            AND has_table_privilege('corpus.ingest_receipt', 'INSERT')
             AND has_table_privilege('core.job', 'INSERT')
             AND NOT has_table_privilege('core.job', 'UPDATE')
         WHEN 'systivra_scheduler' THEN
@@ -33,6 +36,7 @@ SELECT current_user::text, COALESCE(
             AND has_table_privilege('corpus.parse_stage', 'INSERT')
             AND has_table_privilege('corpus.import_line', 'INSERT')
             AND has_table_privilege('corpus.import_source', 'INSERT')
+            AND has_table_privilege('corpus.import_revision_alias', 'INSERT')
             AND has_table_privilege('corpus.parse_stage', 'DELETE')
             AND has_table_privilege('core.audit_delivery_receipt', 'INSERT')
             AND EXISTS (SELECT FROM pg_policies WHERE schemaname='core' AND tablename='job'

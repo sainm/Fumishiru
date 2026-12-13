@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the reduced API; normalize approved removals and a legacy metadata typo."""
+"""Check the reduced API; normalize approved removals, draft CAS rollout and legacy upload metadata."""
 import argparse
 import json
 from pathlib import Path
@@ -44,6 +44,30 @@ if a.base:
     }:
         legacy["schema"] = {"type": "string", "format": "binary"}
         print("Normalized the historical raw-upload schema annotation")
+    # Intentional one-time incompatibility: prevent concurrent editors from
+    # overwriting another draft. Only a previously ABSENT, now required plain
+    # string If-Match on the five unconditional draft writes is approved.
+    # Never replace an existing parameter or normalize unrelated operations.
+    for method, suffix in (
+        ("delete", "draft"),
+        ("put", "entity-types"), ("delete", "entity-types/{name}"),
+        ("put", "relation-types"), ("delete", "relation-types/{name}"),
+    ):
+        path = "/api/v1/projects/{pid}/graph/ontology/" + suffix
+        old_path = base["paths"].get(path, {})
+        if method not in old_path:
+            continue
+        old = old_path[method]
+        previous = old_path.get("parameters", []) + old.get("parameters", [])
+        if any(p.get("in") == "header" and p.get("name", "").lower() == "if-match"
+               for p in previous):
+            continue
+        op = current["paths"].get(path, {}).get(method, {})
+        header = {"in": "header", "name": "If-Match", "required": True, "schema": {"type": "string"}}
+        if any({k: v for k, v in param.items() if k != "description"} == header
+               for param in op.get("parameters", [])):
+            old.setdefault("parameters", []).append(header)
+            print(f"Normalized initial draft If-Match rollout: {method.upper()} {path}")
     a.normalized_base.write_text(json.dumps(base, indent=2) + "\n")
     print(f"Removed {len(approved)} retired paths from the compatibility baseline; retained changes remain checked")
 else:

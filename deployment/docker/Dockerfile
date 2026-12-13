@@ -41,7 +41,7 @@ RUN cargo build --locked --release -p app --example hash_password
 FROM debian:bookworm-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates fonts-noto-cjk \
+ && apt-get install -y --no-install-recommends ca-certificates curl fonts-noto-cjk \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/fumishiru-api    /usr/local/bin/fumishiru-api

@@ -1,7 +1,7 @@
 //! 認証エンドポイント。
 //!
 //! - `POST /api/v1/auth/login` … 公開
-//! - `POST /api/v1/auth/logout` … 認証必須
+//! - `POST /api/v1/auth/logout` … 公開（有効な Cookie がある場合は DB 失効を確認）
 //! - `GET  /api/v1/auth/me` … 認証必須
 
 use axum::extract::{Path, Query, State};
@@ -244,10 +244,14 @@ pub(crate) async fn list_sessions(
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<app::Authenticated>,
 ) -> Result<Json<SessionListResponse>, ApiError> {
-    let rows = state.app.list_sessions(auth.user_id).await.map_err(|e| {
-        tracing::error!(error = %e, "session list failed");
-        ApiError::new(ErrorCode::Internal, &trace)
-    })?;
+    let rows = state
+        .app
+        .list_sessions(auth.user_id, state.session.idle_seconds())
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "session list failed");
+            ApiError::new(ErrorCode::Internal, &trace)
+        })?;
     let sessions = rows
         .into_iter()
         .map(|row| SessionSummary {
@@ -305,7 +309,7 @@ pub(crate) async fn logout_all(
     let keep = auth.session_id.unwrap_or_else(Uuid::nil);
     let revoked = state
         .app
-        .revoke_other_sessions(auth.user_id, keep)
+        .revoke_other_sessions(auth.user_id, keep, state.session.idle_seconds())
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "logout-all failed");
@@ -475,11 +479,16 @@ pub(crate) async fn oidc_callback(
         return error_redirect("not_linked");
     };
 
-    if let Err(e) = state
-        .app
-        .sync_group_roles(authed.user_id, &provider, &identity.groups)
-        .await
-    {
+    let roles = if runtime.config().sync_directory_roles {
+        state
+            .app
+            .sync_group_roles(authed.user_id, &provider, &identity.groups, trace.as_str())
+            .await
+            .map(|_| ())
+    } else {
+        state.app.check_manual_memberships(authed.user_id).await
+    };
+    if let Err(e) = roles {
         tracing::error!(error = %e, "group role sync failed");
         audit_failure(
             &state,
@@ -489,7 +498,11 @@ pub(crate) async fn oidc_callback(
             "role_sync_failed",
         )
         .await;
-        return error_redirect("internal");
+        return error_redirect(if matches!(e, app::AuthError::DirectoryScope) {
+            "role_configuration"
+        } else {
+            "internal"
+        });
     }
 
     let memberships = match state.app.memberships(authed.user_id).await {
@@ -737,9 +750,13 @@ pub(crate) async fn login(
 #[utoipa::path(
     post,
     path = "/api/v1/auth/logout",
-    responses((status = 204))
+    responses((status = 204), (status = 503, body = contracts::Problem))
 )]
-pub(crate) async fn logout(State(state): State<ApiState>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn logout(
+    State(state): State<ApiState>,
+    Extension(trace): Extension<TraceId>,
+    headers: HeaderMap,
+) -> Response {
     // Cookie が無い・壊れている・既に失効していても 204 で消す。
     let raw = headers
         .get(header::COOKIE)
@@ -748,12 +765,14 @@ pub(crate) async fn logout(State(state): State<ApiState>, headers: HeaderMap) ->
     if let Some(claims) = raw.and_then(|r| state.session.verify(r, Utc::now())) {
         if let Err(e) = state.app.revoke_session(claims.session_id).await {
             tracing::error!(error = %e, "session revoke failed");
+            return ApiError::new(ErrorCode::AuthLogoutUnavailable, &trace).into_response();
         }
     }
     (
         StatusCode::NO_CONTENT,
         [(header::SET_COOKIE, state.session.clear_cookie())],
     )
+        .into_response()
 }
 
 #[utoipa::path(

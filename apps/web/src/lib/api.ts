@@ -9,7 +9,6 @@ import type {
   GraphEntitySearchResponse,
   GraphNeighborsResponse,
   GraphPathResponse,
-  GraphRebuildResponse,
   GraphStatsResponse,
   GraphSubgraphResponse,
   IndexBuildListResponse,
@@ -179,8 +178,8 @@ export async function putPdf(uploadUrl: string, file: File, mimeType: string): P
 export function registerDocument(
   projectId: string,
   body: RegisterDocumentRequest,
-): Promise<RegisterDocumentResponse> {
-  return request<RegisterDocumentResponse>(`/projects/${projectId}/documents`, {
+): Promise<RegisterDocumentResponse & { job_id?: string | null }> {
+  return request<RegisterDocumentResponse>(`/projects/${projectId}/documents?parse=true`, {
     method: "POST",
     body,
   });
@@ -190,8 +189,8 @@ export function registerDocumentRevision(
   projectId: string,
   documentId: string,
   body: RegisterDocumentRequest,
-): Promise<RegisterRevisionResponse> {
-  return request<RegisterRevisionResponse>(`/projects/${projectId}/documents/${documentId}/revisions`, {
+): Promise<RegisterRevisionResponse & { job_id?: string | null }> {
+  return request<RegisterRevisionResponse>(`/projects/${projectId}/documents/${documentId}/revisions?parse=true`, {
     method: "POST",
     body,
   });
@@ -218,6 +217,42 @@ export function parseDocument(
 
 export function getJob(jobId: string): Promise<JobResponse> {
   return request<JobResponse>(`/jobs/${jobId}`);
+}
+
+export type HistoryEntry = JobResponse & {
+  created_at: string;
+  document_id?: string | null;
+  revision_id?: string | null;
+  document_title?: string | null;
+  can_retry: boolean;
+  can_cancel: boolean;
+  retry_job_id?: string | null;
+};
+export type ImportLine = {
+  line: number;
+  status: string;
+  document_id?: string | null;
+  revision_id?: string | null;
+  child_job_id?: string | null;
+  child_status?: string | null;
+  error?: { message: string; code: string } | null;
+  retry_job_id?: string | null;
+};
+
+export function projectJobs(projectId: string, cursor?: string) {
+  const params = new URLSearchParams({ limit: "25" });
+  if (cursor) params.set("cursor", cursor);
+  return request<{items: HistoryEntry[]; next_cursor?: string | null}>(
+    "/projects/" + projectId + "/jobs?" + params);
+}
+
+export function importLines(jobId: string, after: number) {
+  return request<{items: ImportLine[]; next_after?: number | null}>(
+    "/jobs/" + jobId + "/lines?after=" + after + "&limit=50");
+}
+
+export function retryJob(jobId: string) {
+  return request<JobResponse>("/jobs/" + jobId + ":retry", { method: "POST", body: {} });
 }
 
 export function cancelJob(jobId: string): Promise<JobResponse> {
@@ -283,10 +318,11 @@ export function getDocumentTree(
 
 export function getDocumentChunks(
   documentId: string,
-  options: { revisionId?: string; limit?: number; cursor?: string } = {},
+  options: { revisionId?: string; nodeId?: string; limit?: number; cursor?: string } = {},
 ): Promise<DocumentChunkListResponse> {
   const params = new URLSearchParams();
   if (options.revisionId) params.set("revision_id", options.revisionId);
+  if (options.nodeId) params.set("node_id", options.nodeId);
   params.set("limit", String(options.limit ?? 50));
   if (options.cursor) params.set("cursor", options.cursor);
   return request<DocumentChunkListResponse>(`/documents/${documentId}/chunks?${params.toString()}`);
@@ -328,9 +364,11 @@ export function publishOntology(
   projectId: string,
   version: string,
   draft = false,
+  etag?: string,
 ): Promise<PublishOntologyResponse> {
   return request<PublishOntologyResponse>(`/projects/${projectId}/graph/ontology/publish`, {
     method: "POST",
+    headers: draft ? { "If-Match": etag ?? "" } : undefined,
     body: { version, draft },
   });
 }
@@ -341,6 +379,10 @@ export function listOntologyVersions(
   return request<OntologyVersionListResponse>(
     `/projects/${projectId}/graph/ontology/versions`,
   );
+}
+
+export function discardOntologyDraft(projectId: string, etag: string): Promise<void> {
+  return request<void>(`/projects/${projectId}/graph/ontology/draft`, {method: "DELETE", headers: { "If-Match": etag }});
 }
 
 export function createOntologyDraft(
@@ -355,41 +397,45 @@ export function createOntologyDraft(
 
 export function upsertOntologyEntityType(
   projectId: string,
+  etag: string,
   entityType: OntologyEntityType,
 ): Promise<OntologyResponse> {
   return request<OntologyResponse>(
     `/projects/${projectId}/graph/ontology/entity-types`,
-    { method: "PUT", body: entityType },
+    { headers: { "If-Match": etag }, method: "PUT", body: entityType },
   );
 }
 
 export function upsertOntologyRelationType(
   projectId: string,
+  etag: string,
   relation: OntologyRelationType,
 ): Promise<OntologyResponse> {
   return request<OntologyResponse>(
     `/projects/${projectId}/graph/ontology/relation-types`,
-    { method: "PUT", body: relation },
+    { headers: { "If-Match": etag }, method: "PUT", body: relation },
   );
 }
 
 export function deleteOntologyRelationType(
   projectId: string,
+  etag: string,
   name: string,
 ): Promise<OntologyResponse> {
   return request<OntologyResponse>(
     `/projects/${projectId}/graph/ontology/relation-types/${encodeURIComponent(name)}`,
-    { method: "DELETE" },
+    { headers: { "If-Match": etag }, method: "DELETE" },
   );
 }
 
 export function deleteOntologyEntityType(
   projectId: string,
+  etag: string,
   name: string,
 ): Promise<OntologyResponse> {
   return request<OntologyResponse>(
     `/projects/${projectId}/graph/ontology/entity-types/${encodeURIComponent(name)}`,
-    { method: "DELETE" },
+    { headers: { "If-Match": etag }, method: "DELETE" },
   );
 }
 
@@ -412,7 +458,7 @@ export function getGraphSubgraph(
   depth = 2,
 ): Promise<GraphSubgraphResponse> {
   return request<GraphSubgraphResponse>(
-    `/projects/${projectId}/graph/subgraph?root=${root}&depth=${depth}`,
+    `/projects/${projectId}/graph/subgraph?root=${root}&depth=${depth}&limit=500`,
   );
 }
 
@@ -448,8 +494,8 @@ export function getGraphStats(projectId: string): Promise<GraphStatsResponse> {
   return request<GraphStatsResponse>(`/projects/${projectId}/graph/stats`);
 }
 
-export function rebuildGraph(projectId: string): Promise<GraphRebuildResponse> {
-  return request<GraphRebuildResponse>(`/projects/${projectId}/graph/rebuild`, {
+export function rebuildGraph(projectId: string): Promise<Pick<JobResponse, "job_id" | "status">> {
+  return request<Pick<JobResponse, "job_id" | "status">>(`/projects/${projectId}/graph/rebuild-jobs`, {
     method: "POST",
   });
 }

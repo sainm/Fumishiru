@@ -58,6 +58,7 @@ use utoipa::OpenApi;
         crate::routes::graph::traceability,
         crate::routes::graph::stats,
         crate::routes::graph::rebuild,
+        crate::routes::graph::rebuild_job,
         crate::routes::graph::rebuild_abort,
         crate::routes::knowledge::search,
         crate::routes::retrieval::retrieval_query,
@@ -68,6 +69,9 @@ use utoipa::OpenApi;
         crate::routes::knowledge::evidence,
         crate::routes::job::job,
         crate::routes::job::cancel,
+        crate::routes::job::retry,
+        crate::routes::job::history,
+        crate::routes::job::lines,
         crate::routes::job::events,
         crate::routes::upload::receive
     ),

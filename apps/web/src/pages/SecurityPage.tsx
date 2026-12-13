@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AppShell } from "../components/AppShell";
-import { EmptyState, ErrorNotice } from "../components/ui";
+import { EmptyState, ErrorNotice, Modal } from "../components/ui";
 import { useT } from "../i18n";
 import { listSessions, logoutAll, revokeSession } from "../lib/api";
 import { formatDate } from "../lib/format";
@@ -11,20 +11,32 @@ export function SecurityPage({ me, onLoggedOut }: { me: Me; onLoggedOut: () => v
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [confirmOthers, setConfirmOthers] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
 
+  const [loading, setLoading] = useState(true);
+  const generation = useRef(0);
   const load = useCallback(async () => {
+    const request = ++generation.current;
+    setLoading(true);
+    setError(null);
     try {
       const response = await listSessions();
+      if (request !== generation.current) return;
       setSessions(response.sessions);
       setError(null);
     } catch (cause) {
+      if (request !== generation.current) return;
+      setSessions([]);
       setError(cause);
+    } finally {
+      if (request === generation.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void load();
+    return () => { ++generation.current; };
   }, [load]);
 
   async function revoke(id: string) {
@@ -42,6 +54,7 @@ export function SecurityPage({ me, onLoggedOut }: { me: Me; onLoggedOut: () => v
   }
 
   async function revokeOthers() {
+    setConfirmOthers(false);
     setBusy("others");
     setNotice(null);
     try {
@@ -64,22 +77,28 @@ export function SecurityPage({ me, onLoggedOut }: { me: Me; onLoggedOut: () => v
         </div>
         <button
           className="btn"
-          onClick={revokeOthers}
-          disabled={busy === "others"}
+          onClick={() => setConfirmOthers(true)}
+          disabled={!!busy || loading || !sessions.some((session) => !session.current)}
         >
           {t("security.revokeOthers")}
         </button>
       </div>
 
-      {notice ? <div className="page-notice">{notice}</div> : null}
-      {error ? <ErrorNotice error={error} /> : null}
+      {confirmOthers && (
+        <Modal title={t("security.confirmOthers")} onClose={() => setConfirmOthers(false)}>
+          <p>{t("security.keepCurrent")}</p>
+          <button className="btn btn-primary" onClick={revokeOthers}>{t("security.revokeOthers")}</button>
+        </Modal>
+      )}
+      {notice ? <div className="page-notice" role="status">{notice}</div> : null}
+      {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
 
       <div className="panel">
         <div className="panel-head">
-          <span className="panel-title">{t("security.current")}</span>
-          <span className="chip">{sessions.length}</span>
+          <span className="panel-title">{t("security.list")}</span>
+          {!loading && !error && <span className="chip">{sessions.length}</span>}
         </div>
-        {sessions.length === 0 ? (
+        {loading ? <p className="panel-body" role="status">{t("common.loading")}</p> : error && !sessions.length ? null : sessions.length === 0 ? (
           <EmptyState title={t("security.empty")} hint={t("security.emptyHint")} />
         ) : (
           <div className="table-wrap">
@@ -113,7 +132,7 @@ export function SecurityPage({ me, onLoggedOut }: { me: Me; onLoggedOut: () => v
                       <button
                         className="btn btn-sm btn-ghost"
                         onClick={() => revoke(session.id)}
-                        disabled={session.current || busy === session.id}
+                        disabled={session.current || !!busy}
                       >
                         {t("security.revoke")}
                       </button>

@@ -45,7 +45,19 @@ pub struct DefinedName {
 pub struct StyleInfo {
     pub bold: bool,
     pub filled: bool,
-    pub is_date: bool,
+    pub temporal: Temporal,
+    pub number_format: u32,
+}
+
+/// Date serials, clock times and elapsed hours have different units in Excel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Temporal {
+    #[default]
+    None,
+    Date,
+    Time,
+    DateTime,
+    Duration,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -66,6 +78,7 @@ impl Styles {
 pub struct SheetCells {
     cells: BTreeMap<(u32, u32), Cell>,
     warnings: Vec<String>,
+    pub(super) temporal_sources: BTreeMap<(u32, u32), serde_json::Value>,
 }
 
 impl SheetCells {
@@ -209,10 +222,11 @@ impl Workbook {
                 by_id.push(StyleInfo {
                     bold: fonts.get(font_id).copied().unwrap_or(false),
                     filled: fills.get(fill_id).copied().unwrap_or(false),
-                    is_date: custom_formats
+                    number_format: num_fmt_id,
+                    temporal: custom_formats
                         .get(&num_fmt_id)
-                        .map(|code| format_is_date(code))
-                        .unwrap_or_else(|| builtin_format_is_date(num_fmt_id)),
+                        .map(|code| temporal_format(code))
+                        .unwrap_or_else(|| builtin_temporal(num_fmt_id)),
                 });
             }
         }
@@ -303,13 +317,15 @@ impl Workbook {
                         _ => raw
                             .and_then(|v| v.trim().parse::<f64>().ok())
                             .map(|number| {
-                                if style.is_date {
-                                    excel_serial_date(number, date1904)
-                                        .map(CellValue::Date)
-                                        .unwrap_or(CellValue::Number(number))
-                                } else {
-                                    CellValue::Number(number)
+                                if style.temporal != Temporal::None {
+                                    out.temporal_sources.insert((cell_ref.row,cell_ref.col),
+                                        serde_json::json!({"raw":raw,"num_fmt_id":style.number_format,
+                                            "date1904":date1904,"kind":format!("{:?}",style.temporal)}));
+                                    if let Some(text) = render_temporal(number, date1904, style.temporal) {
+                                        return CellValue::Date(text);
+                                    }
                                 }
+                                CellValue::Number(number)
                             })
                             .unwrap_or(CellValue::Empty),
                     };
@@ -468,14 +484,21 @@ fn fill_is_visible(fill: &Node) -> bool {
     })
 }
 
-fn builtin_format_is_date(id: u32) -> bool {
-    matches!(id, 14..=22 | 27..=36 | 45..=47 | 50..=58)
+fn builtin_temporal(id: u32) -> Temporal {
+    match id {
+        14..=17 | 27..=31 | 34..=36 | 50..=55 | 57..=58 => Temporal::Date,
+        18..=21 | 32..=33 | 45 | 47 | 56 => Temporal::Time,
+        22 => Temporal::DateTime,
+        46 => Temporal::Duration,
+        _ => Temporal::None,
+    }
 }
 
-fn format_is_date(code: &str) -> bool {
+fn temporal_format(code: &str) -> Temporal {
     let mut cleaned = String::new();
     let mut in_quote = false;
     let mut in_bracket = false;
+    let mut bracket = String::new();
     let mut escaped = false;
     for ch in code.chars() {
         if escaped {
@@ -485,31 +508,73 @@ fn format_is_date(code: &str) -> bool {
         match ch {
             '\\' | '_' | '*' => escaped = true,
             '"' => in_quote = !in_quote,
-            '[' if !in_quote => in_bracket = true,
-            ']' if !in_quote => in_bracket = false,
-            _ if !in_quote && !in_bracket => cleaned.push(ch),
+            '[' if !in_quote => {
+                in_bracket = true;
+                bracket.clear();
+            }
+            ']' if !in_quote => {
+                in_bracket = false;
+                if matches!(bracket.as_str(), "h" | "hh" | "m" | "mm" | "s" | "ss") {
+                    return Temporal::Duration;
+                }
+            }
+            _ if in_bracket => bracket.push(ch.to_ascii_lowercase()),
+            ';' if !in_quote => break,
+            _ if !in_quote => cleaned.push(ch.to_ascii_lowercase()),
             _ => {}
         }
     }
-    cleaned
-        .chars()
-        .any(|c| matches!(c.to_ascii_lowercase(), 'y' | 'm' | 'd' | 'h' | 's'))
+    let clock = cleaned.contains(['h', 's']);
+    let date = cleaned.contains(['y', 'd']) || (!clock && cleaned.contains('m'));
+    match (date, clock) {
+        (true, true) => Temporal::DateTime,
+        (true, false) => Temporal::Date,
+        (false, true) => Temporal::Time,
+        _ => Temporal::None,
+    }
 }
 
-pub(crate) fn excel_serial_date(serial: f64, date1904: bool) -> Option<String> {
-    if !serial.is_finite() {
+fn render_temporal(serial: f64, date1904: bool, format: Temporal) -> Option<String> {
+    if !serial.is_finite() || !(0.0..=3_000_000.0).contains(&serial) {
         return None;
     }
-    let days = serial.trunc() as i64;
-    let (base, adjust) = if date1904 {
-        (NaiveDate::from_ymd_opt(1904, 1, 1)?, 0)
-    } else if days < 60 {
-        (NaiveDate::from_ymd_opt(1899, 12, 31)?, 0)
+    // Preserve elapsed hours rather than wrapping them past 24:00.
+    let ms = (serial * 86_400_000.0).round() as u64;
+    let hours = if format == Temporal::Duration {
+        ms / 3_600_000
     } else {
-        (NaiveDate::from_ymd_opt(1899, 12, 30)?, 0)
+        ms / 3_600_000 % 24
+    };
+    let mut clock = format!("{hours:02}:{:02}:{:02}", ms / 60_000 % 60, ms / 1000 % 60);
+    let millis = ms % 1000;
+    if millis != 0 {
+        clock.push_str(&format!(".{millis:03}"));
+    }
+    match format {
+        Temporal::Time | Temporal::Duration => Some(clock),
+        Temporal::DateTime => Some(format!(
+            "{} {clock}",
+            excel_serial_date((ms / 86_400_000) as f64, date1904)?
+        )),
+        Temporal::Date => excel_serial_date(serial, date1904),
+        Temporal::None => None,
+    }
+}
+
+fn excel_serial_date(serial: f64, date1904: bool) -> Option<String> {
+    let days = serial.trunc() as i64;
+    let base = if date1904 {
+        NaiveDate::from_ymd_opt(1904, 1, 1)?
+    } else if days < 60 {
+        NaiveDate::from_ymd_opt(1899, 12, 31)?
+    } else if days == 60 {
+        // Excel's fictitious 1900-02-29 must not become a real date in evidence.
+        return None;
+    } else {
+        NaiveDate::from_ymd_opt(1899, 12, 30)?
     };
     Some(
-        (base + Duration::days(days + adjust))
+        base.checked_add_signed(Duration::try_days(days)?)?
             .format("%Y-%m-%d")
             .to_string(),
     )
@@ -624,6 +689,29 @@ mod tests {
     }
 
     #[test]
+    fn times_are_never_turned_into_dates() {
+        for (format, serial, epoch, expected) in [
+            (builtin_temporal(20), 0.5, false, "12:00:00"),
+            (builtin_temporal(22), 45292.75, false, "2024-01-01 18:00:00"),
+            (temporal_format("[h]:mm:ss"), 1.5, false, "36:00:00"),
+            (
+                temporal_format("yyyy/m/d hh:mm"),
+                0.5,
+                true,
+                "1904-01-01 12:00:00",
+            ),
+            (temporal_format("hh:mm:ss"), 0.5, true, "12:00:00"),
+        ] {
+            assert_eq!(
+                render_temporal(serial, epoch, format).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(render_temporal(60.0, false, Temporal::Date), None);
+        assert_eq!(temporal_format(r#"0.0"hours""#), Temporal::None);
+    }
+
+    #[test]
     fn reads_dates_from_styles() {
         let wb = open(&fixture()).unwrap();
         let sheet = &wb.sheets().unwrap()[0];
@@ -633,7 +721,7 @@ mod tests {
             CellValue::Date("2024-01-01".into())
         );
         let styles = wb.styles().unwrap();
-        assert!(styles.get(1).is_date);
+        assert_eq!(styles.get(1).temporal, Temporal::Date);
         assert!(styles.get(2).bold);
         assert!(styles.get(2).filled);
     }

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::{name::ResolveResult, NsReader};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OfficeError {
@@ -79,7 +79,9 @@ impl Package {
             let (Some(id), Some(target)) = (r.attr("Id"), r.attr("Target")) else {
                 continue;
             };
-            map.insert(id.to_string(), target.to_string());
+            if map.insert(id.to_string(), target.to_string()).is_some() {
+                return Err(OfficeError::Rel(format!("関係 ID が重複しています: {id}")));
+            }
         }
         Ok(map)
     }
@@ -89,6 +91,7 @@ impl Package {
 pub(crate) struct Node {
     pub(crate) name: String,
     pub(crate) attrs: Vec<(String, String)>,
+    pub(crate) relationship_id: Option<String>,
     pub(crate) text: String,
     pub(crate) children: Vec<Node>,
 }
@@ -136,7 +139,7 @@ fn local(name: &[u8]) -> String {
 }
 
 pub(crate) fn parse_tree(xml: &[u8]) -> Result<Node, OfficeError> {
-    let mut reader = Reader::from_reader(xml);
+    let mut reader = NsReader::from_reader(xml);
     reader.config_mut().trim_text(false);
 
     let mut root = Node::default();
@@ -145,33 +148,37 @@ pub(crate) fn parse_tree(xml: &[u8]) -> Result<Node, OfficeError> {
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
+            Ok(event @ (Event::Start(_) | Event::Empty(_))) => {
+                let empty = matches!(event, Event::Empty(_));
+                let e = match event {
+                    Event::Start(e) | Event::Empty(e) => e,
+                    _ => unreachable!(),
+                };
                 let mut node = Node {
                     name: local(e.local_name().as_ref()),
                     ..Default::default()
                 };
-                for a in e.attributes().flatten() {
-                    let key = local(a.key.local_name().as_ref());
-                    let raw = String::from_utf8_lossy(&a.value);
-                    let val = quick_xml::escape::unescape(&raw)
-                        .map(|v| v.into_owned())
-                        .unwrap_or_else(|_| raw.to_string());
+                for attr in e.attributes() {
+                    let attr = attr.map_err(|e| OfficeError::Xml(e.to_string()))?;
+                    let (ns, local_name) = reader.resolve_attribute(attr.key);
+                    let key = local(local_name.as_ref());
+                    let val = attr
+                        .unescape_value()
+                        .map_err(|e| OfficeError::Xml(e.to_string()))?
+                        .into_owned();
+                    if key == "id"
+                        && matches!(ns,ResolveResult::Bound(uri)
+                        if uri.as_ref() == b"http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                        || uri.as_ref() == b"http://purl.oclc.org/ooxml/officeDocument/relationships")
+                    {
+                        node.relationship_id = Some(val.clone());
+                    }
                     node.attrs.push((key, val));
                 }
-                stack.push(node);
-            }
-            Ok(Event::Empty(e)) => {
-                let mut node = Node {
-                    name: local(e.local_name().as_ref()),
-                    ..Default::default()
-                };
-                for a in e.attributes().flatten() {
-                    let key = local(a.key.local_name().as_ref());
-                    let raw = String::from_utf8_lossy(&a.value);
-                    let val = quick_xml::escape::unescape(&raw)
-                        .map(|v| v.into_owned())
-                        .unwrap_or_else(|_| raw.to_string());
-                    node.attrs.push((key, val));
+                if !empty {
+                    stack.push(node);
+                    buf.clear();
+                    continue;
                 }
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(node),
@@ -201,6 +208,9 @@ pub(crate) fn parse_tree(xml: &[u8]) -> Result<Node, OfficeError> {
         buf.clear();
     }
 
+    if !stack.is_empty() || root.children.len() != 1 {
+        return Err(OfficeError::Xml("XML のルート要素が不正です".into()));
+    }
     Ok(root)
 }
 

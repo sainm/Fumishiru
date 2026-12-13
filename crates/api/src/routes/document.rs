@@ -18,6 +18,12 @@ use crate::error::ApiError;
 use crate::trace::TraceId;
 use crate::ApiState;
 
+#[derive(serde::Deserialize)]
+pub(crate) struct RegistrationOptions {
+    #[serde(default)]
+    parse: bool,
+}
+
 pub fn project_router() -> Router<ApiState> {
     Router::new()
         .route(
@@ -114,7 +120,7 @@ pub(crate) async fn create_upload_url(
 #[utoipa::path(
     post,
     path = "/api/v1/projects/{pid}/documents/{did}/revisions",
-    params(
+    params(("parse" = Option<bool>, Query, description = "Queue parsing in the registration transaction"),
         ("pid" = uuid::Uuid, Path, description = "Project ID"),
         ("did" = uuid::Uuid, Path, description = "Document ID")
     ),
@@ -133,13 +139,21 @@ pub(crate) async fn register_revision(
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
     Path((_pid, did)): Path<(String, String)>,
+    Query(opts): Query<RegistrationOptions>,
     Json(req): Json<RegisterDocumentRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(scope.role, &trace)?;
     let document = parse_document(&did, &trace)?;
     let response = state
         .app
-        .register_revision(&auth, scope.project, document, req, Some(trace.0.clone()))
+        .register_revision(
+            &auth,
+            scope.project,
+            document,
+            req,
+            opts.parse,
+            Some(trace.0.clone()),
+        )
         .await
         .map_err(|e| ApiError::from_app(e, &trace))?;
     Ok((StatusCode::CREATED, Json(response)))
@@ -205,7 +219,7 @@ pub(crate) async fn revision_content(
             (axum::http::header::CONTENT_TYPE, mime_type),
             (
                 axum::http::header::CACHE_CONTROL,
-                "private, max-age=60".to_string(),
+                "private, no-store".to_string(),
             ),
         ],
         bytes,
@@ -285,7 +299,7 @@ pub(crate) async fn bulk_import(
 #[utoipa::path(
     post,
     path = "/api/v1/projects/{pid}/documents",
-    params(("pid" = uuid::Uuid, Path, description = "Project ID")),
+    params(("parse" = Option<bool>, Query, description = "Queue parsing in the registration transaction"),("pid" = uuid::Uuid, Path, description = "Project ID")),
     request_body = RegisterDocumentRequest,
     responses(
         (status = 201, body = contracts::RegisterDocumentResponse),
@@ -298,12 +312,13 @@ pub(crate) async fn register(
     scope: ProjectScope,
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
+    Query(opts): Query<RegistrationOptions>,
     Json(req): Json<RegisterDocumentRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_write(scope.role, &trace)?;
     let response = state
         .app
-        .register_document(&auth, scope.project, req, Some(trace.0.clone()))
+        .register_document(&auth, scope.project, req, opts.parse, Some(trace.0.clone()))
         .await
         .map_err(|e| ApiError::from_app(e, &trace))?;
     Ok((StatusCode::CREATED, Json(response)))
@@ -389,7 +404,7 @@ pub(crate) async fn content(
             (axum::http::header::CONTENT_TYPE, mime_type),
             (
                 axum::http::header::CACHE_CONTROL,
-                "private, max-age=60".to_string(),
+                "private, no-store".to_string(),
             ),
         ],
         bytes,
@@ -451,6 +466,7 @@ pub(crate) async fn tree(
     params(
         ("did" = uuid::Uuid, Path, description = "Document ID"),
         ("revision_id" = Option<uuid::Uuid>, Query, description = "Revision ID"),
+        ("node_id" = Option<uuid::Uuid>, Query, description = "Document-tree node and its descendants within this revision"),
         ("limit" = Option<i64>, Query, description = "Page size"),
         ("cursor" = Option<String>, Query, description = "Opaque cursor")
     ),

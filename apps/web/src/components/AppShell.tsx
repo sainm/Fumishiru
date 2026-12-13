@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { LANGUAGES, useT, type MessageKey } from "../i18n";
 import { logout } from "../lib/api";
@@ -25,12 +25,19 @@ export function AppShell({ me, project, active, children, onLoggedOut }: Props) 
   const showUsers = (project ? [project] : me.memberships)
     .some(({ role }) => role === "OWNER" || role === "ARCHITECT");
 
+  const [signingOut, setSigningOut] = useState(false);
+  const [failed, setFailed] = useState(false);
   async function signOut() {
+    if (signingOut) return;
+    setSigningOut(true);
+    setFailed(false);
     try {
       await logout();
-    } finally {
       onLoggedOut();
       navigate("/login", { replace: true });
+    } catch {
+      setFailed(true);
+      setSigningOut(false);
     }
   }
 
@@ -118,11 +125,14 @@ export function AppShell({ me, project, active, children, onLoggedOut }: Props) 
           </NavLink>
         )}
         <span className="topbar-user muted">{me.display_name}</span>
-        <button className="btn btn-ghost btn-sm topbar-logout" onClick={signOut}>
+        <button className="btn btn-ghost btn-sm topbar-logout" disabled={signingOut} onClick={signOut}>
           {t("nav.logout")}
         </button>
       </header>
-      <main className="page">{children}</main>
+      <main className="page">
+        {failed && <div role="alert" className="error-box">{t("ux.logoutRetry")}</div>}
+        {children}
+      </main>
     </div>
   );
 }

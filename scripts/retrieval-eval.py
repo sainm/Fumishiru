@@ -195,7 +195,7 @@ def main() -> int:
     assert "未実装" in hier["strategy_reason"], hier["strategy_reason"]
     report["unimplemented_marked"] = True
 
-    # ── 4. DOCUMENT_LEVEL は実際に絞る
+    # ── 4. DOCUMENT_LEVEL でも明示指定のみ絞る
     status, by_type = call(
         "POST",
         f"/projects/{PROJECT}/retrieval:query",
@@ -203,6 +203,10 @@ def main() -> int:
     )
     assert status == 200, status
     assert by_type["selected_strategy"] == "DOCUMENT_LEVEL", by_type["selected_strategy"]
+    assert "全文書種別" in by_type["strategy_reason"]
+    status, by_type = call("POST", f"/projects/{PROJECT}/retrieval:query",
+        {"query":"詳細設計", "filters":{"doc_types":["DETAILED_DESIGN"]}, "top_k":3})
+    assert status == 200, status
     doc_types = {source["doc_type"] for source in by_type.get("sources", [])}
     assert doc_types <= {"DETAILED_DESIGN"} or not doc_types, doc_types
     report["document_level"] = {"chunks": len(by_type.get("chunks", [])), "types": sorted(doc_types)}

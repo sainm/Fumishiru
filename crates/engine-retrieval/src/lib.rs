@@ -35,7 +35,7 @@ pub fn select_strategy(query: &str) -> StrategyChoice {
     if contains_any(&text, &["比較", "一致", "差分", "違い", "compare", "diff"]) {
         return StrategyChoice {
             strategy: RetrievalStrategy::CrossDocument,
-            reason: "比較・一致を問う語があるため CROSS_DOCUMENT（階層拡張と併用）".into(),
+            reason: "比較・一致を問う語があるため CROSS_DOCUMENT（明示関係と章の関連）".into(),
         };
     }
     if let Some(kind) = document_type_hint(&text) {
@@ -70,7 +70,6 @@ pub fn document_type_hint(text: &str) -> Option<&'static str> {
     // **値は contracts::DocType の実際の列挙名**（DETAILED_SPEC は存在しない。
     // 詳細設計は DETAILED_DESIGN）。ここを間違えると DB の CHECK で落ちる。
     const PAIRS: &[(&str, &str)] = &[
-        ("概要設計", "REQUIREMENT"),
         ("基本設計", "BASIC_DESIGN"),
         ("詳細設計", "DETAILED_DESIGN"),
         ("テスト設計", "TEST_SPEC"),
@@ -215,7 +214,8 @@ mod tests {
     #[test]
     fn hints_are_valid_doc_types() {
         // 綴り間違い（DETAIL_DESIGN / SUMMARY_DESIGN 等）をここで止める。
-        for query in ["概要設計", "基本設計", "詳細設計", "テスト設計"] {
+        assert_eq!(document_type_hint("概要設計"), None);
+        for query in ["基本設計", "詳細設計", "テスト設計"] {
             let hint = document_type_hint(query).expect("hint");
             assert!(
                 contracts::DocType::parse(hint).is_some(),

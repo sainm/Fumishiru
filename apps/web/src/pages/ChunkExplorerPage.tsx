@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice } from "../components/ui";
 import { getDocument, getDocumentChunks, getDocumentTree } from "../lib/api";
@@ -13,21 +13,8 @@ import type {
 } from "../lib/types";
 import { useT } from "../i18n";
 
-function locatorLabel(locator: Record<string, unknown>): string {
-  if (locator.kind === "xlsx") {
-    return `${String(locator.sheet ?? "")} ${String(locator.range ?? "")}`.trim();
-  }
-  if (locator.kind === "docx") {
-    return ((locator.section_path as string[] | undefined) ?? []).join(" / ");
-  }
-  if (locator.kind === "pptx") {
-    return `Slide ${String(locator.slide ?? "")}`;
-  }
-  if (locator.page) {
-    return `p.${String(locator.page)}`;
-  }
-  return String(locator.kind ?? "");
-}
+import { locationLabel } from "../lib/evidence";
+import { asLocator } from "../lib/types";
 
 export function ChunkExplorerPage({
   me,
@@ -40,9 +27,11 @@ export function ChunkExplorerPage({
 }) {
   const { t, lang } = useT();
   const { did = "" } = useParams();
+  const [params] = useSearchParams();
+  const requested = params.get("revision") || undefined;
   const [document, setDocument] = useState<DocumentDetail | null>(null);
   const [nodes, setNodes] = useState<TreeNode[]>([]);
-  const [crumbs, setCrumbs] = useState<{ id: string; name: string }[]>([]);
+  const [crumbs, setCrumbs] = useState<TreeNode[]>([]);
   const [chunks, setChunks] = useState<DocumentChunkSummary[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
@@ -52,92 +41,113 @@ export function ChunkExplorerPage({
   const [treeLoading, setTreeLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
-  const revisionId = document?.current_revision?.id;
+  const revisionId = requested ?? document?.current_revision?.id;
+  const [treeCursor, setTreeCursor] = useState<string | null>(null);
+  const [paging, setPaging] = useState(false);
+  const sequence = useRef(0);
 
   const load = useCallback(async () => {
+    const seq = ++sequence.current;
     setLoading(true);
     setError(null);
+    setSelectedChunk(null);
+    setSelectedNode(null);
+    setChunks([]);
+    setNodes([]);
+    setCrumbs([]);
+    setTreeCursor(null);
+    setHasMore(false);
     try {
       const loaded = await getDocument(did);
-      setDocument(loaded);
-      const revision = loaded.current_revision?.id;
-      const [tree, chunkList] = await Promise.all([
-        getDocumentTree(did, { revisionId: revision }),
-        getDocumentChunks(did, { revisionId: revision, limit: 50 }),
+      const fixed = requested ?? loaded.current_revision?.id;
+      if (loaded.id !== did || loaded.project_id !== membership.project_id || !fixed) {
+        throw new Error(t("document.requestedRevisionMissing"));
+      }
+      const [tree, list] = await Promise.all([
+        getDocumentTree(did, { revisionId: fixed }),
+        getDocumentChunks(did, { revisionId: fixed }),
       ]);
+      if (seq !== sequence.current) return;
+      setDocument(loaded);
       setNodes(tree.nodes);
-      setCrumbs([]);
-      setChunks(chunkList.items);
-      setCursor(chunkList.next_cursor ?? null);
-      setHasMore(chunkList.has_more);
-      setSelectedChunk(chunkList.items[0] ?? null);
+      setTreeCursor(tree.next_cursor ?? null);
+      setChunks(list.items);
+      setCursor(list.next_cursor ?? null);
+      setHasMore(list.has_more);
+      setSelectedChunk(list.items[0] ?? null);
     } catch (cause) {
-      setError(cause);
+      if (seq === sequence.current) setError(cause);
     } finally {
-      setLoading(false);
+      if (seq === sequence.current) {
+        setLoading(false);
+        setTreeLoading(false);
+        setPaging(false);
+      }
     }
-  }, [did]);
+  }, [did, requested, membership.project_id, t]);
 
   useEffect(() => {
     void load();
+    return () => { sequence.current++; };
   }, [load]);
 
-  async function openNode(node: TreeNode) {
+  async function browse(node: TreeNode | null, trail: TreeNode[], keepSiblings = false) {
+    if (!revisionId) return;
+    const seq = ++sequence.current;
+    setError(null);
     setSelectedNode(node);
-    if (node.child_count === 0) return;
     setTreeLoading(true);
+    setChunks([]);
+    setSelectedChunk(null);
+    setHasMore(false);
     try {
-      const tree = await getDocumentTree(did, {
-        revisionId,
-        parent: node.id,
-      });
-      setNodes(tree.nodes);
-      setCrumbs((current) => [...current, { id: node.id, name: node.name ?? node.kind }]);
+      const [tree, list] = await Promise.all([
+        keepSiblings ? null : getDocumentTree(did, { revisionId, parent: node?.id }),
+        getDocumentChunks(did, { revisionId, nodeId: node?.id }),
+      ]);
+      if (seq !== sequence.current) return;
+      if (tree) {
+        setNodes(tree.nodes);
+        setCrumbs(trail);
+        setTreeCursor(tree.next_cursor ?? null);
+      }
+      setChunks(list.items);
+      setSelectedChunk(list.items[0] ?? null);
+      setCursor(list.next_cursor ?? null);
+      setHasMore(list.has_more);
     } catch (cause) {
-      setError(cause);
+      if (seq === sequence.current) setError(cause);
     } finally {
-      setTreeLoading(false);
+      if (seq === sequence.current) setTreeLoading(false);
     }
   }
 
-  async function openCrumb(index: number) {
-    setTreeLoading(true);
+  async function loadMore(tree: boolean) {
+    if (!revisionId || paging || treeLoading) return;
+    const seq = sequence.current;
+    setError(null);
+    setPaging(true);
     try {
-      if (index < 0) {
-        const tree = await getDocumentTree(did, { revisionId });
-        setNodes(tree.nodes);
-        setCrumbs([]);
-      } else {
-        const target = crumbs[index];
-        const tree = await getDocumentTree(did, {
-          revisionId,
-          parent: target.id,
-        });
-        setNodes(tree.nodes);
-        setCrumbs((current) => current.slice(0, index + 1));
+      if (tree && treeCursor) {
+        const next = await getDocumentTree(did, { revisionId, parent: crumbs.at(-1)?.id, cursor: treeCursor });
+        if (seq !== sequence.current) return;
+        setNodes((items) => [...items, ...next.nodes]);
+        setTreeCursor(next.next_cursor ?? null);
+      } else if (!tree && cursor) {
+        const next = await getDocumentChunks(did, { revisionId, nodeId: selectedNode?.id, cursor });
+        if (seq !== sequence.current) return;
+        setChunks((items) => [...items, ...next.items]);
+        setCursor(next.next_cursor ?? null);
+        setHasMore(next.has_more);
       }
     } catch (cause) {
-      setError(cause);
+      if (seq === sequence.current) setError(cause);
     } finally {
-      setTreeLoading(false);
+      setPaging(false);
     }
   }
 
-  async function loadMore() {
-    if (!cursor) return;
-    try {
-      const next = await getDocumentChunks(did, {
-        revisionId,
-        limit: 50,
-        cursor,
-      });
-      setChunks((current) => [...current, ...next.items]);
-      setCursor(next.next_cursor ?? null);
-      setHasMore(next.has_more);
-    } catch (cause) {
-      setError(cause);
-    }
-  }
+  const scope = revisionId ? "?revision=" + encodeURIComponent(revisionId) : "";
 
   return (
     <AppShell me={me} project={membership} active="documents" onLoggedOut={onLoggedOut}>
@@ -145,14 +155,14 @@ export function ChunkExplorerPage({
         <div>
           <h1 className="page-title">{t("explorer.title")}</h1>
           <p className="page-subtitle">
-            {document?.title ?? t("explorer.subtitle")}
+            {document?.title ?? t("explorer.subtitle")} · {revisionId?.slice(0, 8)}
           </p>
         </div>
         <div className="row">
-          <Link className="btn btn-sm" to={`/projects/${membership.project_id}/documents/${did}`}>
+          <Link className="btn btn-sm" to={`/projects/${membership.project_id}/documents/${did}${scope}`}>
             {t("document.title")}
           </Link>
-          <Link className="btn btn-sm" to={`/projects/${membership.project_id}/search`}>
+          <Link className="btn btn-sm" to={`/projects/${membership.project_id}/search${scope}`}>
             {t("search.title")}
           </Link>
         </div>
@@ -173,14 +183,14 @@ export function ChunkExplorerPage({
             </div>
             <div className="panel-body stack">
               <div className="row">
-                <button className="btn btn-sm btn-ghost" onClick={() => void openCrumb(-1)}>
+                <button className="btn btn-sm btn-ghost" onClick={() => void browse(null, [])}>
                   {t("explorer.root")}
                 </button>
                 {crumbs.map((crumb, index) => (
                   <button
                     key={crumb.id}
                     className="btn btn-sm btn-ghost"
-                    onClick={() => void openCrumb(index)}
+                    onClick={() => void browse(crumb, crumbs.slice(0, index + 1))}
                   >
                     / {crumb.name}
                   </button>
@@ -197,7 +207,7 @@ export function ChunkExplorerPage({
                       <button
                         className="tree-item"
                         data-selected={selectedNode?.id === node.id}
-                        onClick={() => void openNode(node)}
+                        onClick={() => void browse(node, [...crumbs, node], node.child_count === 0)}
                       >
                         <span>{node.name ?? node.kind}</span>
                         <span className="faint">
@@ -211,6 +221,8 @@ export function ChunkExplorerPage({
                   ))}
                 </ul>
               )}
+              {treeCursor && <button className="btn btn-sm more-nodes" disabled={paging || treeLoading}
+                onClick={() => void loadMore(true)}>{t("documents.more")}</button>}
             </div>
           </aside>
 
@@ -222,7 +234,7 @@ export function ChunkExplorerPage({
                 </span>
               </div>
               <div className="panel-body stack">
-                {chunks.length === 0 ? (
+                {treeLoading ? <span role="status">{t("common.loading")}</span> : error && !chunks.length ? null : chunks.length === 0 ? (
                   <EmptyState title={t("explorer.noChunks")} hint={t("explorer.noChunksHint")} />
                 ) : (
                   <div className="chunk-list">
@@ -234,7 +246,7 @@ export function ChunkExplorerPage({
                         onClick={() => setSelectedChunk(chunk)}
                       >
                         <span className="row row-between">
-                          <strong>{locatorLabel(chunk.locator as Record<string, unknown>)}</strong>
+                          <strong>{locationLabel(asLocator(chunk.locator), t)}</strong>
                           <span className="chip">{chunk.chunk_type}</span>
                         </span>
                         <span className="chunk-excerpt">{chunk.text.slice(0, 180)}</span>
@@ -246,7 +258,7 @@ export function ChunkExplorerPage({
                   </div>
                 )}
                 {hasMore ? (
-                  <button className="btn btn-sm" onClick={() => void loadMore()}>
+                  <button className="btn btn-sm" disabled={paging || treeLoading} onClick={() => void loadMore(false)}>
                     {t("explorer.loadMore")}
                   </button>
                 ) : null}
@@ -256,14 +268,14 @@ export function ChunkExplorerPage({
             <div className="panel explorer-detail">
               <div className="panel-head">
                 <span className="panel-title">{t("explorer.detail")}</span>
-                {selectedNode ? <span className="chip">{selectedNode.kind}</span> : null}
+                {selectedNode ? <span className="chip">{selectedNode.name ?? selectedNode.kind}</span> : null}
               </div>
               <div className="panel-body stack">
                 {selectedChunk ? (
                   <>
                     <div className="row">
                       <span className="chip chip-accent">
-                        {locatorLabel(selectedChunk.locator as Record<string, unknown>)}
+                        {locationLabel(asLocator(selectedChunk.locator), t)}
                       </span>
                       <span className="chip">{selectedChunk.chunk_type}</span>
                       <span className="chip num">
@@ -271,12 +283,12 @@ export function ChunkExplorerPage({
                       </span>
                     </div>
                     <pre className="chunk-text">{selectedChunk.text}</pre>
-                    <div>
-                      <div className="label">{t("explorer.locator")}</div>
+                    <details>
+                      <summary className="label">{t("explorer.locator")}</summary>
                       <pre className="mono chunk-locator">
                         {JSON.stringify(selectedChunk.locator, null, 2)}
                       </pre>
-                    </div>
+                    </details>
                   </>
                 ) : (
                   <p className="muted" style={{ margin: 0 }}>{t("explorer.selectHint")}</p>

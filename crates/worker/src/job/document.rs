@@ -4,6 +4,60 @@ use uuid::Uuid;
 
 const ID_NAMESPACE: Uuid = Uuid::from_u128(0x6f9619ff_8b86_d011_b42d_00c04fc964ff);
 
+const WARNING_LIMIT: usize = 32;
+
+#[derive(Default)]
+struct Coverage {
+    units_without_text: usize,
+    uncached_formula_count: usize,
+    skipped_hidden_sheets: usize,
+    warnings: Vec<Value>,
+}
+
+impl Coverage {
+    fn warn(&mut self, code: &str, locator: Value) {
+        if self.warnings.len() < WARNING_LIMIT {
+            self.warnings.push(json!({"code":code,"locator":locator}));
+        }
+    }
+
+    fn no_text(&mut self, locator: Value) {
+        self.units_without_text += 1;
+        self.warn("TEXT_NOT_EXTRACTED", locator);
+    }
+
+    fn workbook(&mut self, ingest: &crate::xlsx::XlsxIngest) {
+        for warning in &ingest.warnings {
+            if let Some((sheet, cell)) = warning
+                .strip_suffix(": NO_CACHED_VALUE")
+                .and_then(|s| s.rsplit_once('!'))
+            {
+                self.uncached_formula_count += 1;
+                self.warn("NO_CACHED_VALUE", json!({"sheet":sheet,"cell":cell}));
+            }
+        }
+        for sheet in &ingest.hidden_sheets {
+            self.skipped_hidden_sheets += 1;
+            self.warn("HIDDEN_SHEET_EXCLUDED", json!({"sheet":sheet}));
+        }
+    }
+
+    fn receipt(self, units_total: i64) -> Value {
+        let count =
+            self.units_without_text + self.uncached_formula_count + self.skipped_hidden_sheets;
+        json!({
+            "units_total": units_total,
+            "units_without_text": self.units_without_text,
+            "uncached_formula_count": self.uncached_formula_count,
+            "skipped_hidden_sheets": self.skipped_hidden_sheets,
+            "warnings_total": count,
+            "warnings_truncated": count > self.warnings.len(),
+            "warnings": self.warnings,
+            "needs_review": count > 0,
+        })
+    }
+}
+
 pub(super) async fn parse(app: &App, job: &app::JobRow) -> Result<(), app::AppError> {
     let target = ParseTarget::from_job(job)?;
     let checkpoint = app.load_checkpoint(target.project_id, target.claim).await?;
@@ -37,21 +91,18 @@ pub(super) async fn parse(app: &App, job: &app::JobRow) -> Result<(), app::AppEr
     if is_pptx(&target) {
         return process_pptx(app, &target, &bytes, start_page, start_chunks).await;
     }
-    let temp = std::env::temp_dir().join(format!(
-        "fumishiru-{}-{}.pdf",
-        target.job_id, target.claim.attempt
-    ));
-    tokio::fs::write(&temp, &bytes).await?;
     let pages =
-        crate::pdf::extract_pages(&temp).map_err(|e| app::AppError::Validation(e.to_string()));
-    let _ = tokio::fs::remove_file(&temp).await;
-    let pages = pages?;
+        crate::pdf::extract_bytes(&bytes).map_err(|e| app::AppError::Validation(e.to_string()))?;
     let page_count = pages.len() as i64;
+    let mut coverage = Coverage::default();
 
     let mut chunks_done = start_chunks;
     for (index, text) in pages.iter().enumerate() {
         let page = (index + 1) as i32;
         if page <= start_page {
+            if engine_rag::tokenize(text).is_empty() {
+                coverage.no_text(json!({"page":page}));
+            }
             continue;
         }
         if app
@@ -65,6 +116,9 @@ pub(super) async fn parse(app: &App, job: &app::JobRow) -> Result<(), app::AppEr
         }
         let nodes = page_nodes(&target, page, text);
         let plans = engine_rag::chunk_page(target.revision_id.0, page, text, chunks_done as i32);
+        if plans.is_empty() {
+            coverage.no_text(json!({"page":page}));
+        }
         let mut chunks = Vec::with_capacity(plans.len());
         let mut evidence = Vec::with_capacity(plans.len());
         for plan in &plans {
@@ -135,8 +189,13 @@ pub(super) async fn parse(app: &App, job: &app::JobRow) -> Result<(), app::AppEr
     }
 
     let chunk_count = chunks_done;
-    app.finish_parse_success(&target, page_count, chunk_count)
-        .await?;
+    app.finish_parse_with_coverage(
+        &target,
+        page_count,
+        chunk_count,
+        coverage.receipt(page_count),
+    )
+    .await?;
     Ok(())
 }
 
@@ -252,7 +311,16 @@ async fn save_office_pages(
 ) -> Result<(), app::AppError> {
     let total = pages.len() as i64;
     let mut chunks_done = start_chunks;
+    let mut coverage = Coverage::default();
     for page in pages {
+        if page.chunks.is_empty() {
+            let location = if is_pptx(target) {
+                json!({"slide":page.index})
+            } else {
+                json!({"section":page.index})
+            };
+            coverage.no_text(location);
+        }
         if page.index <= start_page {
             continue;
         }
@@ -288,7 +356,8 @@ async fn save_office_pages(
         );
     }
     let chunk_count = chunks_done;
-    app.finish_parse_success(target, total, chunk_count).await?;
+    app.finish_parse_with_coverage(target, total, chunk_count, coverage.receipt(total))
+        .await?;
     Ok(())
 }
 
@@ -318,13 +387,15 @@ async fn process_xlsx(
             return Ok(());
         }
     };
-    for warning in &ingest.warnings {
-        tracing::warn!(job_id = %target.job_id.0, warning, "xlsx parse warning");
-    }
+    let mut coverage = Coverage::default();
+    coverage.workbook(&ingest);
 
     let total = ingest.pages.len() as i64;
     let mut chunks_done = start_chunks;
     for page in &ingest.pages {
+        if page.chunks.is_empty() {
+            coverage.no_text(json!({"sheet":page.sheet}));
+        }
         if page.index <= start_page {
             continue;
         }
@@ -361,7 +432,8 @@ async fn process_xlsx(
     }
 
     let chunk_count = chunks_done;
-    app.finish_parse_success(target, total, chunk_count).await?;
+    app.finish_parse_with_coverage(target, total, chunk_count, coverage.receipt(total))
+        .await?;
     Ok(())
 }
 
@@ -433,4 +505,33 @@ fn page_nodes(target: &ParseTarget, page: i32, text: &str) -> Vec<app::NodeDraft
         offset += paragraph.len() + 2;
     }
     nodes
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn warning_sample_is_bounded_without_losing_totals_or_positions() {
+        let mut coverage = Coverage::default();
+        coverage.workbook(&crate::xlsx::XlsxIngest {
+            warnings: vec!["入力!明細!C9: NO_CACHED_VALUE".into()],
+            hidden_sheets: vec!["内部用".into()],
+            ..Default::default()
+        });
+        for i in 1..=40 {
+            coverage.no_text(json!({"sheet":format!("表{i}")}));
+        }
+        let receipt = coverage.receipt(41);
+        assert_eq!(
+            receipt["warnings"][0]["locator"],
+            json!({"sheet":"入力!明細","cell":"C9"})
+        );
+        assert_eq!(receipt["units_without_text"], 40);
+        assert_eq!(receipt["warnings_total"], 42);
+        assert_eq!(receipt["warnings"].as_array().unwrap().len(), WARNING_LIMIT);
+        assert_eq!(receipt["warnings_truncated"], true);
+        assert_eq!(receipt["needs_review"], true);
+        assert_eq!(Coverage::default().receipt(2)["needs_review"], false);
+    }
 }

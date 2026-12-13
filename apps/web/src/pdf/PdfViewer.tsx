@@ -3,6 +3,7 @@ import * as pdfjs from "pdfjs-dist";
 import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { documentRevisionContentUrl } from "../lib/api";
+import { findQuote } from "./findQuote";
 import { useT } from "../i18n";
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
@@ -19,13 +20,15 @@ interface Props {
   revisionId: string;
   page: number;
   quote: string;
+  before?: string;
+  after?: string;
 }
 
 function normalize(value: string): string {
   return value.normalize("NFKC").replace(/[\u0000-\u001f\u007f\s]+/g, "");
 }
 
-export function PdfViewer({ documentId, revisionId, page, quote }: Props) {
+export function PdfViewer({ documentId, revisionId, page, quote, before = "", after = "" }: Props) {
   const { t } = useT();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -63,6 +66,8 @@ export function PdfViewer({ documentId, revisionId, page, quote }: Props) {
     let cancelled = false;
     let renderTask: pdfjs.RenderTask | null = null;
 
+    setHighlights([]);
+    setMissing(false);
     async function render() {
       const pdfPage: PDFPageProxy = await pdf!.getPage(page);
       if (cancelled) return;
@@ -124,23 +129,8 @@ export function PdfViewer({ documentId, revisionId, page, quote }: Props) {
         return;
       }
       const joined = items.map((item) => item.str).join("");
-      const candidates = [
-        normalizedQuote,
-        normalizedQuote.slice(0, 240),
-        normalizedQuote.slice(0, 120),
-        normalizedQuote.slice(0, 60),
-        normalizedQuote.slice(0, 30),
-      ].filter((candidate) => candidate.length >= 8);
-      let matchStart = -1;
-      let matchLength = 0;
-      for (const candidate of candidates) {
-        const index = joined.indexOf(candidate);
-        if (index >= 0) {
-          matchStart = index;
-          matchLength = candidate.length;
-          break;
-        }
-      }
+      const matchStart = findQuote(joined, normalizedQuote, normalize(before), normalize(after));
+      const matchLength = normalizedQuote.length;
       if (matchStart < 0) {
         setHighlights([]);
         setMissing(true);
@@ -171,7 +161,7 @@ export function PdfViewer({ documentId, revisionId, page, quote }: Props) {
       cancelled = true;
       renderTask?.cancel();
     };
-  }, [pdf, page, quote, t]);
+  }, [pdf, page, quote, before, after, t]);
 
   if (error) {
     return (

@@ -14,15 +14,11 @@ fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MIGRATIONS="${MIGRATIONS_DIR:-$ROOT/migrations}"
 export PGDATABASE="$DB"
+"$ROOT/scripts/verify-pg16.sh" "$DB"
 
 psql_strict() { psql -X -v ON_ERROR_STOP=1 "$@"; }
 query() { psql_strict -tAc "$1"; }
 has_table() { [ "$(query "SELECT to_regclass('$1') IS NOT NULL;")" = t ]; }
-record() {
-  psql_strict -q -v migration_name="$1" <<'SQL'
-INSERT INTO core.schema_migration (filename) VALUES (:'migration_name') ON CONFLICT DO NOTHING;
-SQL
-}
 applied() {
   psql_strict -tA -v migration_name="$1" <<'SQL'
 SELECT EXISTS (SELECT 1 FROM core.schema_migration WHERE filename = :'migration_name');
@@ -60,11 +56,14 @@ if [ -n "$ADOPT" ]; then
     echo "指定した既存版 $cutoff と DB の DDL が一致しません。変更せず停止します。" >&2
     exit 1
   fi
-  psql_strict -q -1 -f "$MIGRATIONS/032_schema_migration.sql"
+  # Adopt the verified legacy baseline in one transaction, never a partial ledger.
+  adoption=(-f "$MIGRATIONS/032_schema_migration.sql")
   for migration in "$MIGRATIONS"/*.sql; do
     name="$(basename "$migration")"
-    [[ "${name%%_*}" > "$cutoff" ]] || record "$name"
+    [[ "$name" =~ ^[0-9]{3}_[[:alnum:]_]+[.]sql$ ]] || exit 1
+    [[ "${name%%_*}" > "$cutoff" ]] || adoption+=(-c "INSERT INTO core.schema_migration(filename) VALUES ('$name') ON CONFLICT DO NOTHING")
   done
+  psql_strict -q -1 "${adoption[@]}"
   echo "運用者が確認した $cutoff までを記録しました。"
 else
   has_table 'core.schema_migration' || reject_legacy

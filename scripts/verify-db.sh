@@ -3,40 +3,30 @@
 # P1-DB-01 の完了条件（detail/05 §5.1）を機械で確かめる。
 #
 # 使い方:
-#   ./scripts/verify-db.sh
+#   PGHOST=127.0.0.1 ./scripts/verify-db.sh
 #   PGHOST=/tmp/pg PGPORT=5432 PGUSER=postgres ./scripts/verify-db.sh
 #
 # 接続は libpq の標準環境変数（PGHOST / PGPORT / PGUSER / PGPASSWORD）に従う。
-# 一時 DB（systivra_verify_<pid>）を作り、最後に必ず消す。
+# 一時 DB（systivra_verify_<ランダム値>）を作り、最後に必ず消す。
 # 前提: psql が PATH にあり、管理者権限のロールで接続できること。
 #
 # **Azure Database for PostgreSQL では実行しないこと。** 管理インスタンス上で
 # CREATE / DROP DATABASE を繰り返すことになり、追加課金とゴミが残る。
 # 空 DDL の検証はローカル（またはコンテナ）の PostgreSQL で行う。
 # Azure 向けの接続情報は `deployment/azure/README.md` を参照。
-#   例: PGUSER='<admin>@<server>' PGHOST=<server>.postgres.database.azure.com \
-#         PGPORT=5432 PGDATABASE=systivra PGPASSWORD=... ./scripts/verify-db.sh
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DB="systivra_verify_$$"
+source "$ROOT/scripts/disposable-db.sh"
 FAIL=0
-
-export PGDATABASE="${PGDATABASE:-postgres}"
-
-cleanup() {
-  psql -d postgres -q -c "DROP DATABASE IF EXISTS $DB;" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
+trap dispose_test_db EXIT
 
 say() { printf '%s\n' "$*"; }
 ok()  { printf '  \033[32mok\033[0m   %s\n' "$*"; }
 no()  { printf '  \033[31mFAIL\033[0m %s\n' "$*"; FAIL=1; }
 
-psql -d postgres -q -c "CREATE DATABASE $DB;" || { say "一時 DB を作れません"; exit 1; }
-export PGDATABASE="$DB"
-
+create_test_db verify
 say "== 初回起動と同じ経路で適用 =="
 MIGRATIONS_DIR="$ROOT/migrations" "$ROOT/deployment/postgres/init/10-apply-migrations.sh"
 psql -X -v ON_ERROR_STOP=1 -q -f "$ROOT/deployment/postgres/roles.sql"

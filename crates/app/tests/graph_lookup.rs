@@ -92,6 +92,27 @@ async fn all_section_keys_are_resolved_and_body_is_not_a_label() {
         .await
         .unwrap());
     other.rollback().await.unwrap();
+    let mut children = nodes.clone();
+    let root = Uuid::from_u128(u128::MAX);
+    children[0].id = root;
+    children[1].parent_id = Some(root);
+    children[2].parent_id = Some(root);
+    db.sync_document_nodes(&mut tx, project.0, document, revision, &children)
+        .await
+        .unwrap();
+    let graph = db
+        .graph_subgraph(&mut tx, project.0, root, 1, 2)
+        .await
+        .unwrap();
+    assert_eq!(graph.nodes[0].id, root);
+    assert_eq!(graph.nodes.len(), 2);
+    assert_eq!(graph.edges.len(), 1);
+    assert!(graph.has_more);
+    let all = db
+        .graph_subgraph(&mut tx, project.0, root, 1, 3)
+        .await
+        .unwrap();
+    assert!(!all.has_more);
     tx.rollback().await.unwrap();
 }
 

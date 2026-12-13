@@ -62,6 +62,7 @@ pub struct SessionListResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct MemberSummary {
+    pub role_source: String,
     pub user_id: UserId,
     pub login_id: String,
     pub display_name: String,

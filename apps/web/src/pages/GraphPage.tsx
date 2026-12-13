@@ -4,6 +4,7 @@ import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice } from "../components/ui";
 import {
   getGraphStats,
+  getJob,
   getGraphSubgraph,
   getOntology,
   getTraceability,
@@ -48,11 +49,16 @@ export function GraphPage({
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
+  const [page, setPage] = useState(0);
+  const [job, setJob] = useState<string | null>(null);
+  const [jobError, setJobError] = useState<unknown>(null);
+  const [jobStatus, setJobStatus] = useState("");
   const selection = useRef(0);
   const listing = useRef(0);
 
   const selectEntity = useCallback(async (entity: GraphEntity | null) => {
     const id = ++selection.current;
+    setPage(0);
     setSelected(entity);
     setGraph(null);
     setTrace(null);
@@ -61,7 +67,7 @@ export function GraphPage({
     if (!entity) return;
     try {
       const [subgraph, traceability] = await Promise.all([
-        getGraphSubgraph(pid, entity.id, 2),
+        getGraphSubgraph(pid, entity.id, 1),
         getTraceability(pid, entity.id),
       ]);
       if (id !== selection.current) return;
@@ -74,13 +80,12 @@ export function GraphPage({
     }
   }, [pid]);
 
-  const load = useCallback(async (q = "", type = "", rebuild = false) => {
+  const load = useCallback(async (q = "", type = "") => {
     const id = ++listing.current;
     setLoading(true);
     setEntities([]);
     void selectEntity(null);
     try {
-      if (rebuild) await rebuildGraph(pid);
       const [graphStats, published, results] = await Promise.all([
         getGraphStats(pid),
         getOntology(pid),
@@ -102,7 +107,54 @@ export function GraphPage({
     void load();
   }, [load]);
 
-  const positions = layout(graph?.nodes ?? []);
+  async function enqueueRebuild() {
+    setJobError(null);
+    setJobStatus("");
+    setJob("requesting");
+    try {
+      const accepted = await rebuildGraph(pid);
+      setJobStatus(accepted.status);
+      setJob(accepted.job_id);
+    } catch (cause) {
+      setJob(null);
+      setJobError(cause);
+    }
+  }
+
+  useEffect(() => {
+    if (!job || job === "requesting") return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function check(id: string) {
+      try {
+        const result = await getJob(id);
+        if (cancelled) return;
+        setJobError(null);
+        setJobStatus(result.status);
+        if (["SUCCEEDED", "FAILED", "CANCELLED", "TIMEOUT", "SUCCEEDED_WITH_ERRORS"].includes(result.status)) {
+          const next = await getGraphStats(pid);
+          if (!cancelled) { setStats(next); setJob(null); }
+          return;
+        }
+        timer = setTimeout(() => void check(id), 2000);
+      } catch (cause) {
+        if (cancelled) return;
+        setJobError(cause);
+        setJob(null);
+      }
+    }
+    void check(job);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [pid, job]);
+
+  const root = graph?.nodes.find((node) => node.id === selected?.id);
+  const children = graph?.nodes.filter((node) => node.id !== selected?.id) ?? [];
+  const pageSize = 6;
+  const visible = root ? [root, ...children.slice(page * pageSize, (page + 1) * pageSize)] : [];
+  const positions = layout(visible);
+  const properties = selected?.properties as { document_id?: string; revision_id?: string; locator?: {page?: number} } | undefined;
+  const sourceParams = new URLSearchParams({revision: selected?.revision ?? ""});
+  if (properties?.locator?.page) sourceParams.set("page", String(properties.locator.page));
 
   return (
     <AppShell me={me} project={membership} active="graph" onLoggedOut={onLoggedOut}>
@@ -141,13 +193,15 @@ export function GraphPage({
             {t("graph.openOntology")}
           </Link>
           {membership.role === "OWNER" && (
-            <button className="btn btn-sm" disabled={loading} onClick={() => void load(query.trim(), entityType, true)}>
+            <button className="btn btn-sm" disabled={loading || !!job} onClick={() => void enqueueRebuild()}>
               {t("graph.rebuild")}
             </button>
           )}
         </div>
       </div>
 
+      {jobStatus && <div role="status">{t("graph.rebuild")}: {jobStatus}</div>}
+      {jobError ? <ErrorNotice error={jobError} /> : null}
       {error ? <div className="page-error"><ErrorNotice error={error} onRetry={() => void load(query.trim(), entityType)} /></div> : null}
 
       <form
@@ -159,6 +213,7 @@ export function GraphPage({
       >
         <input
           className="input search-query"
+          aria-label={t("graph.searchPlaceholder")}
           placeholder={t("graph.searchPlaceholder")}
           value={query}
           onChange={(event) => setQuery(event.target.value)}
@@ -220,7 +275,14 @@ export function GraphPage({
                 <span className="chip num">{graph?.edges.length ?? 0}</span>
               </div>
               <div className="panel-body">
-                {graph && graph.nodes.length > 0 ? (
+                {graph && root ? (
+                  <>
+                  {children.length > pageSize && <div className="row">
+                    <button className="btn btn-sm" disabled={page === 0} onClick={() => setPage(page - 1)}>{t("graph.prev")}</button>
+                    <span>{page * pageSize + 1}–{Math.min(children.length, (page + 1) * pageSize)} / {children.length}</span>
+                    <button className="btn btn-sm" disabled={(page + 1) * pageSize >= children.length} onClick={() => setPage(page + 1)}>{t("graph.next")}</button>
+                  </div>}
+                  {"has_more" in graph && graph.has_more === true && <p role="status">{t("graph.truncated")}</p>}
                   <svg
                     className="graph-canvas"
                     viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
@@ -250,7 +312,7 @@ export function GraphPage({
                         </g>
                       );
                     })}
-                    {graph.nodes.map((node) => {
+                    {visible.map((node) => {
                       const point = positions.get(node.id);
                       if (!point) return null;
                       return (
@@ -271,12 +333,18 @@ export function GraphPage({
                         >
                           <circle cx={point.x} cy={point.y} r={point.root ? 26 : 18} />
                           <text x={point.x} y={point.y + 34} textAnchor="middle">
-                            {node.name.slice(0, 18)}
+                            {Array.from(node.name).slice(0, 16).join("")}
                           </text>
                         </g>
                       );
                     })}
                   </svg>
+                  <ul className="tree-list">
+                    {visible.slice(1).map((node) => <li key={node.id}>
+                      <button className="tree-item" onClick={() => void selectEntity(node)}>{node.name}</button>
+                    </li>)}
+                  </ul>
+                  </>
                 ) : (
                   <p className="muted m-0">{t("graph.selectHint")}</p>
                 )}
@@ -295,6 +363,9 @@ export function GraphPage({
                   <>
                     <div className="row">
                       <span className="chip chip-accent">{selected.name}</span>
+                      {properties?.document_id && properties.revision_id === selected.revision && (
+                        <Link className="btn btn-sm" to={`/projects/${pid}/documents/${properties.document_id}?${sourceParams}`}>{t("evidence.openSource")}</Link>
+                      )}
                       <span className="chip num">{t("graph.revision")}: {selected.revision.slice(0, 8)}</span>
                       <span className="chip">{selected.resolution}</span>
                     </div>
@@ -349,9 +420,9 @@ function layout(nodes: GraphEntity[]): Map<string, { x: number; y: number; root:
   const others = nodes.slice(1);
   others.forEach((node, index) => {
     const angle = (Math.PI * 2 * index) / Math.max(others.length, 1) - Math.PI / 2;
-    const radius = index < 6 ? 150 : 220;
+    const radius = 185;
     positions.set(node.id, {
-      x: WIDTH / 2 + Math.cos(angle) * radius,
+      x: WIDTH / 2 + Math.cos(angle) * 290,
       y: HEIGHT / 2 + Math.sin(angle) * radius,
       root: false,
     });

@@ -65,6 +65,7 @@ pub struct GraphEdgeRow {
 
 #[derive(Debug, Clone, Default)]
 pub struct GraphSubgraph {
+    pub has_more: bool,
     pub nodes: Vec<GraphEntityRow>,
     pub edges: Vec<GraphEdgeRow>,
 }
@@ -611,22 +612,23 @@ impl Store {
                 WHERE r.project_id = $1 AND r.valid_to IS NULL AND w.depth < $3
                   AND NOT (CASE WHEN r.src_id = w.entity_id THEN r.dst_id ELSE r.src_id END) = ANY(w.path)
              )
-             SELECT DISTINCT ON (e.id)
-                    e.id, e.entity_type, e.natural_key, e.name, e.qualified_name, e.revision, e.resolution,
-                    e.properties, e.projection_seq, min(w.depth) OVER (PARTITION BY e.id) AS depth
-               FROM walk w
+             SELECT e.id, e.entity_type, e.natural_key, e.name, e.qualified_name, e.revision, e.resolution,
+                    e.properties, e.projection_seq, w.depth
+               FROM (SELECT entity_id, min(depth) AS depth FROM walk GROUP BY entity_id) w
                JOIN graph_meta.kb_entity e
                  ON e.id = w.entity_id AND e.project_id = $1 AND e.deleted_at IS NULL
-              ORDER BY e.id, depth
+               LEFT JOIN corpus.doc_node n ON n.id = e.id AND n.revision_id::text = e.revision
+              ORDER BY w.depth, n.ordinal NULLS LAST, e.name, e.id
               LIMIT $4",
         )
         .bind(project_id)
         .bind(root)
         .bind(depth)
-        .bind(limit)
+        .bind(limit.saturating_add(1))
         .fetch_all(&mut **tx)
         .await?;
-        let nodes: Vec<GraphEntityRow> = rows.iter().map(entity_row).collect();
+        let has_more = rows.len() > limit as usize;
+        let nodes: Vec<GraphEntityRow> = rows.iter().take(limit as usize).map(entity_row).collect();
         let ids: Vec<Uuid> = nodes.iter().map(|node| node.id).collect();
         let edges = if ids.is_empty() {
             Vec::new()
@@ -655,7 +657,11 @@ impl Store {
                 })
                 .collect()
         };
-        Ok(GraphSubgraph { nodes, edges })
+        Ok(GraphSubgraph {
+            nodes,
+            edges,
+            has_more,
+        })
     }
 
     pub async fn graph_path(
@@ -1018,7 +1024,7 @@ impl Store {
                 AND ((status='BUILDING' AND $2='VERIFYING')
                   OR (status='VERIFYING' AND $2='READY')
                   OR (status='READY' AND $2='SWITCHED')
-                  OR (status IN ('BUILDING','VERIFYING','READY') AND $2='FAILED'))",
+                  OR (status IN ('BUILDING','VERIFYING','READY') AND $2 IN ('FAILED','ABORTED')))",
         )
         .bind(build_id)
         .bind(status)
@@ -1435,6 +1441,23 @@ impl Store {
     }
 
     /// DRAFT を公開する。他の PUBLISHED は DEPRECATED に落とす。
+    pub async fn rename_ontology_draft(
+        &self,
+        tx: &mut Tx<'_>,
+        id: Uuid,
+        label: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE graph_meta.ontology_version SET version=$2
+            WHERE id=$1 AND project_id=core.current_project() AND status='DRAFT' RETURNING id",
+        )
+        .bind(id)
+        .bind(label)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
     pub async fn promote_ontology_draft(
         &self,
         tx: &mut Tx<'_>,

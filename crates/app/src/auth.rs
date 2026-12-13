@@ -154,9 +154,16 @@ impl App {
     }
 
     /// 自分の有効なセッション一覧。
-    pub async fn list_sessions(&self, user: UserId) -> Result<Vec<store::SessionRow>, AuthError> {
+    pub async fn list_sessions(
+        &self,
+        user: UserId,
+        idle_seconds: Option<i64>,
+    ) -> Result<Vec<store::SessionRow>, AuthError> {
         let mut tx = self.store().begin_as(user, None).await?;
-        let rows = self.store().list_sessions(&mut tx, user).await?;
+        let rows = self
+            .store()
+            .list_sessions(&mut tx, user, idle_seconds)
+            .await?;
         store::commit(tx).await?;
         Ok(rows)
     }
@@ -177,11 +184,16 @@ impl App {
     }
 
     /// 現在のセッション以外を失効させる。
-    pub async fn revoke_other_sessions(&self, user: UserId, keep: Uuid) -> Result<u64, AuthError> {
+    pub async fn revoke_other_sessions(
+        &self,
+        user: UserId,
+        keep: Uuid,
+        idle_seconds: Option<i64>,
+    ) -> Result<u64, AuthError> {
         let mut tx = self.store().begin_as(user, None).await?;
         let revoked = self
             .store()
-            .revoke_other_sessions(&mut tx, user, keep)
+            .revoke_other_sessions(&mut tx, user, keep, idle_seconds)
             .await?;
         store::commit(tx).await?;
         Ok(revoked)
@@ -253,7 +265,9 @@ impl App {
         let row = self.store().find_user_by_id(&mut tx, user).await?;
         let authenticated = match row {
             Some(u) if u.is_active => {
-                self.store().touch_session(&mut tx, session).await?;
+                self.store()
+                    .touch_session(&mut tx, session, idle_seconds)
+                    .await?;
                 Some(Authenticated {
                     user_id: u.id,
                     display_name: u.display_name,
@@ -398,6 +412,17 @@ impl App {
             )
             .await?;
         store::commit(tx).await?;
+        Ok(())
+    }
+
+    /// 手動モードに切り替える場合、同期で付与した既存権限を黙って持ち越さない。
+    pub async fn check_manual_memberships(&self, user: UserId) -> Result<(), AuthError> {
+        let mut tx = self.store().begin_as(user, None).await?;
+        let rows = self.store().memberships_for(&mut tx, user).await?;
+        store::commit(tx).await?;
+        if rows.is_empty() || rows.iter().any(|m| m.role_source != "MANUAL") {
+            return Err(AuthError::DirectoryScope);
+        }
         Ok(())
     }
 

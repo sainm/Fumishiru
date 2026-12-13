@@ -14,6 +14,24 @@ use crate::error::AppError;
 use crate::App;
 
 impl App {
+    // Called only inside the project advisory lock. The token includes the
+    // draft's identity, so discarding/recreating identical content is a conflict.
+    async fn check_draft_tag(
+        &self,
+        tx: &mut store::Tx<'_>,
+        expected: &str,
+    ) -> Result<(), AppError> {
+        let conflict = AppError::Conflict(ErrorCode::ConflictRevisionSuperseded);
+        let Some((id, _, _)) = self.store().ontology_draft(tx).await? else {
+            return Err(conflict);
+        };
+        let (entities, relations) = self.store().ontology_types(tx, id).await?;
+        if draft_tag(id, &entities, &relations) != expected {
+            return Err(conflict);
+        }
+        Ok(())
+    }
+
     pub async fn graph_ontology(
         &self,
         auth: &Authenticated,
@@ -32,6 +50,7 @@ impl App {
         let relation_types: Vec<OntologyRelationType> = serde_json::from_value(row.relation_types)
             .map_err(|e| AppError::Validation(e.to_string()))?;
         Ok(OntologyResponse {
+            draft_etag: None,
             id: None,
             based_on: None,
             version: row.version,
@@ -120,6 +139,8 @@ impl App {
             .await?;
         store::commit(tx).await?;
         Ok(GraphSubgraphResponse {
+            root_id: root,
+            has_more: graph.has_more,
             nodes: graph.nodes.into_iter().map(entity).collect(),
             edges: graph.edges.into_iter().map(edge).collect(),
         })
@@ -257,6 +278,13 @@ impl App {
                 )));
             }
         }
+        if let (Some(base), Some((_, _, original))) =
+            (base_version_id, self.store().ontology_draft(&mut tx).await?)
+        {
+            if Some(base) != original {
+                return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
+            }
+        }
         let version = format!(
             "draft-{}-{}",
             Utc::now().format("%Y%m%d%H%M%S"),
@@ -275,6 +303,7 @@ impl App {
         let (entity_types, relation_types) = self.store().ontology_types(&mut tx, id).await?;
         store::commit(tx).await?;
         Ok(contracts::OntologyResponse {
+            draft_etag: Some(draft_tag(id, &entity_types, &relation_types)),
             id: Some(id),
             based_on,
             version: label,
@@ -318,12 +347,14 @@ impl App {
     ) -> Result<contracts::OntologyResponse, AppError> {
         self.require_graph_read(auth, project).await?;
         let mut tx = self.store().begin_scoped(project).await?;
+        self.store().lock_ontology(&mut tx).await?;
         let Some((id, label, based_on)) = self.store().ontology_draft(&mut tx).await? else {
             return Err(AppError::NotFound(ErrorCode::NotFound));
         };
         let (entity_types, relation_types) = self.store().ontology_types(&mut tx, id).await?;
         store::commit(tx).await?;
         Ok(contracts::OntologyResponse {
+            draft_etag: Some(draft_tag(id, &entity_types, &relation_types)),
             id: Some(id),
             based_on,
             version: label,
@@ -341,10 +372,12 @@ impl App {
         &self,
         auth: &Authenticated,
         project: ProjectId,
+        expected: &str,
     ) -> Result<(), AppError> {
         self.require_ontology_write(auth, project).await?;
         let mut tx = self.store().begin_scoped(project).await?;
         self.store().lock_ontology(&mut tx).await?;
+        self.check_draft_tag(&mut tx, expected).await?;
         let removed = self.store().discard_ontology_draft(&mut tx).await?;
         store::commit(tx).await?;
         if !removed {
@@ -359,6 +392,7 @@ impl App {
         auth: &Authenticated,
         project: ProjectId,
         entity_type: contracts::OntologyEntityType,
+        expected: &str,
     ) -> Result<contracts::OntologyResponse, AppError> {
         self.require_ontology_write(auth, project).await?;
         if matches!(
@@ -371,6 +405,7 @@ impl App {
         }
         let mut tx = self.store().begin_scoped(project).await?;
         self.store().lock_ontology(&mut tx).await?;
+        self.check_draft_tag(&mut tx, expected).await?;
         let Some((version_id, _label, _based_on)) = self.store().ontology_draft(&mut tx).await?
         else {
             return Err(AppError::Validation(
@@ -400,6 +435,7 @@ impl App {
         store::commit(tx).await?;
         let _ = relations;
         Ok(contracts::OntologyResponse {
+            draft_etag: Some(draft_tag(version_id, &entity_json, &relation_json)),
             id: Some(version_id),
             based_on: _based_on,
             version: _label,
@@ -418,6 +454,7 @@ impl App {
         auth: &Authenticated,
         project: ProjectId,
         name: &str,
+        expected: &str,
     ) -> Result<contracts::OntologyResponse, AppError> {
         self.require_ontology_write(auth, project).await?;
         if matches!(name, "Document" | "Sheet" | "Section" | "Region" | "Table") {
@@ -427,6 +464,7 @@ impl App {
         }
         let mut tx = self.store().begin_scoped(project).await?;
         self.store().lock_ontology(&mut tx).await?;
+        self.check_draft_tag(&mut tx, expected).await?;
         let Some((version_id, label, _based_on)) = self.store().ontology_draft(&mut tx).await?
         else {
             return Err(AppError::Validation(
@@ -472,6 +510,7 @@ impl App {
         let (entity_json, relation_json) = self.store().ontology_types(&mut tx, version_id).await?;
         store::commit(tx).await?;
         Ok(contracts::OntologyResponse {
+            draft_etag: Some(draft_tag(version_id, &entity_json, &relation_json)),
             id: Some(version_id),
             based_on: _based_on,
             version: label,
@@ -490,6 +529,7 @@ impl App {
         auth: &Authenticated,
         project: ProjectId,
         relation: contracts::OntologyRelationType,
+        expected: &str,
     ) -> Result<contracts::OntologyResponse, AppError> {
         self.require_ontology_write(auth, project).await?;
         if matches!(relation.name.as_str(), "CONTAINS" | "REFERENCES") {
@@ -499,6 +539,7 @@ impl App {
         }
         let mut tx = self.store().begin_scoped(project).await?;
         self.store().lock_ontology(&mut tx).await?;
+        self.check_draft_tag(&mut tx, expected).await?;
         let Some((version_id, label, _based_on)) = self.store().ontology_draft(&mut tx).await?
         else {
             return Err(AppError::Validation(
@@ -528,6 +569,7 @@ impl App {
         let (entity_json, relation_json) = self.store().ontology_types(&mut tx, version_id).await?;
         store::commit(tx).await?;
         Ok(contracts::OntologyResponse {
+            draft_etag: Some(draft_tag(version_id, &entity_json, &relation_json)),
             id: Some(version_id),
             based_on: _based_on,
             version: label,
@@ -546,6 +588,7 @@ impl App {
         auth: &Authenticated,
         project: ProjectId,
         name: &str,
+        expected: &str,
     ) -> Result<contracts::OntologyResponse, AppError> {
         self.require_ontology_write(auth, project).await?;
         if matches!(name, "CONTAINS" | "REFERENCES") {
@@ -555,6 +598,7 @@ impl App {
         }
         let mut tx = self.store().begin_scoped(project).await?;
         self.store().lock_ontology(&mut tx).await?;
+        self.check_draft_tag(&mut tx, expected).await?;
         let Some((version_id, label, _based_on)) = self.store().ontology_draft(&mut tx).await?
         else {
             return Err(AppError::Validation(
@@ -573,6 +617,7 @@ impl App {
         let (entity_json, relation_json) = self.store().ontology_types(&mut tx, version_id).await?;
         store::commit(tx).await?;
         Ok(contracts::OntologyResponse {
+            draft_etag: Some(draft_tag(version_id, &entity_json, &relation_json)),
             id: Some(version_id),
             based_on: _based_on,
             version: label,
@@ -606,15 +651,37 @@ impl App {
         project: ProjectId,
         version: &str,
         draft: bool,
+        expected: &str,
     ) -> Result<contracts::PublishOntologyResponse, AppError> {
         self.require_ontology_write(auth, project).await?;
         let mut tx = self.store().begin_scoped(project).await?;
         self.store().lock_ontology(&mut tx).await?;
+        if draft {
+            self.check_draft_tag(&mut tx, expected).await?;
+        }
         let current = self.store().ontology_draft(&mut tx).await?;
         let (id, label) = if draft {
             let (id, label, _) =
                 current.ok_or_else(|| AppError::Validation("編集中の版がありません".into()))?;
-            (id, label)
+            let requested = version.trim();
+            if requested.is_empty() || requested == label {
+                (id, label)
+            } else {
+                if requested.chars().count() > 40
+                    || self
+                        .store()
+                        .ontology_label_exists(&mut tx, requested)
+                        .await?
+                {
+                    return Err(AppError::Validation(
+                        "公開版名は未使用の 1〜40 文字で指定してください".into(),
+                    ));
+                }
+                self.store()
+                    .rename_ontology_draft(&mut tx, id, requested)
+                    .await?;
+                (id, requested.to_string())
+            }
         } else {
             if current.is_some() {
                 return Err(AppError::Validation(
@@ -674,6 +741,91 @@ impl App {
         if !Permission::ProviderManage.access_for(role).can_write() {
             return Err(AppError::Forbidden("provider:manage がありません".into()));
         }
+        self.run_graph_rebuild(project, None).await
+    }
+
+    pub async fn enqueue_graph_rebuild(
+        &self,
+        auth: &Authenticated,
+        project: ProjectId,
+        trace: String,
+    ) -> Result<contracts::IdempotentJob, AppError> {
+        let role = self
+            .role_in(auth.user_id, project)
+            .await?
+            .ok_or(AppError::NotFound(ErrorCode::NotFound))?;
+        if !Permission::ProviderManage.writable_by(role) {
+            return Err(AppError::Forbidden("provider:manage がありません".into()));
+        }
+        let mut tx = self.store().begin_scoped(project).await?;
+        self.store()
+            .lock_import_key(&mut tx, project.0, "graph:rebuild")
+            .await?;
+        if let Some((id, status)) = self.store().active_graph_rebuild(&mut tx).await? {
+            store::commit(tx).await?;
+            return Ok(contracts::IdempotentJob {
+                job_id: domain::JobId(id),
+                status: contracts::JobStatus::parse(&status)
+                    .unwrap_or(contracts::JobStatus::Queued),
+                created: false,
+            });
+        }
+        let job = self
+            .store()
+            .enqueue_job(
+                &mut tx,
+                &store::NewJob {
+                    project_id: project.0,
+                    kind: "GRAPH_REBUILD".into(),
+                    idempotency_key: format!("graph-rebuild:{}", Uuid::new_v4()),
+                    input: serde_json::json!({"project_id":project,"requested_by":auth.user_id}),
+                },
+            )
+            .await?;
+        self.store()
+            .append_audit(
+                &mut tx,
+                &store::AuditDraft {
+                    project_id: Some(project.0),
+                    actor_type: "USER".into(),
+                    actor_id: auth.user_id.to_string(),
+                    action: "graph.rebuild".into(),
+                    target_type: Some("job".into()),
+                    target_id: Some(job.job.id.to_string()),
+                    input_digest: None,
+                    result: "QUEUED".into(),
+                    detail: serde_json::json!({"job_id":job.job.id}),
+                    trace_id: Some(trace),
+                },
+            )
+            .await?;
+        store::commit(tx).await?;
+        Ok(contracts::IdempotentJob {
+            job_id: domain::JobId(job.job.id),
+            status: contracts::JobStatus::Queued,
+            created: job.created,
+        })
+    }
+
+    pub async fn process_graph_rebuild(&self, job: &store::JobRow) -> Result<(), AppError> {
+        let project = ProjectId(job.project_id);
+        if job.kind != "GRAPH_REBUILD" || job.input["project_id"] != serde_json::json!(project) {
+            return Err(AppError::Validation("再構築対象が不正です".into()));
+        }
+        let result = self.run_graph_rebuild(project, Some(job.claim())).await?;
+        if result.status == "ABORTED" {
+            self.finish_job(project,job.claim(),contracts::JobStatus::Cancelled,vec![],
+                serde_json::json!({"phase":"CANCELLED","build_id":result.build_id,"entities":result.entities,"relationships":result.relationships,
+                    "files_done":result.entities+result.relationships,"files_total":result.previous_entities+result.previous_relationships})).await?;
+        }
+        Ok(())
+    }
+
+    async fn run_graph_rebuild(
+        &self,
+        project: ProjectId,
+        claim: Option<crate::job::JobClaim>,
+    ) -> Result<contracts::GraphRebuildResponse, AppError> {
         let projector = neo4j_projector().ok_or_else(|| {
             AppError::CapabilityUnsupported("Neo4j projector が設定されていません".into())
         })?;
@@ -734,6 +886,12 @@ impl App {
 
             let mut after_id = Uuid::nil();
             loop {
+                if let Some(c)=claim {
+                    if self.job_cancel_requested(project,c).await?{
+                        return Ok(aborted(entity_count,relationship_count));
+                    }
+                    self.mark_job_progress(project,c,"PROJECTION",entity_count+relationship_count,pg_nodes+pg_relationships,0).await?;
+                }
                 if self.rebuild_aborted(project, build_id).await? {
                     return Ok(aborted(entity_count, relationship_count));
                 }
@@ -772,6 +930,12 @@ impl App {
 
             after_id = Uuid::nil();
             loop {
+                if let Some(c)=claim {
+                    if self.job_cancel_requested(project,c).await?{
+                        return Ok(aborted(entity_count,relationship_count));
+                    }
+                    self.mark_job_progress(project,c,"PROJECTION",entity_count+relationship_count,pg_nodes+pg_relationships,0).await?;
+                }
                 if self.rebuild_aborted(project, build_id).await? {
                     return Ok(aborted(entity_count, relationship_count));
                 }
@@ -843,6 +1007,12 @@ impl App {
             // 切替直前に公開と競合させない。取消は READY の行ロックを待ち、
             // 先に ABORTED が確定した場合には一切切り替えない。
             let mut tx = self.store().begin_scoped(project).await?;
+            // The cancellation decision, publication and terminal receipt serialize on one claim.
+            if let Some(c)=claim{
+                if self.store().lock_job_claim(&mut tx,c).await?{
+                    return Ok(aborted(entity_count,relationship_count));
+                }
+            }
             self.store()
                 .lock_index_publication(&mut tx, project.0)
                 .await?;
@@ -902,6 +1072,11 @@ impl App {
             {
                 return Err(AppError::Validation("投影状態を確定できません".into()));
             }
+            if let Some(c)=claim{
+                self.finish_claim_in(&mut tx,c,contracts::JobStatus::Succeeded,vec![],
+                    serde_json::json!({"phase":"SWITCHED","build_id":build_id,"entities":entity_count,"relationships":relationship_count,
+                       "files_done":entity_count+relationship_count,"files_total":pg_nodes+pg_relationships})).await?;
+            }
             store::commit(tx).await?;
             // 更新は通常の Outbox でのみ反映。再構築中に別経路で再生しない。
             let _ = projector.delete_label(&project_key, &old_label).await;
@@ -924,7 +1099,11 @@ impl App {
                 .update_projection_build(
                     &mut tx,
                     build_id,
-                    "FAILED",
+                    if matches!(&result,Ok(r) if r.status=="ABORTED") {
+                        "ABORTED"
+                    } else {
+                        "FAILED"
+                    },
                     entity_count,
                     relationship_count,
                     observed_drift,
@@ -1070,6 +1249,23 @@ impl App {
         }
         Ok(())
     }
+}
+
+fn draft_tag(id: Uuid, entities: &serde_json::Value, relations: &serde_json::Value) -> String {
+    let bytes = serde_json::json!([id, entities, relations]).to_string();
+    format!(r#""{}""#, engine_rag::sha256_hex(bytes.as_bytes()))
+}
+
+#[test]
+fn draft_tag_tracks_both_identity_and_complete_reviewed_content() {
+    let id = Uuid::new_v4();
+    let empty = serde_json::json!([]);
+    let changed = serde_json::json!([{"name":"Updated"}]);
+    let tag = draft_tag(id, &empty, &empty);
+    assert_eq!(tag, draft_tag(id, &empty, &empty));
+    assert_ne!(tag, draft_tag(Uuid::new_v4(), &empty, &empty));
+    assert_ne!(tag, draft_tag(id, &changed, &empty));
+    assert_ne!(tag, draft_tag(id, &empty, &changed));
 }
 
 fn graph_drift(pg: (i64, i64), neo: (i64, i64)) -> f64 {

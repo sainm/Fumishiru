@@ -60,6 +60,14 @@ impl JobStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct JobProgress {
+    #[serde(default)]
+    pub coverage: Option<serde_json::Value>,
+    #[serde(default)]
+    pub build_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub entities: Option<i64>,
+    #[serde(default)]
+    pub relationships: Option<i64>,
     pub phase: String,
     pub files_done: i64,
     pub files_total: i64,
@@ -115,4 +123,43 @@ pub struct IdempotentJob {
     pub job_id: JobId,
     pub status: JobStatus,
     pub created: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct JobHistoryEntry {
+    #[serde(flatten)]
+    pub job: JobResponse,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub document_id: Option<uuid::Uuid>,
+    pub revision_id: Option<uuid::Uuid>,
+    pub document_title: Option<String>,
+    pub can_cancel: bool,
+    pub can_retry: bool,
+    pub retry_job_id: Option<uuid::Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct JobHistory {
+    pub items: Vec<JobHistoryEntry>,
+    pub next_cursor: Option<uuid::Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ImportLine {
+    pub line: i32,
+    /// QUEUED is a registration result, not a successful parse.
+    pub status: String,
+    pub document_id: Option<uuid::Uuid>,
+    pub revision_id: Option<uuid::Uuid>,
+    pub child_job_id: Option<uuid::Uuid>,
+    pub child_status: Option<String>,
+    pub error: Option<JobErrorItem>,
+    pub retry_job_id: Option<uuid::Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ImportLines {
+    pub items: Vec<ImportLine>,
+    pub next_after: Option<i32>,
 }

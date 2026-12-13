@@ -74,6 +74,10 @@ pub struct SearchRevisionRef {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SearchResult {
+    /// 正規化した全検索語が、照合済みの根拠本文に存在する場合のみ true。
+    /// false は関連候補であり、一致件数には含めない。
+    #[serde(default)]
+    pub text_match: bool,
     pub chunk_id: ChunkId,
     pub document: SearchDocumentRef,
     pub revision: SearchRevisionRef,
@@ -236,6 +240,7 @@ pub struct TreeResponse {
 #[derive(Debug, Clone, Default, Deserialize, utoipa::ToSchema)]
 pub struct DocumentChunkQuery {
     pub revision_id: Option<RevisionId>,
+    pub node_id: Option<Uuid>,
     pub limit: Option<i64>,
     pub cursor: Option<String>,
 }

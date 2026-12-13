@@ -356,6 +356,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/jobs/{jid}/lines": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["lines"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/jobs/{jid}:cancel": {
         parameters: {
             query?: never;
@@ -366,6 +382,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["cancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/jobs/{jid}:retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["retry"];
         delete?: never;
         options?: never;
         head?: never;
@@ -704,6 +736,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{pid}/graph/rebuild-jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["rebuild_job"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{pid}/graph/rebuild/abort": {
         parameters: {
             query?: never;
@@ -794,6 +842,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["activate_index_build"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/projects/{pid}/jobs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["history"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1283,7 +1347,36 @@ export interface components {
         };
         GraphSubgraphResponse: {
             edges: components["schemas"]["GraphEdge"][];
+            has_more: boolean;
             nodes: components["schemas"]["GraphEntity"][];
+            /** Format: uuid */
+            root_id: string;
+        };
+        IdempotentJob: {
+            created: boolean;
+            job_id: components["schemas"]["JobId"];
+            status: components["schemas"]["JobStatus"];
+        };
+        ImportLine: {
+            /** Format: uuid */
+            child_job_id?: string | null;
+            child_status?: string | null;
+            /** Format: uuid */
+            document_id?: string | null;
+            error?: null | components["schemas"]["JobErrorItem"];
+            /** Format: int32 */
+            line: number;
+            /** Format: uuid */
+            retry_job_id?: string | null;
+            /** Format: uuid */
+            revision_id?: string | null;
+            /** @description QUEUED is a registration result, not a successful parse. */
+            status: string;
+        };
+        ImportLines: {
+            items: components["schemas"]["ImportLine"][];
+            /** Format: int32 */
+            next_after?: number | null;
         };
         IndexBuildListResponse: {
             items: components["schemas"]["IndexBuildSummary"][];
@@ -1315,6 +1408,26 @@ export interface components {
             message: string;
             path?: string | null;
         };
+        JobHistory: {
+            items: components["schemas"]["JobHistoryEntry"][];
+            /** Format: uuid */
+            next_cursor?: string | null;
+        };
+        JobHistoryEntry: components["schemas"]["JobResponse"] & {
+            can_cancel: boolean;
+            can_retry: boolean;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            document_id?: string | null;
+            document_title?: string | null;
+            /** Format: date-time */
+            finished_at?: string | null;
+            /** Format: uuid */
+            retry_job_id?: string | null;
+            /** Format: uuid */
+            revision_id?: string | null;
+        };
         /**
          * Format: uuid
          * @description 非同期ジョブ。
@@ -1324,12 +1437,17 @@ export interface components {
             events: string;
         };
         JobProgress: {
+            /** Format: uuid */
+            build_id?: string | null;
             /** Format: int64 */
             cells_done: number;
             /** Format: int64 */
             cells_total: number;
             /** Format: int64 */
             chunks_done: number;
+            coverage?: unknown;
+            /** Format: int64 */
+            entities?: number | null;
             /** Format: int64 */
             files_done: number;
             /** Format: int64 */
@@ -1337,6 +1455,8 @@ export interface components {
             /** Format: int64 */
             files_total: number;
             phase: string;
+            /** Format: int64 */
+            relationships?: number | null;
             /** Format: int64 */
             skipped_duplicate?: number;
         };
@@ -1381,6 +1501,7 @@ export interface components {
             is_active: boolean;
             login_id: string;
             role: components["schemas"]["Role"];
+            role_source: string;
             user_id: components["schemas"]["UserId"];
         };
         /** @description 所属 1 件。`/me` の応答に含める。 */
@@ -1419,6 +1540,8 @@ export interface components {
              * @description この草稿を複製した元の版。初版や公開版では未設定。
              */
             based_on?: string | null;
+            /** @description 編集中は新しい応答ごとにこの値を保持し、更新・公開・破棄の If-Match にそのまま送る。 */
+            draft_etag?: string | null;
             entity_types: components["schemas"]["OntologyEntityType"][];
             /**
              * Format: uuid
@@ -1489,7 +1612,7 @@ export interface components {
              *     既定は従来どおり「現在の公開版を複製して新しい版を作る」。
              */
             draft?: boolean;
-            /** @description 新しく公開する版の名前。`draft=true` のときは無視される。 */
+            /** @description 新しく公開する版の名前。草稿では空欄時に草稿名を使う。 */
             version: string;
         };
         PublishOntologyResponse: {
@@ -1517,9 +1640,11 @@ export interface components {
         };
         RegisterDocumentResponse: {
             document: components["schemas"]["DocumentDetail"];
+            job_id?: null | components["schemas"]["JobId"];
             next: components["schemas"]["NextLinks"];
         };
         RegisterRevisionResponse: {
+            job_id?: null | components["schemas"]["JobId"];
             next: components["schemas"]["NextLinks"];
             revision: components["schemas"]["RevisionSummary"];
         };
@@ -1546,7 +1671,7 @@ export interface components {
             updated: number;
         };
         RetrievalRequest: {
-            /** @description 現状は `filters.business_domain` に写す（業務機能の実体は未実装）。 */
+            /** @description 業務領域の互換指定（最大 1 件）。filters.business_domain と矛盾すると 400。 */
             business_function_ids?: string[];
             context?: components["schemas"]["ContextOptions"];
             document_ids?: components["schemas"]["DocumentId"][];
@@ -1635,6 +1760,11 @@ export interface components {
              * @description 融合後のスコア（順序付けに使った値）。
              */
             score: number;
+            /**
+             * @description 正規化した全検索語が、照合済みの根拠本文に存在する場合のみ true。
+             *     false は関連候補であり、一致件数には含めない。
+             */
+            text_match?: boolean;
             via?: null | components["schemas"]["RelationPath"];
         };
         /**
@@ -1720,6 +1850,11 @@ export interface components {
             /** Format: double */
             score: number;
             sources: string[];
+            /**
+             * @description 正規化した全検索語が、照合済みの根拠本文に存在する場合のみ true。
+             *     false は関連候補であり、一致件数には含めない。
+             */
+            text_match?: boolean;
         };
         SearchRevisionRef: {
             id: components["schemas"]["RevisionId"];
@@ -1874,6 +2009,14 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
         };
     };
@@ -2210,6 +2353,8 @@ export interface operations {
             query?: {
                 /** @description Revision ID */
                 revision_id?: string;
+                /** @description Document-tree node and its descendants within this revision */
+                node_id?: string;
                 /** @description Page size */
                 limit?: number;
                 /** @description Opaque cursor */
@@ -2536,6 +2681,38 @@ export interface operations {
             };
         };
     };
+    lines: {
+        parameters: {
+            query?: {
+                limit?: number;
+                after?: number;
+            };
+            header?: never;
+            path: {
+                jid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportLines"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
     cancel: {
         parameters: {
             query?: never;
@@ -2549,6 +2726,43 @@ export interface operations {
         requestBody?: never;
         responses: {
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobResponse"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    retry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                jid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2644,7 +2858,10 @@ export interface operations {
     };
     register: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Queue parsing in the registration transaction */
+                parse?: boolean;
+            };
             header?: never;
             path: {
                 /** @description Project ID */
@@ -2686,7 +2903,10 @@ export interface operations {
     };
     register_revision: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Queue parsing in the registration transaction */
+                parse?: boolean;
+            };
             header?: never;
             path: {
                 /** @description Project ID */
@@ -3021,7 +3241,10 @@ export interface operations {
     discard_ontology_draft: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description draft_etag（草稿の操作時は必須） */
+                "If-Match": string;
+            };
             path: {
                 /** @description Project ID */
                 pid: string;
@@ -3038,6 +3261,14 @@ export interface operations {
                 content?: never;
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3092,7 +3323,10 @@ export interface operations {
     upsert_entity_type: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description draft_etag（草稿の操作時は必須） */
+                "If-Match": string;
+            };
             path: {
                 /** @description Project ID */
                 pid: string;
@@ -3121,12 +3355,23 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     delete_entity_type: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description draft_etag（草稿の操作時は必須） */
+                "If-Match": string;
+            };
             path: {
                 /** @description Project ID */
                 pid: string;
@@ -3161,12 +3406,23 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     publish_ontology: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description draft_etag（草稿の操作時は必須） */
+                "If-Match"?: string | null;
+            };
             path: {
                 /** @description Project ID */
                 pid: string;
@@ -3195,12 +3451,23 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     upsert_relation_type: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description draft_etag（草稿の操作時は必須） */
+                "If-Match": string;
+            };
             path: {
                 /** @description Project ID */
                 pid: string;
@@ -3229,12 +3496,23 @@ export interface operations {
                     "application/json": components["schemas"]["Problem"];
                 };
             };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
         };
     };
     delete_relation_type: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description draft_etag（草稿の操作時は必須） */
+                "If-Match": string;
+            };
             path: {
                 /** @description Project ID */
                 pid: string;
@@ -3254,6 +3532,14 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3340,6 +3626,36 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GraphRebuildResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    rebuild_job: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                pid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdempotentJob"];
                 };
             };
             403: {
@@ -3565,6 +3881,38 @@ export interface operations {
                 };
             };
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    history: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                pid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobHistory"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

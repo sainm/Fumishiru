@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
+import { useLocation } from "react-router-dom";
 import { useT, type MessageKey } from "../i18n";
 import { authConfig, login } from "../lib/api";
 import type { AuthConfigResponse, Me } from "../lib/types";
@@ -15,6 +15,8 @@ function ssoErrorKey(reason: string): MessageKey {
       return "login.ssoErrors.providerError";
     case "exchange_failed":
       return "login.ssoErrors.exchangeFailed";
+    case "role_configuration":
+      return "ux.noMembership";
     case "not_linked":
       return "login.ssoErrors.notLinked";
     case "unavailable":
@@ -24,10 +26,16 @@ function ssoErrorKey(reason: string): MessageKey {
   }
 }
 
+export function useReturnTo(): string {
+  const target = useLocation().state?.returnTo;
+  return typeof target === "string" && /^\/(?:projects\/|users(?:\?|$)|security(?:\?|$))/.test(target)
+    && !/[\\\r\n]/.test(target) ? target : "/";
+}
+
 export function LoginPage({ onLogin }: { onLogin: (me: Me) => void }) {
   const { t, lang, setLang } = useT();
-  const navigate = useNavigate();
-  const [loginId, setLoginId] = useState("alice");
+  const returnTo = useReturnTo();
+  const [loginId, setLoginId] = useState("");
   const [password, setPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -55,7 +63,6 @@ export function LoginPage({ onLogin }: { onLogin: (me: Me) => void }) {
     try {
       const response = await login(loginId, password);
       onLogin(response);
-      navigate("/", { replace: true });
     } catch (cause) {
       setError(cause);
     } finally {
@@ -99,7 +106,7 @@ export function LoginPage({ onLogin }: { onLogin: (me: Me) => void }) {
             <>
               <a
                 className="btn"
-                href={`${oidc.start_url}?return_to=${encodeURIComponent("/")}`}
+                href={`${oidc.start_url}?return_to=${encodeURIComponent(returnTo)}`}
               >
                 {t("login.sso", { provider: oidc.provider_label })}
               </a>
@@ -113,7 +120,7 @@ export function LoginPage({ onLogin }: { onLogin: (me: Me) => void }) {
             <input
               id="login-id"
               className="input"
-              autoComplete="username"
+              autoComplete="username" required
               value={loginId}
               onChange={(event) => setLoginId(event.target.value)}
             />
@@ -126,7 +133,7 @@ export function LoginPage({ onLogin }: { onLogin: (me: Me) => void }) {
               id="password"
               className="input"
               type="password"
-              autoComplete="current-password"
+              autoComplete="current-password" required
               value={password}
               onChange={(event) => setPassword(event.target.value)}
             />
@@ -135,7 +142,6 @@ export function LoginPage({ onLogin }: { onLogin: (me: Me) => void }) {
           <button className="btn btn-primary" type="submit" disabled={submitting}>
             {submitting ? t("login.submitting") : t("login.submit")}
           </button>
-          <p className="faint auth-hint">{t("login.hint")}</p>
         </div>
       </form>
     </div>

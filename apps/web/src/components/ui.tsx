@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
 import { useT, type MessageKey } from "../i18n";
+import { CoverageNote } from "./Coverage";
 import { ApiError } from "../lib/api";
 import type { JobResponse } from "../lib/types";
 
@@ -86,7 +87,7 @@ export function JobStrip({ job }: { job: JobResponse }) {
       : (PHASE_KEY[job.progress.phase] ?? "status.RUNNING");
   const phase = t(phaseKey);
   return (
-    <div className="job-strip">
+    <div className="job-strip" role="status" aria-live="polite">
       <StatusBadge status={job.status} />
       <span className="muted">
         {t("documents.jobPhase")}: {phase}
@@ -97,12 +98,14 @@ export function JobStrip({ job }: { job: JobResponse }) {
       <span className="num faint">
         {job.progress.chunks_done} {t("documents.colChunks")}
       </span>
-      <div className="progress job-progress" aria-label={`${percent}%`}>
+      <div className="progress job-progress" role="progressbar" aria-label={t("documents.jobPhase")}
+        aria-valuenow={job.progress.files_total > 0 ? percent : undefined}>
         <span style={{ width: `${percent}%` }} />
       </div>
+      <CoverageNote job={job} />
       {job.errors.length > 0 ? (
         <span className="badge badge-danger">
-          {t("documents.jobFailed")}: {job.errors[0].code}
+          {t("documents.jobFailed")}: {job.errors[0].message || job.errors[0].code}
         </span>
       ) : null}
     </div>

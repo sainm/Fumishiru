@@ -20,10 +20,11 @@ const CHECKS = [
   { name: "phase3", needs: "" },
   { name: "phase3-ops", needs: "終了状態のグラフ再構築（BUILDING のままだと出ない）" },
   { name: "knowledge", needs: "Chromium / CHROME_BIN" },
+  { name: "ux", needs: "Chromium / CHROME_BIN" },
   { name: "import", needs: "Chromium / CHROME_BIN" },
   { name: "phase8", needs: "ローカル IdP 設定済み" },
   { name: "cancel", needs: "DOC_TITLE（対象文書のタイトル）", env: ["DOC_TITLE"] },
-  { name: "ontology", needs: "" },
+  { name: "ontology", needs: "使い捨て API と Owner", env: ["FUMISHIRU_DISPOSABLE_ONTOLOGY", "SEED_PASSWORD"] },
 ];
 
 function lastLine(text) {

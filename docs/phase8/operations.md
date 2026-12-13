@@ -51,6 +51,10 @@ PG18 の既存データを PG16 のサーバーで直接起動しない。
 `pg_export_snapshot()` でダンプと同じ時点から取得する。原本の tar は同時点の全版の
 object_key / サイズ / SHA-256 と照合する。更新と競合して欠落・不一致がある場合は、
 書き込みを止めて再実行する。途中世代は公開しない。旧形式は自動保持整理から除外する。
+未完了の一括取込は、同じ DB スナップショットが参照する確定済み一覧 JSON と
+登録前の原本もすべてアーカイブから読み直し、プロジェクト・ダイジェストを検証する。
+`bulk input not frozen` は受付処理中のため、入力の固定が終わるまで待ち、再取得する。
+バックアップ失敗時は前回の正常世代を保全する。旧方式の再開できないジョブは移行手順に従う。
 SHA-256 は破損検知用であり、manifest の真正性を保証しない。信頼できる保管先を使用する。
 
 031 以降の旧版は、作成済みの表だけを版別に照合する。例: 033 には検索実行表と
@@ -110,7 +114,11 @@ RESTORE_ADOPT_LEGACY_THROUGH=033 ./scripts/restore-drill.sh "$BACKUP_ROOT/202612
    RLS、文書帰属、FTS、根拠との結合を確認後、訓練先だけに一時 OWNER を作成する。
 4. ログイン後、全有効プロジェクトごとに graph/rebuild の切替完了、ノード・関係の件数と
    drift 0 を確認する。失敗時は直ちに停止する。既存の投影を削除する操作はない。
-5. 既定では作成物を終了時に破棄する。調査時の `KEEP=1` は API 以外のコンテナ、展開済み
+5. 隔離コピーの既存ジョブを一時保留にし、専用プロジェクトだけに worker の動作確認用の
+   文書を追加する。復元した現行・旧版の原本を状態別に各 1 件（存在時）API 経由で照合する。
+   新規の日本語 DOCX を改版し、両版の検索・引用段落・原本一致を確認する。全原本の照合は
+   手順 3 の検査であり、ここで文書全件を再解析するわけではない。
+6. 既定では作成物を終了時に破棄する。調査時の `KEEP=1` は API 以外のコンテナ、展開済み
    平文データとネットワークを残すため、表示された識別子を記録し調査後に必ず片付ける。
    成功時の `data/phase8/restore-drill.json` には DB 起動から検証までの秒数を記録する。
    旧方式の 5.20 秒は現行の復旧目標値ではない。準備・復号を含む総時間は別途測定する。
@@ -167,12 +175,15 @@ python3 -m tarfile --filter data -e "$RESTORE_STAGE/originals.tar.gz" "$RESTORE_
 専用の非 root 環境で PostgreSQL 16 のサーバー・クライアント、pgvector、pg_trgm、Python、
 OpenSSL を用意する。バックアップ検査は 033/036/現行の暗号化取得・転送先の模擬照合・
 復元・移行、旧版と現行版の原本、欠損、改変、旧データ保全を確認する。実 Azure 転送とは別の検証。
+CI の deployment ではテスト専用 036 と現行版の暗号化世代を生成し、Docker 上の
+隔離復旧を両方行う。main への push、PR、または手動実行が対象。実ストレージへの到達性や
+本番のデータ量は証明しない。復旧用の API イメージには worker も必要。
 PITR は専用クラスタでの DB 検査であり、文書ストレージ込みの復旧時間ではない。
 
 ```sh
 python3 scripts/test_backup_integrity.py -v
 ./scripts/pitr-drill.sh
-# Docker 対応環境では 036 世代からの Neo4j・API 連携も実施
+# Docker 対応環境では 036 と現行の両世代で Neo4j・API 連携も実施
 FUMISHIRU_DOCKER_DRILL=1 python3 scripts/test_backup_integrity.py -v
 ```
 
@@ -186,10 +197,13 @@ OIDC_CLIENT_ID=fumishiru
 OIDC_CLIENT_SECRET=...
 OIDC_REDIRECT_URI=https://fumishiru.example.com/api/v1/auth/oidc/callback
 OIDC_PROVIDER_LABEL=SSO
+OIDC_ROLE_MODE=directory
 ```
 
 - `OIDC_*` を 1 つも設定しなければパスワードログインのみ。
 - 一部だけ設定すると API は起動に失敗する（無効のまま動く事故を防ぐ）。
+- **権限の設定元を決める**：既定の `directory` は有効なプロジェクト 1 件でのみ、既存の同期所属をグループにより再評価する。ログイン自体は新規所属を作らない。SCIM の明示的なグループ割当と手動付与を区別する。
+- **複数プロジェクトで手動付与する場合**：所属を棚卸しし、手動管理する既存の所属と Owner を確認する。グループ同期を停止し、`OIDC_ROLE_MODE=manual` を設定して API を再起動する。紐付け済みで有効な所属が 1 件以上あり、すべて MANUAL の場合に限りログイン可能。OIDC の groups で付与しない。未所属・混在時は `role_configuration` を確認し、管理者が所属を見直す。同期失敗から手動モードへの自動切替はない。この変数は OIDC ログインの設定であり、別途有効にした SCIM のアカウント停止は引き続き全体に適用される。
 - 未知の `sub` は自動登録しない。紐付けは管理 SQL:
 
 ```sql
@@ -204,7 +218,7 @@ VALUES ('<user uuid>', '<OIDC_ISSUER>', '<IdP の sub>', 'user@example.com');
 
 ## 4. セッション失効
 
-- 通常のログアウト: `POST /api/v1/auth/logout` が現在のセッションを失効させる。
+- 通常のログアウト: `POST /api/v1/auth/logout` は DB で失効を確認後、Cookie を破棄して 204。Cookie なし・期限切れも 204。DB の失効未確認は 503（AUTH_LOGOUT_UNAVAILABLE）。通信障害も含め、完了を確認するまで端末を離れず再試行する。
 - 全員ログアウト（Cookie 盗難・退職・IdP 侵害時）:
 
 ```sql
@@ -214,6 +228,7 @@ UPDATE core.session SET revoked_at = now() WHERE revoked_at IS NULL;
 - 署名鍵のローテーション（`SESSION_SECRET` 変更）はさらに強力で、全 Cookie が無効になる。
   12 時間の期限より先に効かせたいときに使う。
 - セッションの期限は 12 時間（絶対）。`SESSION_IDLE_MINUTES` でアイドル期限を追加できる。
+  0 または未設定で無効、1〜720 分で有効。それ以外は起動時にエラー。アイドル期限ありの場合、通常要求ごとに最終操作時刻を更新する（SSE の受信のみでは延長しない）。一覧の期限はアイドル期限と絶対期限の早い方であり、既に期限切れの端末は表示・他端末失効件数から除外する。
   worker が期限切れ・失効済みを 7 日後に削除する。
 - 利用者は `/security` で自分のセッションを一覧・個別失効・他端末一括失効できる。
 - IdP 主導ログアウトは `POST /api/v1/auth/oidc/backchannel-logout`（logout token）。
@@ -312,6 +327,10 @@ DB に残る未確認の履歴も送信対象となる。配信確認がある D
 }
 ```
 
+**一覧の契約**：Users は `userName eq "名前"`、Groups は `displayName eq "名前"` をサポートする。値は JSON 文字列、照合は DB の lower による。未対応の条件は 400（invalidFilter）。`startIndex` は 1 起点、`count` は既定・上限 200、0 は総数のみ。表示名またはログイン ID、次に ID 順で、1 要求内では総数・ページ・所属を同一スナップショットで返す。複数要求間の更新を固定するものではない。
+
+**監査**：`scim.user.created/updated`、`scim.group.created/updated/deleted` と、実際に権限が変わった場合の `scim.member.role_changed` / `oidc.member.role_changed` は変更と同じトランザクションで確定する。対象 ID・実行元・trace_id、変更の種別に応じて有効状態・権限の前後や人数を記録し、メールアドレス・トークン・リクエスト本文は含めない。権限元はメンバー一覧で確認し、手動変更後はディレクトリの上書き対象外となる。失敗時は trace_id で API ログと照合する。全 SCIM 失敗の監査台帳ではない。
+
 **044 への更新**：ディレクトリ同期を停止し、`044_directory_guard.sql` 適用後に
 新 API へ切り替える。Users / Groups とも旧 ETag は引き継がない。GET で最新版を
 読み直し、更新・削除には `If-Match`、Bulk の各操作には `version` を渡す。
@@ -338,7 +357,7 @@ PAT は空の `scopes` のみ従来のユーザー権限で利用できる。限
 グループ更新と削除時は、残る SCIM 所属からロールを同一トランザクションで
 再計算する。最後のグループが消えても、SCIM 由来の一般メンバーは VIEWER
 に戻る（閲覧権限は残る。完全停止にはアカウントの無効化が必要）。
-ログイン時は OIDC の `groups` と明示的な SCIM 所属を合わせて再評価し、
+`directory` モードでのログイン時は OIDC の `groups` と明示的な SCIM 所属を合わせて再評価し、
 同期に失敗した場合はセッションを発行しない。OIDC のみに由来する権限は
 次回ログインで再評価する。自動同期は手動付与と既存 OWNER を上書きしない。
 OWNER の異動は事前に別の有効な OWNER を確保してから明示的に行う。
@@ -347,6 +366,11 @@ OWNER の異動は事前に別の有効な OWNER を確保してから明示的�
 降格する操作は拒否する。変更と同時に `project.member.role_changed` として
 実行者・対象・変更前後のロール・trace_id を記録する。IdP 側でのアカウント
 無効化はこの手動変更の保護と別のため、緊急用の管理者を確保しておく。
+
+### IAM の再確認（検証専用）
+
+- `cargo build -p api --bin fumishiru-api` の後、PG16（vector・pg_trgm を導入済み）の bin を PATH に追加し、一般ユーザーで `python3 scripts/check-iam-local.py` を実行する。別のビルド先は `IAM_API_BIN` に指定する。OpenSSL が必要。既存 DB ではなく都度作成する一時クラスタとローカル模擬 IdP で、201 件のページング、ロール監査、手動 2 プロジェクト、ログアウトを検証する。実際の企業 IdP 接続試験は別途行う。
+- Web 起動後に `apps/web` で `WEB_BASE=http://127.0.0.1:15173 CHROME_BIN=/path/to/chrome node scripts/ui-check-iam.mjs` を実行する。API はブラウザー内で置き換え、一覧の再試行、手動変更の事前確認と取消、他端末の失効を確認する。
 
 ### PITR
 
@@ -403,6 +427,11 @@ worker が起動時 + 24 時間ごとに `core.maintain_audit_partitions(retenti
 
 ## 9. ジョブの異常終了と回収
 
+開発用 Compose の診断は `./scripts/doctor.sh`（Neo4j 投影時は `--graph`）。
+worker のヘルスチェックは 10 秒間隔で scheduler の接続と権限を確認する。個々のジョブの
+完了保証ではないため、失敗件数・待ち時間も確認する。Neo4j の日次ドリフト点検は別タスクで
+1 プロジェクトずつ実行し、1 件 15 秒で打ち切る。点検失敗だけでは取込を止めない。
+
 worker が落ちると `core.job` の行は `RUNNING` のまま残る。worker は起動直後と
 毎ティックの先頭で心拍切れを回収するので、通常は**手で触らない**。
 
@@ -430,7 +459,7 @@ SELECT id, kind, attempt, max_attempts, heartbeat_at
 | `QUEUED` に戻す | `progress` / `status=QUEUED`, `phase=RECOVERED`, `reason=stalled_heartbeat` |
 | `FAILED` で止める | `error` / `status=FAILED`, `code=WORKER_HEARTBEAT_LOST`, `attempt` / `max_attempts` |
 
-回収の対象は `DOCUMENT_PARSE`、`BULK_IMPORT`、`INDEX_BUILD` に限定する。旧機能のジョブは再取得・再キューしない。
+回収の対象は `DOCUMENT_PARSE`、`BULK_IMPORT`、`INDEX_BUILD`、`GRAPH_REBUILD` に限定する。旧機能のジョブは再取得・再キューしない。
 隔離した評価用 DB でのみ `PGDATABASE=<db> python3 scripts/job-recovery-eval.py` を実行する。空入力の解析ジョブは再取得後に失敗するため、回収の成否は試行回数とイベントで判定する。実データを使った手動での状態変更はしない。
 一括取込の再開点と旧受付の移行は [運用手順](../operations/bulk-import-ja.md) を参照する。
 

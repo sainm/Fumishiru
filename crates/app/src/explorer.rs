@@ -32,7 +32,14 @@ impl App {
 
         let mut tx = self.store().begin_scoped(project).await?;
         let revision_id = match query.revision_id {
-            Some(revision) => revision.0,
+            Some(revision) => {
+                self.store()
+                    .find_revision(&mut tx, revision.0)
+                    .await?
+                    .filter(|row| row.document_id == document_id.0)
+                    .ok_or(AppError::NotFound(ErrorCode::NotFoundDocument))?
+                    .id
+            }
             None => {
                 self.store()
                     .find_current_revision(&mut tx, document_id.0)
@@ -115,7 +122,14 @@ impl App {
 
         let mut tx = self.store().begin_scoped(project).await?;
         let revision_id = match query.revision_id {
-            Some(revision) => revision.0,
+            Some(revision) => {
+                self.store()
+                    .find_revision(&mut tx, revision.0)
+                    .await?
+                    .filter(|row| row.document_id == document_id.0)
+                    .ok_or(AppError::NotFound(ErrorCode::NotFoundDocument))?
+                    .id
+            }
             None => {
                 self.store()
                     .find_current_revision(&mut tx, document_id.0)
@@ -129,8 +143,21 @@ impl App {
             .as_deref()
             .map(decode_cursor)
             .transpose()?
-            .and_then(|value| value.get("o").and_then(Value::as_i64))
-            .map(|value| value as i32);
+            .map(|value| {
+                let ordinal = value
+                    .get("o")
+                    .and_then(Value::as_i64)
+                    .and_then(|raw| i32::try_from(raw).ok())
+                    .ok_or_else(|| AppError::Validation("cursor が不正です".into()))?;
+                let id = value
+                    .get("i")
+                    .and_then(Value::as_str)
+                    .map(Uuid::parse_str)
+                    .transpose()
+                    .map_err(|_| AppError::Validation("cursor が不正です".into()))?;
+                Ok::<_, AppError>((ordinal, id))
+            })
+            .transpose()?;
         let limit = query.limit.unwrap_or(50).clamp(1, 200);
         let mut rows = self
             .store()
@@ -139,6 +166,7 @@ impl App {
                 project.0,
                 document_id.0,
                 revision_id,
+                query.node_id,
                 after,
                 limit + 1,
             )
@@ -149,7 +177,7 @@ impl App {
         }
         let next_cursor = if has_more {
             rows.last()
-                .map(|row| encode_cursor(&json!({"o": row.ordinal})))
+                .map(|row| encode_cursor(&json!({"o": row.ordinal, "i": row.id})))
         } else {
             None
         };

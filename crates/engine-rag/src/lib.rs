@@ -62,6 +62,54 @@ pub fn normalize_search(input: &str) -> String {
         .collect()
 }
 
+/// Require actual text in the verified quote, not a matching synthetic header,
+/// an FTS unigram or a nearby (possibly unrelated) vector. Codes are whole
+/// identifiers: XX100 must never be presented as a hit for XX10.
+pub struct QuoteTerms(Vec<String>);
+
+impl QuoteTerms {
+    pub fn new(query: &str) -> Self {
+        Self(
+            normalize_search(query)
+                .to_lowercase()
+                .split_whitespace()
+                .filter(|s| s.chars().any(char::is_alphanumeric))
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    pub fn matches(&self, quote: &str) -> bool {
+        let text = normalize_search(quote).to_lowercase();
+        let code_char = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+        !self.0.is_empty()
+            && self.0.iter().all(|term| {
+                if !term.is_ascii() || !term.bytes().any(|b| b.is_ascii_digit()) {
+                    return text.contains(term);
+                }
+                text.match_indices(term).any(|(start, _)| {
+                    !text.as_bytes()[..start].last().is_some_and(code_char)
+                        && !text
+                            .as_bytes()
+                            .get(start + term.len())
+                            .is_some_and(code_char)
+                })
+            })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn direct_match_requires_all_words_and_whole_identifiers_in_evidence() {
+    let q = QuoteTerms::new("Ｘ０１ 髙橋");
+    assert!(q.matches("高橋の担当：x01。"));
+    assert!(!q.matches("高橋 x010"));
+    assert!(!q.matches("高橋 ax01"));
+    assert!(!q.matches("X01"));
+    assert!(!QuoteTerms::new("  ").matches("X01"));
+    assert!(!QuoteTerms::new("Z98765").matches("該当項目なし"));
+}
+
 fn is_katakana(ch: char) -> bool {
     matches!(
         ch as u32,

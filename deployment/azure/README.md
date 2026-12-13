@@ -181,9 +181,9 @@ Azure PG のポータルに「接続プール」があるが、**トランザク
 
 ## 8. デプロイ順序（まとめ）
 
-1. サーバー作成（PG16 以上、TLS 有効、保持期間を設定。geo 冗長は**作成時のみ**）
+1. サーバー作成（PostgreSQL 16.x のみ、TLS 有効、保持期間を設定。geo 冗長は**作成時のみ**）
 2. `azure.extensions` に `vector,pg_trgm` を追加
-3. 新規 DB / 既存 DB とも、権限のある管理者で `./scripts/migrate-catchup.sh systivra` を実行する（未適用 DDL を順に適用し、最後に `deployment/postgres/roles.sql` を適用）。既存 DB は API / worker を停止し、バックアップを取ってから行う。
+3. 新規 DB / 既存 DB とも、接続先と `./scripts/verify-pg16.sh systivra` の結果を確認し、権限のある管理者で `./scripts/migrate-catchup.sh systivra` を実行する（未適用 DDL を順に適用し、最後に `deployment/postgres/roles.sql` を適用）。既存 DB は API / worker を停止し、バックアップを取ってから行う。
 4. 旧 DB で適用記録がない場合は、現物とバックアップで適用履歴を照合してから `--adopt-legacy-through=<最後の適用版>` を指定する。スクリプトは未記録を自動適用済みとみなさない。
 5. `DATABASE_URL` を `?sslmode=require` 付きで API / worker に設定
 6. `scripts/backup.sh` を定期実行（`BACKUP_UPLOAD_CMD` で Blob へ）

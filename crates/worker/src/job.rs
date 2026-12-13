@@ -10,6 +10,9 @@ mod index;
 pub use crate::scheduler::run;
 
 pub(crate) async fn process(app: &App, job: &app::JobRow) -> Result<(), app::AppError> {
+    if job.kind == "GRAPH_REBUILD" {
+        return app.process_graph_rebuild(job).await;
+    }
     if job.kind == "BULK_IMPORT" {
         return document::process_bulk(app, job).await;
     }
@@ -86,7 +89,7 @@ pub(crate) async fn fail_job(app: &App, job: &app::JobRow, message: &str) {
             job.claim(),
             status,
             errors,
-            json!({"phase": phase, "done": 0, "total": 0}),
+            json!({"phase":phase}),
         )
         .await;
 }
