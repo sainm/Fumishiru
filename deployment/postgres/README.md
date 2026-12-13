@@ -1,38 +1,48 @@
-# PostgreSQL の初期化・更新
+# PostgreSQL 16 の初期化・更新
 
-Compose 用の DB はローカル開発専用です。ホストに公開するポートは
-ループバックに限定しています。本番では、認証・TLS・バックアップの設定を
-個別に管理します。[Azure の例](../azure/README.md)も参照してください。
+Fumishiru の対象は **PostgreSQL 16 + pgvector + pg_trgm**。開発用 Compose と CI も 16 系で実行する。
+Compose のデータパスは /var/lib/postgresql/data、ホスト公開はループバックに限定する。
+本番は認証・TLS・バックアップを別途設定する。[Azure の例](../azure/README.md)も参照。
 
-## 新しい DB
+## 新規環境
 
-[Compose の初期設定](../../README.md)で秘密値を設定します。
-`docker compose up --build` は空ボリュームの初期化時だけ `10-apply-migrations.sh`
-で `migrations/*.sql` と実際の適用履歴を作成し、最後に `roles.sql` で権限を
-設定します。DB の healthcheck は API ロールで新しい検索テーブルを確認します。
-接続だけ成功しても、旧スキーマなら健康状態にはなりません。
+[README の開発環境手順](../../README.md#compose-で起動)に従い、空の PG16 ボリュームで起動する。
+最初の起動だけ、10-apply-migrations.sh が migrations の SQL を順に適用し、最後に roles.sql が権限を設定する。
+Compose は API と scheduler の実ロールで [共通 SQL](../../crates/store/src/readiness.sql) を実行する。
+PG16、導入済み拡張、解析世代と一時表、Graph のビュー・関数、各ロールの権限を検査する。
+API の /healthz は生存確認のみ。/readyz は同じ SQL が API ロールで通るまで 503。
+worker は scheduler ロールでの確認に失敗するとジョブを取得せず終了する。更新・権限適用後に再起動する。
 
-## 既存 DB
+## 既存 PostgreSQL 16 のスキーマ更新
 
-初回初期化スクリプトは既存ボリュームで再実行されません。バックアップを
-取得し、API・worker と他の管理者による移行を止め、既存 DB を起動したまま
-移行権限のある接続で次を実行します。
+1. [切替前の確認](../../docs/operations/knowledge-only-upgrade-ja.md) に従い、受付・API・worker・管理作業を止める。
+2. 停止後に DB、原本文書、アプリ設定を保全し、[隔離復旧訓練](../../docs/phase8/operations.md#2-復旧訓練)
+   で元の世代の照合と現行版への移行を確認する。既存ボリュームは削除しない。履歴未記録時は
+   実際の適用履歴を確認できた版だけを指定する（例: `RESTORE_ADOPT_LEGACY_THROUGH=033`）。
+3. 接続先を確認して、管理権限を持つ接続で次を実行する。
 
 ```sh
-PGHOST=127.0.0.1 PGPORT=15432 PGUSER=postgres ./scripts/migrate-catchup.sh systivra
+export PGHOST=127.0.0.1 PGPORT=15432 PGUSER=postgres
+./scripts/verify-pg16.sh systivra
+./scripts/migrate-catchup.sh systivra
 ```
 
-適用済み DDL は再実行しません。未適用のファイルと履歴の記録は同じ
-トランザクションで行い、失敗したファイルの変更は残しません。DDL の後に
-ロールと権限を再適用します。
+一つの DDL ファイルと適用台帳は同じトランザクションで更新され、失敗時はそのファイルの変更が残らない。
+履歴が欠ける旧 DB は自動更新しない。実際に適用済みであることを照合できた場合だけ、たとえば
+`--adopt-legacy-through=033` を指定する。適用履歴が不明な場合は、推測して補わない。
 
-旧版の Compose で作られ、実際の適用ファイルが記録されていない DB は
-自動更新を拒否します。バックアップと実際の適用履歴を照合できた場合に
-限り、最後まで適用済みの番号（`031`、`033`、`035`、`036`）を
-`--adopt-legacy-through=033` のように指定してください。代表的な DDL が
-一致しなければ停止します。適用履歴が不明、または途中までの適用であれば、
-採用せず管理者が先に復旧します。**既存データのあるボリュームを削除して
-解決しないでください。**
+## PostgreSQL 18 など別メジャーから移行する場合
 
-`scripts/verify-db.sh` と `scripts/verify-db-upgrade.sh` は、ローカルまたは
-CI の使い捨て PostgreSQL でのみ実行します。
+**既存の PG18 ボリュームを PG16 にマウントしない。既存ボリュームを削除しない。**
+物理データはメジャーをまたいで互換ではない。新しい PG16 インスタンスと別ボリュームを用意し、
+移行元のネイティブなバックアップと原本を保全する。新しい PostgreSQL から古い PostgreSQL への
+論理復元は保証されない（[PostgreSQL 公式の pg_dump 互換性説明](https://www.postgresql.org/docs/16/app-pgdump.html)）。
+実データでは、移行元に合ったツールでエクスポートし、PG16 で初期化した隔離 DB にデータを
+検証・調整して取り込む。スキーマ、拡張、件数、原本ハッシュ、旧版証拠、権限、検索、Graph を
+照合し、未成功のまま接続先を切り替えない。この手順は自動ダウングレードを提供しない。
+
+## 受入
+
+`scripts/verify-pg16.sh` はサーバーの主バージョンと拡張の利用可否を読み取り専用で確認する。
+`scripts/verify-db.sh` と `scripts/verify-db-upgrade.sh` は、専用の使い捨て PG16 のみで実行する。
+空 DB、既存スキーマの更新、再実行、権限、DDL のロールバックを別々に確認する。

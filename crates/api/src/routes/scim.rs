@@ -96,19 +96,21 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn etag(value: &Value) -> String {
-    format!("W/\"{:016x}\"", fnv1a(value.to_string().as_bytes()))
+fn etag(value: &Value, revision: i64) -> String {
+    format!(
+        "W/\"{:016x}\"",
+        fnv1a(format!("{revision}:{value}").as_bytes())
+    )
 }
 
 fn if_match_ok(headers: &HeaderMap, current: &str) -> bool {
-    headers
-        .get(header::IF_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            let value = value.trim();
-            value == "*" || value == current
-        })
-        .unwrap_or(true)
+    let Some(value) = headers.get(header::IF_MATCH) else {
+        return true;
+    };
+    value.to_str().is_ok_and(|raw| {
+        let value = raw.trim();
+        value == "*" || value == current
+    })
 }
 
 fn not_modified(headers: &HeaderMap, current: &str) -> bool {
@@ -157,7 +159,7 @@ fn scim_user(user: &app::ScimUserRow) -> Value {
         "active": user.is_active,
         "meta": {"resourceType": "User", "location": format!("/scim/v2/Users/{}", user.id)}
     });
-    let version = etag(&value);
+    let version = etag(&value, user.version);
     value["meta"]["version"] = json!(version);
     value
 }
@@ -180,7 +182,7 @@ fn scim_group(group: &app::ScimGroupRow) -> Value {
         ROLE_EXTENSION: {"role": group.role.as_str()},
         "meta": {"resourceType": "Group", "location": format!("/scim/v2/Groups/{}", group.id)}
     });
-    let version = etag(&value);
+    let version = etag(&value, group.version);
     value["meta"]["version"] = json!(version);
     value
 }
@@ -207,6 +209,8 @@ fn apply_group_patch(current: &mut Value, body: &Value) -> Result<(), String> {
                     current["members"] = item.clone();
                 } else if key == "displayName" {
                     current["displayName"] = item.clone();
+                } else if key == "externalId" || key == "id" {
+                    return Err(format!("{key} is immutable"));
                 } else if key == ROLE_EXTENSION {
                     if let Some(role) = item.get("role") {
                         current[ROLE_EXTENSION]["role"] = role.clone();
@@ -353,27 +357,18 @@ pub(crate) async fn create_user(
         .and_then(Value::as_str);
     let active = body.get("active").and_then(Value::as_bool).unwrap_or(true);
 
-    match state.app.list_scim_users().await {
-        Ok(users) if users.iter().any(|user| user.login_id == login_id) => {
-            return scim_error(&trace, 409, "userName already exists");
-        }
-        Ok(_) => {}
-        Err(e) => {
-            tracing::error!(error = %e, "scim user lookup failed");
-            return scim_error(&trace, 500, "user lookup failed");
-        }
-    }
-
     match state
         .app
         .create_scim_user(login_id, display_name, email, active)
         .await
     {
-        Ok(user) => (StatusCode::CREATED, Json(scim_user(&user))).into_response(),
-        Err(e) => {
-            tracing::error!(error = %e, "scim create user failed");
-            scim_error(&trace, 500, "user creation failed")
+        Ok(user) => {
+            let value = scim_user(&user);
+            let tag = resource_tag(&value);
+            with_etag((StatusCode::CREATED, Json(value)).into_response(), &tag)
         }
+        Err(app::AuthError::Duplicate) => scim_error(&trace, 409, "userName already exists"),
+        Err(e) => directory_error(&trace, e),
     }
 }
 
@@ -529,11 +524,31 @@ fn apply_user_patch(current: &mut Value, body: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// 現在値から永続化対象を取り出して書き戻す。
+/// 通常リクエストと Bulk 内の操作は同じステータスを返す。
+fn directory_error(trace: &TraceId, error: app::AuthError) -> Response {
+    match error {
+        app::AuthError::VersionChanged => scim_error(trace, 412, "resource version changed"),
+        app::AuthError::DirectoryScope => {
+            scim_error(trace, 409, "directory requires one active project")
+        }
+        app::AuthError::Duplicate => scim_error(trace, 409, "resource already exists"),
+        app::AuthError::Store(e) => {
+            tracing::error!(error = %e, "directory operation failed");
+            scim_error(trace, 500, "directory operation failed")
+        }
+    }
+}
+
+fn user_response(user: &app::ScimUserRow) -> Response {
+    let value = scim_user(user);
+    let tag = resource_tag(&value);
+    with_etag(Json(value).into_response(), &tag)
+}
+
 async fn persist_user_patch(
     state: &ApiState,
     trace: &TraceId,
-    id: UserId,
+    current: &app::ScimUserRow,
     patched: &Value,
 ) -> Response {
     let display_name = patched["displayName"]
@@ -552,22 +567,11 @@ async fn persist_user_patch(
     let active = patched["active"].as_bool().unwrap_or(true);
     match state
         .app
-        .update_scim_user(id, &display_name, email.as_deref(), active)
+        .update_scim_user(current, &display_name, email.as_deref(), active)
         .await
     {
-        Ok(true) => match state.app.find_scim_user(id).await {
-            Ok(Some(user)) => {
-                let value = scim_user(&user);
-                let tag = resource_tag(&value);
-                with_etag(Json(value).into_response(), &tag)
-            }
-            _ => scim_error(trace, 404, "user not found"),
-        },
-        Ok(false) => scim_error(trace, 404, "user not found"),
-        Err(e) => {
-            tracing::error!(error = %e, "scim update user failed");
-            scim_error(trace, 500, "user update failed")
-        }
+        Ok(user) => user_response(&user),
+        Err(e) => directory_error(trace, e),
     }
 }
 
@@ -626,22 +630,11 @@ pub(crate) async fn put_user(
     let active = body.get("active").and_then(scim_bool).unwrap_or(true);
     match state
         .app
-        .update_scim_user(id, display_name, email.as_deref(), active)
+        .update_scim_user(&current, display_name, email.as_deref(), active)
         .await
     {
-        Ok(true) => match state.app.find_scim_user(id).await {
-            Ok(Some(user)) => {
-                let value = scim_user(&user);
-                let tag = resource_tag(&value);
-                with_etag(Json(value).into_response(), &tag)
-            }
-            _ => scim_error(&trace, 404, "user not found"),
-        },
-        Ok(false) => scim_error(&trace, 404, "user not found"),
-        Err(e) => {
-            tracing::error!(error = %e, "scim put user failed");
-            scim_error(&trace, 500, "user update failed")
-        }
+        Ok(user) => user_response(&user),
+        Err(e) => directory_error(&trace, e),
     }
 }
 
@@ -670,24 +663,38 @@ pub(crate) async fn patch_user(
     if let Err(message) = apply_user_patch(&mut patched, &body) {
         return scim_error(&trace, 400, &message);
     }
-    persist_user_patch(&state, &trace, id, &patched).await
+    persist_user_patch(&state, &trace, &current, &patched).await
 }
 
 pub(crate) async fn delete_user(
     State(state): State<ApiState>,
     Extension(trace): Extension<TraceId>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
     let Some(id) = user_id(&id) else {
         return scim_error(&trace, 404, "user not found");
     };
-    match state.app.set_user_active(id, false).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => scim_error(&trace, 404, "user not found"),
-        Err(e) => {
-            tracing::error!(error = %e, "scim delete user failed");
-            scim_error(&trace, 500, "user update failed")
-        }
+    let current = match state.app.find_scim_user(id).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return scim_error(&trace, 404, "user not found"),
+        Err(e) => return directory_error(&trace, e),
+    };
+    if !if_match_ok(&headers, &resource_tag(&scim_user(&current))) {
+        return scim_error(&trace, 412, "If-Match does not match");
+    }
+    match state
+        .app
+        .update_scim_user(
+            &current,
+            &current.display_name,
+            current.email.as_deref(),
+            false,
+        )
+        .await
+    {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => directory_error(&trace, e),
     }
 }
 
@@ -753,27 +760,44 @@ pub(crate) async fn create_group(
     Extension(trace): Extension<TraceId>,
     Json(body): Json<Value>,
 ) -> Response {
-    let (external_id, display_name, role, members) = match group_payload(&body, &trace) {
+    save_group(&state, &trace, None, &body).await
+}
+
+async fn save_group(
+    state: &ApiState,
+    trace: &TraceId,
+    current: Option<&app::ScimGroupRow>,
+    body: &Value,
+) -> Response {
+    let (mut external_id, display_name, role, members) = match group_payload(body, trace) {
         Ok(payload) => payload,
         Err(response) => return response,
     };
+    if let Some(existing) = current {
+        if body
+            .get("externalId")
+            .is_some_and(|key| key.as_str() != Some(existing.external_id.as_str()))
+        {
+            return scim_error(trace, 400, "externalId is immutable");
+        }
+        external_id.clone_from(&existing.external_id);
+    }
     match state
         .app
-        .upsert_scim_group("*", &external_id, &display_name, role, &members)
+        .save_scim_group(current, &external_id, &display_name, role, &members)
         .await
     {
-        Ok(id) => match state.app.list_scim_groups().await {
-            Ok(groups) => groups
-                .iter()
-                .find(|group| group.id == id)
-                .map(|group| (StatusCode::CREATED, Json(scim_group(group))).into_response())
-                .unwrap_or_else(|| scim_error(&trace, 500, "group not found after create")),
-            Err(_) => scim_error(&trace, 500, "group lookup failed"),
-        },
-        Err(e) => {
-            tracing::error!(error = %e, "scim create group failed");
-            scim_error(&trace, 500, "group creation failed")
+        Ok(group) => {
+            let status = if current.is_some() {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            };
+            let value = scim_group(&group);
+            let tag = resource_tag(&value);
+            with_etag((status, Json(value)).into_response(), &tag)
         }
+        Err(e) => directory_error(trace, e),
     }
 }
 
@@ -805,6 +829,29 @@ pub(crate) async fn get_group(
     }
 }
 
+async fn current_group(
+    state: &ApiState,
+    trace: &TraceId,
+    id: &str,
+    headers: &HeaderMap,
+) -> Result<app::ScimGroupRow, Response> {
+    let Some(id) = group_id(id) else {
+        return Err(scim_error(trace, 404, "group not found"));
+    };
+    let row = state
+        .app
+        .list_scim_groups()
+        .await
+        .map_err(|err| directory_error(trace, err))?
+        .into_iter()
+        .find(|group| group.id == id)
+        .ok_or_else(|| scim_error(trace, 404, "group not found"))?;
+    if !if_match_ok(headers, &resource_tag(&scim_group(&row))) {
+        return Err(scim_error(trace, 412, "If-Match does not match"));
+    }
+    Ok(row)
+}
+
 pub(crate) async fn put_group(
     State(state): State<ApiState>,
     Extension(trace): Extension<TraceId>,
@@ -812,48 +859,11 @@ pub(crate) async fn put_group(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let Some(id) = group_id(&id) else {
-        return scim_error(&trace, 404, "group not found");
-    };
-    let existing = match state.app.list_scim_groups().await {
-        Ok(groups) => groups.into_iter().find(|group| group.id == id),
-        Err(_) => None,
-    };
-    let Some(existing) = existing else {
-        return scim_error(&trace, 404, "group not found");
-    };
-    if !if_match_ok(&headers, &resource_tag(&scim_group(&existing))) {
-        return scim_error(&trace, 412, "If-Match does not match");
-    }
-    let (mut external_id, display_name, role, members) = match group_payload(&body, &trace) {
-        Ok(payload) => payload,
+    let row = match current_group(&state, &trace, &id, &headers).await {
+        Ok(row) => row,
         Err(response) => return response,
     };
-    if external_id == display_name {
-        external_id = existing.external_id.clone();
-    }
-    match state
-        .app
-        .upsert_scim_group("*", &external_id, &display_name, role, &members)
-        .await
-    {
-        Ok(new_id) => match state.app.list_scim_groups().await {
-            Ok(groups) => groups
-                .iter()
-                .find(|group| group.id == new_id)
-                .map(|group| {
-                    let value = scim_group(group);
-                    let tag = resource_tag(&value);
-                    with_etag(Json(value).into_response(), &tag)
-                })
-                .unwrap_or_else(|| scim_error(&trace, 500, "group not found after update")),
-            Err(_) => scim_error(&trace, 500, "group lookup failed"),
-        },
-        Err(e) => {
-            tracing::error!(error = %e, "scim update group failed");
-            scim_error(&trace, 500, "group update failed")
-        }
-    }
+    save_group(&state, &trace, Some(&row), &body).await
 }
 
 pub(crate) async fn patch_group(
@@ -863,289 +873,85 @@ pub(crate) async fn patch_group(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let Some(id) = group_id(&id) else {
-        return scim_error(&trace, 404, "group not found");
+    let row = match current_group(&state, &trace, &id, &headers).await {
+        Ok(row) => row,
+        Err(response) => return response,
     };
-    let existing = match state.app.list_scim_groups().await {
-        Ok(groups) => groups.into_iter().find(|group| group.id == id),
-        Err(e) => {
-            tracing::error!(error = %e, "scim get group failed");
-            return scim_error(&trace, 500, "group lookup failed");
-        }
-    };
-    let Some(existing) = existing else {
-        return scim_error(&trace, 404, "group not found");
-    };
-    let mut patched = scim_group(&existing);
-    if !if_match_ok(&headers, &resource_tag(&patched)) {
-        return scim_error(&trace, 412, "If-Match does not match");
-    }
+    let mut patched = scim_group(&row);
     if let Err(message) = apply_group_patch(&mut patched, &body) {
         return scim_error(&trace, 400, &message);
     }
-    let (external_id, display_name, role, members) = match group_payload(&patched, &trace) {
-        Ok(payload) => payload,
-        Err(response) => return response,
-    };
-    match state
-        .app
-        .upsert_scim_group("*", &external_id, &display_name, role, &members)
-        .await
-    {
-        Ok(new_id) => match state.app.list_scim_groups().await {
-            Ok(groups) => groups
-                .iter()
-                .find(|group| group.id == new_id)
-                .map(|group| {
-                    let value = scim_group(group);
-                    let tag = resource_tag(&value);
-                    with_etag(Json(value).into_response(), &tag)
-                })
-                .unwrap_or_else(|| scim_error(&trace, 500, "group not found after patch")),
-            Err(_) => scim_error(&trace, 500, "group lookup failed"),
-        },
-        Err(e) => {
-            tracing::error!(error = %e, "scim patch group failed");
-            scim_error(&trace, 500, "group update failed")
-        }
-    }
+    save_group(&state, &trace, Some(&row), &patched).await
 }
 
 pub(crate) async fn delete_group(
     State(state): State<ApiState>,
     Extension(trace): Extension<TraceId>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
-    let Some(id) = group_id(&id) else {
-        return scim_error(&trace, 404, "group not found");
+    let row = match current_group(&state, &trace, &id, &headers).await {
+        Ok(row) => row,
+        Err(response) => return response,
     };
-    match state.app.delete_scim_group(id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => scim_error(&trace, 404, "group not found"),
-        Err(e) => {
-            tracing::error!(error = %e, "scim delete group failed");
-            scim_error(&trace, 500, "group delete failed")
-        }
+    match state.app.delete_scim_group(&row).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => directory_error(&trace, e),
     }
 }
 
+/// Bulk も通常のルートと同じバリデーション・条件付き更新を通す。
 async fn dispatch_bulk(
     state: &ApiState,
     trace: &TraceId,
     method: &str,
     path: &str,
     data: Value,
+    version: Option<&Value>,
 ) -> (u16, Option<Value>, bool) {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
-    match (method, segments.as_slice()) {
-        ("POST", ["Users"]) => {
-            let Some(login_id) = data.get("userName").and_then(Value::as_str) else {
-                return (
-                    400,
-                    Some(scim_error_value(400, "userName is required")),
-                    false,
-                );
-            };
-            let display_name = data
-                .get("displayName")
-                .and_then(Value::as_str)
-                .unwrap_or(login_id);
-            let email = data
-                .get("emails")
-                .and_then(Value::as_array)
-                .and_then(|emails| emails.first())
-                .and_then(|email| email.get("value"))
-                .and_then(Value::as_str);
-            let active = data.get("active").and_then(Value::as_bool).unwrap_or(true);
-            if let Ok(users) = state.app.list_scim_users().await {
-                if users.iter().any(|user| user.login_id == login_id) {
-                    return (
-                        409,
-                        Some(scim_error_value(409, "userName already exists")),
-                        false,
-                    );
-                }
-            }
-            match state
-                .app
-                .create_scim_user(login_id, display_name, email, active)
-                .await
-            {
-                Ok(user) => (201, Some(scim_user(&user)), true),
-                Err(e) => {
-                    tracing::error!(error = %e, "bulk create user failed");
-                    (
-                        500,
-                        Some(scim_error_value(500, "user creation failed")),
-                        false,
-                    )
-                }
-            }
-        }
+    let mut headers = HeaderMap::new();
+    if let Some(version) = version {
+        let Some(tag) = version.as_str().and_then(|v| HeaderValue::from_str(v).ok()) else {
+            return (400, Some(scim_error_value(400, "invalid version")), false);
+        };
+        headers.insert(header::IF_MATCH, tag);
+    }
+    let state = State(state.clone());
+    let trace = Extension(trace.clone());
+    let response = match (method, segments.as_slice()) {
+        ("POST", ["Users"]) => create_user(state, trace, Json(data)).await,
+        ("POST", ["Groups"]) => create_group(state, trace, Json(data)).await,
         ("PATCH", ["Users", id]) => {
-            let Some(id) = user_id(id) else {
-                return (404, Some(scim_error_value(404, "user not found")), false);
-            };
-            let Some(active) =
-                data.get("Operations")
-                    .and_then(Value::as_array)
-                    .and_then(|operations| {
-                        operations.iter().find_map(|operation| {
-                            let path = operation.get("path").and_then(Value::as_str).unwrap_or("");
-                            if path.eq_ignore_ascii_case("active") {
-                                operation.get("value").and_then(Value::as_bool)
-                            } else {
-                                None
-                            }
-                        })
-                    })
-            else {
-                return (400, Some(scim_error_value(400, "unsupported patch")), false);
-            };
-            match state.app.set_user_active(id, active).await {
-                Ok(true) => match state.app.find_scim_user(id).await {
-                    Ok(Some(user)) => (200, Some(scim_user(&user)), true),
-                    _ => (404, Some(scim_error_value(404, "user not found")), false),
-                },
-                Ok(false) => (404, Some(scim_error_value(404, "user not found")), false),
-                Err(e) => {
-                    tracing::error!(error = %e, "bulk patch user failed");
-                    (
-                        500,
-                        Some(scim_error_value(500, "user update failed")),
-                        false,
-                    )
-                }
-            }
-        }
-        ("DELETE", ["Users", id]) => {
-            let Some(id) = user_id(id) else {
-                return (404, Some(scim_error_value(404, "user not found")), false);
-            };
-            match state.app.set_user_active(id, false).await {
-                Ok(true) => (204, None, true),
-                Ok(false) => (404, Some(scim_error_value(404, "user not found")), false),
-                Err(e) => {
-                    tracing::error!(error = %e, "bulk delete user failed");
-                    (
-                        500,
-                        Some(scim_error_value(500, "user update failed")),
-                        false,
-                    )
-                }
-            }
-        }
-        ("POST", ["Groups"]) => {
-            let (external_id, display_name, role, members) = match group_payload(&data, trace) {
-                Ok(payload) => payload,
-                Err(_) => {
-                    return (
-                        400,
-                        Some(scim_error_value(400, "invalid group payload")),
-                        false,
-                    )
-                }
-            };
-            match state
-                .app
-                .upsert_scim_group("*", &external_id, &display_name, role, &members)
-                .await
-            {
-                Ok(id) => match state.app.list_scim_groups().await {
-                    Ok(groups) => match groups.iter().find(|group| group.id == id) {
-                        Some(group) => (201, Some(scim_group(group)), true),
-                        None => (500, Some(scim_error_value(500, "group not found")), false),
-                    },
-                    Err(_) => (
-                        500,
-                        Some(scim_error_value(500, "group lookup failed")),
-                        false,
-                    ),
-                },
-                Err(e) => {
-                    tracing::error!(error = %e, "bulk create group failed");
-                    (
-                        500,
-                        Some(scim_error_value(500, "group creation failed")),
-                        false,
-                    )
-                }
-            }
+            patch_user(state, trace, Path(id.to_string()), headers, Json(data)).await
         }
         ("PATCH", ["Groups", id]) => {
-            let Some(id) = group_id(id) else {
-                return (404, Some(scim_error_value(404, "group not found")), false);
-            };
-            let existing = match state.app.list_scim_groups().await {
-                Ok(groups) => groups.into_iter().find(|group| group.id == id),
-                Err(_) => None,
-            };
-            let Some(existing) = existing else {
-                return (404, Some(scim_error_value(404, "group not found")), false);
-            };
-            let mut patched = scim_group(&existing);
-            if let Err(message) = apply_group_patch(&mut patched, &data) {
-                return (400, Some(scim_error_value(400, &message)), false);
-            }
-            let (external_id, display_name, role, members) = match group_payload(&patched, trace) {
-                Ok(payload) => payload,
-                Err(_) => {
-                    return (
-                        400,
-                        Some(scim_error_value(400, "invalid group payload")),
-                        false,
-                    )
-                }
-            };
-            match state
-                .app
-                .upsert_scim_group("*", &external_id, &display_name, role, &members)
-                .await
-            {
-                Ok(new_id) => match state.app.list_scim_groups().await {
-                    Ok(groups) => match groups.iter().find(|group| group.id == new_id) {
-                        Some(group) => (200, Some(scim_group(group)), true),
-                        None => (500, Some(scim_error_value(500, "group not found")), false),
-                    },
-                    Err(_) => (
-                        500,
-                        Some(scim_error_value(500, "group lookup failed")),
-                        false,
-                    ),
-                },
-                Err(e) => {
-                    tracing::error!(error = %e, "bulk patch group failed");
-                    (
-                        500,
-                        Some(scim_error_value(500, "group update failed")),
-                        false,
-                    )
-                }
-            }
+            patch_group(state, trace, Path(id.to_string()), headers, Json(data)).await
         }
+        ("PUT", ["Users", id]) => {
+            put_user(state, trace, Path(id.to_string()), headers, Json(data)).await
+        }
+        ("PUT", ["Groups", id]) => {
+            put_group(state, trace, Path(id.to_string()), headers, Json(data)).await
+        }
+        ("DELETE", ["Users", id]) => delete_user(state, trace, Path(id.to_string()), headers).await,
         ("DELETE", ["Groups", id]) => {
-            let Some(id) = group_id(id) else {
-                return (404, Some(scim_error_value(404, "group not found")), false);
-            };
-            match state.app.delete_scim_group(id).await {
-                Ok(true) => (204, None, true),
-                Ok(false) => (404, Some(scim_error_value(404, "group not found")), false),
-                Err(e) => {
-                    tracing::error!(error = %e, "bulk delete group failed");
-                    (
-                        500,
-                        Some(scim_error_value(500, "group delete failed")),
-                        false,
-                    )
-                }
-            }
+            delete_group(state, trace, Path(id.to_string()), headers).await
         }
-        _ => (
-            501,
-            Some(scim_error_value(501, "unsupported bulk operation")),
-            false,
-        ),
-    }
+        _ => {
+            return (
+                501,
+                Some(scim_error_value(501, "unsupported bulk operation")),
+                false,
+            )
+        }
+    };
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    (status.as_u16(), body, status.is_success())
 }
 
 pub(crate) async fn bulk(
@@ -1176,7 +982,15 @@ pub(crate) async fn bulk(
             .to_ascii_uppercase();
         let path = operation.get("path").and_then(Value::as_str).unwrap_or("");
         let data = operation.get("data").cloned().unwrap_or(Value::Null);
-        let (status, response, ok) = dispatch_bulk(&state, &trace, &method, path, data).await;
+        let (status, response, ok) = dispatch_bulk(
+            &state,
+            &trace,
+            &method,
+            path,
+            data,
+            operation.get("version"),
+        )
+        .await;
         if !ok {
             errors += 1;
         }
@@ -1194,4 +1008,31 @@ pub(crate) async fn bulk(
         "Operations": results
     }))
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_versions_identify_each_write_and_preserve_resource_identity() {
+        let mut row = app::ScimUserRow {
+            version: 1,
+            id: UserId::new(),
+            login_id: "directory-review".into(),
+            display_name: "Directory review".into(),
+            email: None,
+            is_active: true,
+        };
+        let initial = scim_user(&row);
+        let tag = resource_tag(&initial);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_MATCH, HeaderValue::from_str(&tag).unwrap());
+        assert!(if_match_ok(&headers, &tag));
+        row.version += 1;
+        let updated = scim_user(&row);
+        assert_eq!(initial["id"], updated["id"]);
+        assert_ne!(tag, resource_tag(&updated));
+        assert!(!if_match_ok(&headers, &resource_tag(&updated)));
+    }
 }

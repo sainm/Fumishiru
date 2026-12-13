@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
@@ -22,6 +21,7 @@ use crate::pool::{Store, StoreError, Tx};
 
 #[derive(Debug, Clone)]
 pub struct OutboxEvent {
+    pub apply_now: bool,
     pub event_id: Uuid,
     pub seq: i64,
     pub event_type: String,
@@ -76,29 +76,6 @@ pub struct GraphPathRow {
 }
 
 impl Store {
-    pub async fn graph_entities_by_ids(
-        &self,
-        tx: &mut Tx<'_>,
-        project_id: Uuid,
-        entity_ids: &[Uuid],
-    ) -> Result<Vec<GraphEntityRow>, StoreError> {
-        if entity_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let rows = sqlx::query(
-            "SELECT id, entity_type, natural_key, name, qualified_name, revision, resolution, properties,
-                    projection_seq
-               FROM graph_meta.entity
-              WHERE project_id = $1 AND id = ANY($2) AND deleted_at IS NULL
-              ORDER BY id",
-        )
-        .bind(project_id)
-        .bind(entity_ids)
-        .fetch_all(&mut **tx)
-        .await?;
-        Ok(rows.iter().map(entity_row).collect())
-    }
-
     pub async fn graph_entities_by_natural_keys(
         &self,
         tx: &mut Tx<'_>,
@@ -112,11 +89,9 @@ impl Store {
         let rows = sqlx::query(
             "SELECT e.id, e.entity_type, e.natural_key, e.name, e.qualified_name,
                     e.revision, e.resolution, e.properties, e.projection_seq
-               FROM graph_meta.entity e
-               JOIN unnest($2::text[], $3::text[]) AS input(entity_type, natural_key)
-                 ON input.entity_type = e.entity_type
-                AND input.natural_key = e.natural_key
+               FROM graph_meta.kb_entity e
               WHERE e.project_id = $1 AND e.deleted_at IS NULL
+                AND e.entity_type = ANY($2::text[]) AND e.natural_key = ANY($3::text[])
               ORDER BY e.entity_type, e.natural_key, e.id",
         )
         .bind(project_id)
@@ -127,74 +102,18 @@ impl Store {
         Ok(rows.iter().map(entity_row).collect())
     }
 
-    pub async fn graph_incident_edges(
+    /// 差分投影・再構築で共通。Neo4j の書込と PG の確定まで同じ tx で保持する。
+    pub async fn try_projection_lock(
         &self,
         tx: &mut Tx<'_>,
         project_id: Uuid,
-        entity_ids: &[Uuid],
-        limit: i64,
-    ) -> Result<Vec<GraphEdgeRow>, StoreError> {
-        if entity_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let rows = sqlx::query(
-            "SELECT id, src_id, dst_id, rel_type, resolution, confidence, revision,
-                    projection_seq
-               FROM graph_meta.relationship
-              WHERE project_id = $1 AND valid_to IS NULL
-                AND (src_id = ANY($2) OR dst_id = ANY($2))
-              ORDER BY rel_type, src_id, dst_id, id
-              LIMIT $3",
+    ) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1::uuid::text, 64320))",
         )
         .bind(project_id)
-        .bind(entity_ids)
-        .bind(limit)
-        .fetch_all(&mut **tx)
-        .await?;
-        Ok(rows
-            .iter()
-            .map(|row| GraphEdgeRow {
-                id: row.get("id"),
-                src_id: row.get("src_id"),
-                dst_id: row.get("dst_id"),
-                rel_type: row.get("rel_type"),
-                resolution: row.get("resolution"),
-                confidence: row.get::<f32, _>("confidence"),
-                revision: row.get("revision"),
-                projection_seq: row.get("projection_seq"),
-            })
-            .collect())
-    }
-
-    pub async fn graph_degrees(
-        &self,
-        tx: &mut Tx<'_>,
-        project_id: Uuid,
-        entity_ids: &[Uuid],
-    ) -> Result<HashMap<Uuid, i64>, StoreError> {
-        if entity_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let rows = sqlx::query(
-            "SELECT node_id, count(*) AS degree
-               FROM (
-                 SELECT CASE WHEN r.src_id = input.entity_id THEN r.dst_id ELSE r.src_id END
-                        AS node_id
-                   FROM unnest($2::uuid[]) AS input(entity_id)
-                   JOIN graph_meta.relationship r
-                     ON r.project_id = $1 AND r.valid_to IS NULL
-                    AND (r.src_id = input.entity_id OR r.dst_id = input.entity_id)
-               ) AS neighbors
-              GROUP BY node_id",
-        )
-        .bind(project_id)
-        .bind(entity_ids)
-        .fetch_all(&mut **tx)
-        .await?;
-        Ok(rows
-            .iter()
-            .map(|row| (row.get("node_id"), row.get("degree")))
-            .collect())
+        .fetch_one(&mut **tx)
+        .await?)
     }
 
     pub async fn claim_graph_events(
@@ -203,32 +122,72 @@ impl Store {
         worker_id: &str,
         limit: i64,
     ) -> Result<Vec<OutboxEvent>, StoreError> {
-        let rows = sqlx::query(
-            "UPDATE core.outbox_event o
-                SET locked_by = $1,
-                    locked_until = now() + interval '5 minutes'
-              WHERE o.event_id IN (
-                    SELECT event_id FROM core.outbox_event
-                     WHERE published_at IS NULL AND NOT dead_letter
-                       AND (locked_until IS NULL OR locked_until < now())
-                     ORDER BY seq
-                     LIMIT $2
-                     FOR UPDATE SKIP LOCKED)
-              RETURNING o.event_id, o.seq, o.event_type, o.payload",
+        let projects: Vec<String> = sqlx::query_scalar(
+            "SELECT payload->>'project_id' FROM core.outbox_event
+              WHERE published_at IS NULL AND NOT dead_letter
+                AND graph_meta.is_kb_event(event_type, payload)
+                AND payload->>'project_id' IS NOT NULL
+                AND (core.current_project()='00000000-0000-0000-0000-000000000000'::uuid
+                     OR payload->>'project_id'=core.current_project()::text)
+              GROUP BY payload->>'project_id'
+             HAVING max(locked_until) IS NULL OR max(locked_until)<now()
+              ORDER BY min(seq) LIMIT 64",
         )
-        .bind(worker_id)
-        .bind(limit)
         .fetch_all(&mut **tx)
         .await?;
-        Ok(rows
-            .iter()
-            .map(|row| OutboxEvent {
-                event_id: row.get("event_id"),
-                seq: row.get("seq"),
-                event_type: row.get("event_type"),
-                payload: row.get("payload"),
-            })
-            .collect())
+        for project in projects {
+            let Ok(id) = project.parse::<Uuid>() else {
+                continue;
+            };
+            if !self.try_projection_lock(tx, id).await? {
+                continue;
+            }
+            self.scope_worker_transaction(tx, domain::ProjectId(id))
+                .await?;
+            // 同一 SQL のスナップショットで正本と突合。A→B→A の旧 A 無効化、
+            // 既に無効な B の登録、遅延した旧世代の再配信は適用せず受領だけ行う。
+            let rows = sqlx::query(
+                "WITH claimed AS (
+                    UPDATE core.outbox_event o
+                       SET locked_by=$1, locked_until=now()+interval '5 minutes'
+                     WHERE o.event_id IN (
+                         SELECT event_id FROM core.outbox_event
+                          WHERE published_at IS NULL AND NOT dead_letter
+                            AND graph_meta.is_kb_event(event_type,payload)
+                            AND payload->>'project_id'=core.current_project()::text
+                            AND (locked_until IS NULL OR locked_until<now())
+                          ORDER BY seq LIMIT $2 FOR UPDATE SKIP LOCKED)
+                     RETURNING o.event_id,o.seq,o.event_type,o.payload,o.aggregate_id)
+                 SELECT c.*, CASE c.event_type
+                   WHEN 'DocumentNodeUpserted' THEN EXISTS (
+                      SELECT 1 FROM graph_meta.kb_entity e
+                       WHERE e.project_id=core.current_project() AND e.id=c.aggregate_id
+                         AND e.revision=c.payload->>'revision' AND e.projection_seq::text=c.payload->>'seq')
+                   WHEN 'RelationshipUpserted' THEN EXISTS (
+                      SELECT 1 FROM graph_meta.kb_relationship r
+                       WHERE r.project_id=core.current_project() AND r.id=c.aggregate_id
+                         AND r.revision=c.payload->>'revision' AND r.projection_seq::text=c.payload->>'seq')
+                   WHEN 'ProjectionTombstone' THEN NOT EXISTS (
+                      SELECT 1 FROM graph_meta.kb_entity e
+                       WHERE e.project_id=core.current_project() AND e.id=c.aggregate_id)
+                   WHEN 'DocumentRevisionSuperseded' THEN NOT EXISTS (
+                      SELECT 1 FROM graph_meta.kb_entity e
+                       WHERE e.project_id=core.current_project() AND e.revision=c.payload->>'old_revision')
+                   ELSE true END AS apply_now
+                 FROM claimed c ORDER BY c.seq"
+            ).bind(worker_id).bind(limit).fetch_all(&mut **tx).await?;
+            return Ok(rows
+                .iter()
+                .map(|row| OutboxEvent {
+                    event_id: row.get("event_id"),
+                    seq: row.get("seq"),
+                    event_type: row.get("event_type"),
+                    payload: row.get("payload"),
+                    apply_now: row.get("apply_now"),
+                })
+                .collect());
+        }
+        Ok(Vec::new())
     }
 
     pub async fn mark_event_published(
@@ -298,7 +257,8 @@ impl Store {
              ON CONFLICT (project_id)
              DO UPDATE SET last_event_seq = EXCLUDED.last_event_seq,
                            last_event_id = EXCLUDED.last_event_id,
-                           updated_at = now()",
+                           updated_at = now()
+                     WHERE graph_meta.projection_state.last_event_seq <= EXCLUDED.last_event_seq",
         )
         .bind(project_id)
         .bind(seq)
@@ -308,19 +268,6 @@ impl Store {
         Ok(())
     }
 
-    pub async fn graph_counts(&self, tx: &mut Tx<'_>) -> Result<(i64, i64), StoreError> {
-        let row = sqlx::query(
-            "SELECT
-               (SELECT count(*) FROM graph_meta.entity WHERE deleted_at IS NULL) AS nodes,
-               (SELECT count(*) FROM graph_meta.relationship WHERE valid_to IS NULL) AS rels",
-        )
-        .fetch_one(&mut **tx)
-        .await?;
-        Ok((row.get("nodes"), row.get("rels")))
-    }
-}
-
-impl Store {
     pub async fn sync_document_nodes(
         &self,
         tx: &mut Tx<'_>,
@@ -332,13 +279,20 @@ impl Store {
         let mut known: HashSet<Uuid> = HashSet::new();
         let mut synced = 0usize;
         let ontology_version = self.published_ontology_version(tx).await?;
+        let title: String = sqlx::query_scalar(
+            "SELECT title FROM corpus.document WHERE project_id = $1 AND id = $2",
+        )
+        .bind(project_id)
+        .bind(document_id)
+        .fetch_one(&mut **tx)
+        .await?;
 
         for node in nodes {
             let Some(entity_type) = entity_type_for(&node.node_type) else {
                 continue;
             };
             let natural_key = node.id.to_string();
-            let name = node_name(node);
+            let name = node_name(node, &title);
             let properties = json!({
                 "document_id": document_id,
                 "revision_id": revision_id,
@@ -402,7 +356,7 @@ impl Store {
                 continue;
             };
             if !known.contains(&parent_id) {
-                let exists = sqlx::query("SELECT 1 FROM graph_meta.entity WHERE id = $1")
+                let exists = sqlx::query("SELECT 1 FROM graph_meta.kb_entity WHERE id = $1")
                     .bind(parent_id)
                     .fetch_optional(&mut **tx)
                     .await?
@@ -412,7 +366,7 @@ impl Store {
                 }
             }
             let parent_type: Option<String> =
-                sqlx::query("SELECT entity_type FROM graph_meta.entity WHERE id = $1")
+                sqlx::query("SELECT entity_type FROM graph_meta.kb_entity WHERE id = $1")
                     .bind(parent_id)
                     .fetch_optional(&mut **tx)
                     .await?
@@ -558,7 +512,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT id, entity_type, natural_key, name, qualified_name, revision, resolution, properties,
                     projection_seq
-               FROM graph_meta.entity
+               FROM graph_meta.kb_entity
               WHERE project_id = $1 AND deleted_at IS NULL
                 AND ($2 = '' OR name ILIKE '%' || $2 || '%'
                      OR qualified_name ILIKE '%' || $2 || '%')
@@ -575,37 +529,6 @@ impl Store {
         Ok(rows.iter().map(entity_row).collect())
     }
 
-    pub async fn graph_entities_mentioned_in(
-        &self,
-        tx: &mut Tx<'_>,
-        project_id: Uuid,
-        text: &str,
-        limit: i64,
-    ) -> Result<Vec<GraphEntityRow>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT id, entity_type, natural_key, name, qualified_name, revision, resolution, properties,
-                    projection_seq
-               FROM graph_meta.entity
-              WHERE project_id = $1 AND deleted_at IS NULL
-                AND (
-                  (length(name) >= 2 AND position(lower(name) in lower($2)) > 0)
-                  OR (
-                    qualified_name IS NOT NULL
-                    AND length(qualified_name) >= 2
-                    AND position(lower(qualified_name) in lower($2)) > 0
-                  )
-                )
-              ORDER BY length(name) DESC, name, id
-              LIMIT $3",
-        )
-        .bind(project_id)
-        .bind(text)
-        .bind(limit.clamp(1, 500))
-        .fetch_all(&mut **tx)
-        .await?;
-        Ok(rows.iter().map(entity_row).collect())
-    }
-
     pub async fn graph_entity(
         &self,
         tx: &mut Tx<'_>,
@@ -615,7 +538,7 @@ impl Store {
         let row = sqlx::query(
             "SELECT id, entity_type, natural_key, name, qualified_name, revision, resolution, properties,
                     projection_seq
-               FROM graph_meta.entity
+               FROM graph_meta.kb_entity
               WHERE project_id = $1 AND id = $2 AND deleted_at IS NULL",
         )
         .bind(project_id)
@@ -638,8 +561,8 @@ impl Store {
                     e.properties, e.projection_seq, 1 AS depth,
                     CASE WHEN r.src_id = $2 THEN 'OUT' ELSE 'IN' END AS direction,
                     r.rel_type, r.confidence, r.revision AS edge_revision
-               FROM graph_meta.relationship r
-               JOIN graph_meta.entity e
+               FROM graph_meta.kb_relationship r
+               JOIN graph_meta.kb_entity e
                  ON e.id = CASE WHEN r.src_id = $2 THEN r.dst_id ELSE r.src_id END
               WHERE r.project_id = $1 AND r.valid_to IS NULL
                 AND (r.src_id = $2 OR r.dst_id = $2)
@@ -683,7 +606,7 @@ impl Store {
                       w.depth + 1,
                       w.path || CASE WHEN r.src_id = w.entity_id THEN r.dst_id ELSE r.src_id END
                  FROM walk w
-                 JOIN graph_meta.relationship r
+                 JOIN graph_meta.kb_relationship r
                    ON (r.src_id = w.entity_id OR r.dst_id = w.entity_id)
                 WHERE r.project_id = $1 AND r.valid_to IS NULL AND w.depth < $3
                   AND NOT (CASE WHEN r.src_id = w.entity_id THEN r.dst_id ELSE r.src_id END) = ANY(w.path)
@@ -692,7 +615,7 @@ impl Store {
                     e.id, e.entity_type, e.natural_key, e.name, e.qualified_name, e.revision, e.resolution,
                     e.properties, e.projection_seq, min(w.depth) OVER (PARTITION BY e.id) AS depth
                FROM walk w
-               JOIN graph_meta.entity e
+               JOIN graph_meta.kb_entity e
                  ON e.id = w.entity_id AND e.project_id = $1 AND e.deleted_at IS NULL
               ORDER BY e.id, depth
               LIMIT $4",
@@ -711,7 +634,7 @@ impl Store {
             let rows = sqlx::query(
                 "SELECT id, src_id, dst_id, rel_type, resolution, confidence, revision,
                         projection_seq
-                   FROM graph_meta.relationship
+                   FROM graph_meta.kb_relationship
                   WHERE project_id = $1 AND valid_to IS NULL
                     AND src_id = ANY($2) AND dst_id = ANY($2)",
             )
@@ -745,14 +668,15 @@ impl Store {
     ) -> Result<Option<GraphPathRow>, StoreError> {
         let row = sqlx::query(
             "WITH RECURSIVE search(node_id, path, rels, depth) AS (
-               SELECT $2::uuid, ARRAY[$2::uuid], ARRAY[]::text[], 0
+               SELECT id, ARRAY[id], ARRAY[]::text[], 0
+                 FROM graph_meta.kb_entity WHERE id = $2 AND project_id = $1
                UNION ALL
                SELECT CASE WHEN r.src_id = s.node_id THEN r.dst_id ELSE r.src_id END,
                       s.path || CASE WHEN r.src_id = s.node_id THEN r.dst_id ELSE r.src_id END,
                       s.rels || r.rel_type,
                       s.depth + 1
                  FROM search s
-                 JOIN graph_meta.relationship r
+                 JOIN graph_meta.kb_relationship r
                    ON (r.src_id = s.node_id OR r.dst_id = s.node_id)
                 WHERE r.project_id = $1 AND r.valid_to IS NULL AND s.depth < $4
                   AND NOT (CASE WHEN r.src_id = s.node_id THEN r.dst_id ELSE r.src_id END) = ANY(s.path)
@@ -776,7 +700,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT id, entity_type, natural_key, name, qualified_name, revision, resolution, properties,
                     projection_seq
-               FROM graph_meta.entity
+               FROM graph_meta.kb_entity
               WHERE project_id = $1 AND id = ANY($2) AND deleted_at IS NULL",
         )
         .bind(project_id)
@@ -811,7 +735,7 @@ impl Store {
                UNION ALL
                SELECT r.src_id, u.depth + 1, u.path || r.src_id
                  FROM up u
-                 JOIN graph_meta.relationship r ON r.dst_id = u.id
+                 JOIN graph_meta.kb_relationship r ON r.dst_id = u.id
                 WHERE r.project_id = $1 AND r.valid_to IS NULL AND u.depth < $3
                   AND NOT r.src_id = ANY(u.path)
              )
@@ -819,7 +743,7 @@ impl Store {
                     e.id, e.entity_type, e.natural_key, e.name, e.qualified_name, e.revision, e.resolution,
                     e.properties, e.projection_seq, u.depth
                FROM up u
-               JOIN graph_meta.entity e ON e.id = u.id AND e.project_id = $1 AND e.deleted_at IS NULL
+               JOIN graph_meta.kb_entity e ON e.id = u.id AND e.project_id = $1 AND e.deleted_at IS NULL
               WHERE u.depth > 0
               ORDER BY e.id, u.depth
               LIMIT $4",
@@ -836,7 +760,7 @@ impl Store {
                UNION ALL
                SELECT r.dst_id, d.depth + 1, d.path || r.dst_id
                  FROM down d
-                 JOIN graph_meta.relationship r ON r.src_id = d.id
+                 JOIN graph_meta.kb_relationship r ON r.src_id = d.id
                 WHERE r.project_id = $1 AND r.valid_to IS NULL AND d.depth < $3
                   AND NOT r.dst_id = ANY(d.path)
              )
@@ -844,7 +768,7 @@ impl Store {
                     e.id, e.entity_type, e.natural_key, e.name, e.qualified_name, e.revision, e.resolution,
                     e.properties, e.projection_seq, d.depth
                FROM down d
-               JOIN graph_meta.entity e ON e.id = d.id AND e.project_id = $1 AND e.deleted_at IS NULL
+               JOIN graph_meta.kb_entity e ON e.id = d.id AND e.project_id = $1 AND e.deleted_at IS NULL
               WHERE d.depth > 0
               ORDER BY e.id, d.depth
               LIMIT $4",
@@ -861,24 +785,6 @@ impl Store {
         ))
     }
 
-    pub async fn all_graph_entities(
-        &self,
-        tx: &mut Tx<'_>,
-        project_id: Uuid,
-    ) -> Result<Vec<GraphEntityRow>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT id, entity_type, natural_key, name, qualified_name, revision, resolution, properties,
-                    projection_seq
-               FROM graph_meta.entity
-              WHERE project_id = $1 AND deleted_at IS NULL
-              ORDER BY id",
-        )
-        .bind(project_id)
-        .fetch_all(&mut **tx)
-        .await?;
-        Ok(rows.iter().map(entity_row).collect())
-    }
-
     pub async fn graph_entities_page(
         &self,
         tx: &mut Tx<'_>,
@@ -889,7 +795,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT id, entity_type, natural_key, name, qualified_name, revision, resolution, properties,
                     projection_seq
-               FROM graph_meta.entity
+               FROM graph_meta.kb_entity
               WHERE project_id = $1 AND deleted_at IS NULL AND id > $2
               ORDER BY id
               LIMIT $3",
@@ -902,36 +808,6 @@ impl Store {
         Ok(rows.iter().map(entity_row).collect())
     }
 
-    pub async fn all_graph_relationships(
-        &self,
-        tx: &mut Tx<'_>,
-        project_id: Uuid,
-    ) -> Result<Vec<GraphEdgeRow>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT id, src_id, dst_id, rel_type, resolution, confidence, revision,
-                    projection_seq
-               FROM graph_meta.relationship
-              WHERE project_id = $1 AND valid_to IS NULL
-              ORDER BY src_id, dst_id, rel_type",
-        )
-        .bind(project_id)
-        .fetch_all(&mut **tx)
-        .await?;
-        Ok(rows
-            .iter()
-            .map(|row| GraphEdgeRow {
-                id: row.get("id"),
-                src_id: row.get("src_id"),
-                dst_id: row.get("dst_id"),
-                rel_type: row.get("rel_type"),
-                resolution: row.get("resolution"),
-                confidence: row.get::<f32, _>("confidence"),
-                revision: row.get("revision"),
-                projection_seq: row.get("projection_seq"),
-            })
-            .collect())
-    }
-
     pub async fn graph_relationships_page(
         &self,
         tx: &mut Tx<'_>,
@@ -942,7 +818,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT id, src_id, dst_id, rel_type, resolution, confidence, revision,
                     projection_seq
-               FROM graph_meta.relationship
+               FROM graph_meta.kb_relationship
               WHERE project_id = $1 AND valid_to IS NULL AND id > $2
               ORDER BY id
               LIMIT $3",
@@ -967,39 +843,20 @@ impl Store {
             .collect())
     }
 
-    pub async fn graph_outbox_head_seq(&self, tx: &mut Tx<'_>) -> Result<i64, StoreError> {
-        Ok(
-            sqlx::query("SELECT COALESCE(max(seq), 0) AS seq FROM core.outbox_event")
-                .fetch_one(&mut **tx)
-                .await?
-                .get("seq"),
-        )
-    }
-
-    pub async fn record_projection_build(
+    pub async fn graph_outbox_head_seq(
         &self,
         tx: &mut Tx<'_>,
         project_id: Uuid,
-        entity_count: i64,
-        relationship_count: i64,
-    ) -> Result<(), StoreError> {
-        let seq: i64 = sqlx::query("SELECT COALESCE(max(seq), 0) AS seq FROM core.outbox_event")
-            .fetch_one(&mut **tx)
-            .await?
-            .get("seq");
-        sqlx::query(
-            "INSERT INTO graph_meta.projection_build
-               (project_id, status, shadow_label, base_event_seq,
-                entities_written, relationships_written, drift_rate, finished_at)
-             VALUES ($1, 'READY', 'in-place', $2, $3, $4, 0, now())",
+    ) -> Result<i64, StoreError> {
+        Ok(sqlx::query(
+            "SELECT COALESCE(max(seq), 0) AS seq FROM core.outbox_event
+                              WHERE payload->>'project_id' = $1
+                                AND graph_meta.is_kb_event(event_type, payload)",
         )
-        .bind(project_id)
-        .bind(seq)
-        .bind(entity_count)
-        .bind(relationship_count)
-        .execute(&mut **tx)
-        .await?;
-        Ok(())
+        .bind(project_id.to_string())
+        .fetch_one(&mut **tx)
+        .await?
+        .get("seq"))
     }
 
     pub async fn graph_project_counts(
@@ -1009,9 +866,9 @@ impl Store {
     ) -> Result<(i64, i64), StoreError> {
         let row = sqlx::query(
             "SELECT
-               (SELECT count(*) FROM graph_meta.entity
+               (SELECT count(*) FROM graph_meta.kb_entity
                  WHERE project_id = $1 AND deleted_at IS NULL) AS nodes,
-               (SELECT count(*) FROM graph_meta.relationship
+               (SELECT count(*) FROM graph_meta.kb_relationship
                  WHERE project_id = $1 AND valid_to IS NULL) AS rels",
         )
         .bind(project_id)
@@ -1035,6 +892,7 @@ impl Store {
         let row = sqlx::query(
             "SELECT count(*) AS n FROM core.outbox_event
               WHERE published_at IS NULL AND NOT dead_letter
+                       AND graph_meta.is_kb_event(event_type, payload)
                 AND payload->>'project_id' = $1",
         )
         .bind(project_id.to_string())
@@ -1095,6 +953,18 @@ impl Store {
         }))
     }
 
+    pub async fn begin_graph_snapshot(
+        &self,
+        project: domain::ProjectId,
+    ) -> Result<Tx<'_>, StoreError> {
+        let mut tx = self.begin_unscoped().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        self.scope_worker_transaction(&mut tx, project).await?;
+        Ok(tx)
+    }
+
     pub async fn create_projection_build(
         &self,
         tx: &mut Tx<'_>,
@@ -1103,6 +973,14 @@ impl Store {
         shadow_label: &str,
         base_event_seq: i64,
     ) -> Result<(), StoreError> {
+        // 同一プロジェクトの投影ロック取得済み。停止した旧プロセスの予約だけを閉じる。
+        sqlx::query(
+            "UPDATE graph_meta.projection_build SET status='FAILED', finished_at=now()
+                     WHERE project_id=$1 AND status IN ('BUILDING','VERIFYING','READY')",
+        )
+        .bind(project_id)
+        .execute(&mut **tx)
+        .await?;
         sqlx::query(
             "INSERT INTO graph_meta.projection_build
                (build_id, project_id, status, shadow_label, base_event_seq)
@@ -1125,18 +1003,22 @@ impl Store {
         entities_written: i64,
         relationships_written: i64,
         drift_rate: Option<f64>,
-    ) -> Result<(), StoreError> {
-        sqlx::query(
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
             "UPDATE graph_meta.projection_build
                 SET status = $2,
                     entities_written = $3,
                     relationships_written = $4,
                     drift_rate = $5,
                     finished_at = CASE
-                        WHEN $2 IN ('SWITCHED','FAILED','ABORTED','READY') THEN now()
+                        WHEN $2 IN ('SWITCHED','FAILED','ABORTED') THEN now()
                         ELSE finished_at
                     END
-              WHERE build_id = $1",
+              WHERE build_id = $1 AND project_id=core.current_project()
+                AND ((status='BUILDING' AND $2='VERIFYING')
+                  OR (status='VERIFYING' AND $2='READY')
+                  OR (status='READY' AND $2='SWITCHED')
+                  OR (status IN ('BUILDING','VERIFYING','READY') AND $2='FAILED'))",
         )
         .bind(build_id)
         .bind(status)
@@ -1145,7 +1027,7 @@ impl Store {
         .bind(drift_rate)
         .execute(&mut **tx)
         .await?;
-        Ok(())
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn projection_build_status(
@@ -1208,7 +1090,7 @@ impl Store {
         let row = sqlx::query(
             "UPDATE graph_meta.projection_build
                 SET status = 'ABORTED', finished_at = now()
-              WHERE project_id = $1 AND status IN ('BUILDING','VERIFYING','READY')
+              WHERE project_id = $1 AND status IN ('BUILDING','VERIFYING')
               RETURNING build_id, shadow_label",
         )
         .bind(project_id)
@@ -1217,41 +1099,11 @@ impl Store {
         Ok(row.map(|row| (row.get("build_id"), row.get("shadow_label"))))
     }
 
-    pub async fn graph_events_after(
-        &self,
-        tx: &mut Tx<'_>,
-        project_id: Uuid,
-        after_seq: i64,
-        limit: i64,
-    ) -> Result<Vec<OutboxEvent>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT event_id, seq, event_type, payload
-               FROM core.outbox_event
-              WHERE seq > $2 AND payload->>'project_id' = $1
-              ORDER BY seq
-              LIMIT $3",
-        )
-        .bind(project_id.to_string())
-        .bind(after_seq)
-        .bind(limit)
-        .fetch_all(&mut **tx)
-        .await?;
-        Ok(rows
-            .iter()
-            .map(|row| OutboxEvent {
-                event_id: row.get("event_id"),
-                seq: row.get("seq"),
-                event_type: row.get("event_type"),
-                payload: row.get("payload"),
-            })
-            .collect())
-    }
-
     pub async fn published_ontology_version(&self, tx: &mut Tx<'_>) -> Result<String, StoreError> {
         let row = sqlx::query(
             "SELECT version FROM graph_meta.ontology_version
-              WHERE status = 'PUBLISHED'
-              ORDER BY published_at DESC NULLS LAST
+              WHERE status = 'PUBLISHED' AND (project_id = core.current_project() OR is_kb_template)
+              ORDER BY is_kb_template, published_at DESC NULLS LAST
               LIMIT 1",
         )
         .fetch_optional(&mut **tx)
@@ -1303,8 +1155,8 @@ impl Store {
                        'cardinality', r.cardinality, 'is_transitive', r.is_transitive) ORDER BY r.name)
                        FROM graph_meta.relation_type r WHERE r.ontology_version_id = v.id), '[]') AS relation_types
                FROM graph_meta.ontology_version v
-              WHERE v.status = 'PUBLISHED'
-              ORDER BY v.published_at DESC NULLS LAST
+              WHERE v.status = 'PUBLISHED' AND (v.project_id = core.current_project() OR v.is_kb_template)
+              ORDER BY v.is_kb_template, v.published_at DESC NULLS LAST
               LIMIT 1",
         )
         .fetch_optional(&mut **tx)
@@ -1325,7 +1177,7 @@ impl Store {
     ) -> Result<Option<(Uuid, String, Option<Uuid>)>, StoreError> {
         let row = sqlx::query(
             "SELECT id, version, based_on FROM graph_meta.ontology_version
-              WHERE status = 'DRAFT'
+              WHERE status = 'DRAFT' AND project_id = core.current_project()
               ORDER BY version DESC
               LIMIT 1",
         )
@@ -1341,7 +1193,8 @@ impl Store {
     ) -> Result<Vec<OntologyVersionRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, version, status, published_at FROM graph_meta.ontology_version
-              ORDER BY published_at DESC NULLS FIRST, version DESC",
+              WHERE project_id = core.current_project() OR is_kb_template
+              ORDER BY is_kb_template, published_at DESC NULLS FIRST, version DESC",
         )
         .fetch_all(&mut **tx)
         .await?;
@@ -1385,11 +1238,13 @@ impl Store {
         tx: &mut Tx<'_>,
         version_id: Uuid,
     ) -> Result<bool, StoreError> {
-        let found: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM graph_meta.ontology_version WHERE id = $1")
-                .bind(version_id)
-                .fetch_optional(&mut **tx)
-                .await?;
+        let found: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM graph_meta.ontology_version WHERE id = $1
+             AND status <> 'DRAFT' AND (project_id = core.current_project() OR is_kb_template)",
+        )
+        .bind(version_id)
+        .fetch_optional(&mut **tx)
+        .await?;
         Ok(found.is_some())
     }
 
@@ -1412,8 +1267,8 @@ impl Store {
             None => {
                 sqlx::query_scalar(
                     "SELECT id FROM graph_meta.ontology_version
-                  WHERE status = 'PUBLISHED'
-                  ORDER BY published_at DESC NULLS LAST
+                  WHERE status = 'PUBLISHED' AND (project_id = core.current_project() OR is_kb_template)
+                  ORDER BY is_kb_template, published_at DESC NULLS LAST
                   LIMIT 1",
                 )
                 .fetch_optional(&mut **tx)
@@ -1421,8 +1276,8 @@ impl Store {
             }
         };
         let row = sqlx::query(
-            "INSERT INTO graph_meta.ontology_version (version, status, based_on)
-             VALUES ($1, 'DRAFT', $2)
+            "INSERT INTO graph_meta.ontology_version (project_id, version, status, based_on)
+             VALUES (core.current_project(), $1, 'DRAFT', $2)
              RETURNING id",
         )
         .bind(version)
@@ -1588,7 +1443,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE graph_meta.ontology_version SET status = 'DEPRECATED'
-              WHERE status = 'PUBLISHED' AND id <> $1",
+              WHERE project_id = core.current_project() AND status = 'PUBLISHED' AND id <> $1",
         )
         .bind(version_id)
         .execute(&mut **tx)
@@ -1596,78 +1451,33 @@ impl Store {
         sqlx::query(
             "UPDATE graph_meta.ontology_version
                 SET status = 'PUBLISHED', published_at = now(), published_by = $2
-              WHERE id = $1",
+              WHERE id = $1 AND status = 'DRAFT' AND project_id = core.current_project() RETURNING id",
         )
         .bind(version_id)
         .bind(user_id)
-        .execute(&mut **tx)
+        .fetch_one(&mut **tx)
         .await?;
         Ok(())
     }
 
-    pub async fn publish_ontology(
+    pub async fn lock_ontology(&self, tx: &mut Tx<'_>) -> Result<(), StoreError> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('ontology:' || core.current_project()::text, 0))")
+            .execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    pub async fn ontology_label_exists(
         &self,
         tx: &mut Tx<'_>,
         version: &str,
-        user_id: Uuid,
-    ) -> Result<(i64, i64), StoreError> {
-        let row = sqlx::query(
-            "SELECT id FROM graph_meta.ontology_version
-              WHERE status = 'PUBLISHED'
-              ORDER BY published_at DESC NULLS LAST LIMIT 1",
-        )
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or_else(|| StoreError::Pool("published ontology not found".into()))?;
-        let source: Uuid = row.get("id");
-        sqlx::query(
-            "UPDATE graph_meta.ontology_version SET status = 'DEPRECATED'
-              WHERE status = 'PUBLISHED'",
-        )
-        .execute(&mut **tx)
-        .await?;
-        let row = sqlx::query(
-            "INSERT INTO graph_meta.ontology_version
-               (version, status, published_at, published_by)
-             VALUES ($1, 'PUBLISHED', now(), $2)
-             RETURNING id",
+    ) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM graph_meta.ontology_version
+            WHERE version = $1 AND (project_id = core.current_project() OR is_kb_template))",
         )
         .bind(version)
-        .bind(user_id)
         .fetch_one(&mut **tx)
-        .await?;
-        let target: Uuid = row.get("id");
-        sqlx::query(
-            "INSERT INTO graph_meta.entity_type
-               (ontology_version_id, name, display_name_ja, parent_type, is_abstract, properties_schema)
-             SELECT $2, name, display_name_ja, parent_type, is_abstract, properties_schema
-               FROM graph_meta.entity_type WHERE ontology_version_id = $1",
-        )
-        .bind(source)
-        .bind(target)
-        .execute(&mut **tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO graph_meta.relation_type
-               (ontology_version_id, name, display_name_ja, source_types, target_types,
-                cardinality, is_transitive, properties_schema)
-             SELECT $2, name, display_name_ja, source_types, target_types,
-                    cardinality, is_transitive, properties_schema
-               FROM graph_meta.relation_type WHERE ontology_version_id = $1",
-        )
-        .bind(source)
-        .bind(target)
-        .execute(&mut **tx)
-        .await?;
-        let counts = sqlx::query(
-            "SELECT
-               (SELECT count(*) FROM graph_meta.entity_type WHERE ontology_version_id = $1) AS entities,
-               (SELECT count(*) FROM graph_meta.relation_type WHERE ontology_version_id = $1) AS relations",
-        )
-        .bind(target)
-        .fetch_one(&mut **tx)
-        .await?;
-        Ok((counts.get("entities"), counts.get("relations")))
+        .await?)
     }
 }
 
@@ -1696,27 +1506,26 @@ fn entity_type_for(node_type: &str) -> Option<&'static str> {
     }
 }
 
-fn node_name(node: &NodeDraft) -> String {
-    if let Some(text) = node.text.as_deref().filter(|text| !text.trim().is_empty()) {
-        return text.trim().to_string();
-    }
-    for key in ["title", "sheet", "range", "anchor_cell", "name"] {
-        if let Some(value) = node.locator.get(key).and_then(Value::as_str) {
-            if !value.is_empty() {
-                return value.to_string();
-            }
-        }
-    }
-    if let Some(path) = node.locator.get("section_path").and_then(Value::as_array) {
-        let parts: Vec<&str> = path.iter().filter_map(Value::as_str).collect();
-        if !parts.is_empty() {
-            return parts.join(" / ");
-        }
-    }
-    if let Some(page) = node.locator.get("page").and_then(Value::as_i64) {
-        return format!("{} p.{page}", node.node_type);
-    }
-    format!("{} #{}", node.node_type, node.ordinal + 1)
+/// 本文や引用をラベルとして複製しない。原本の参照には properties.locator を使う。
+fn node_name(node: &NodeDraft, title: &str) -> String {
+    let title: String = title.chars().take(80).collect();
+    let pos = &node.locator;
+    let location = if node.node_type == "DOCUMENT" {
+        return title;
+    } else if let Some(sheet) = pos.get("sheet").and_then(Value::as_str) {
+        let range = pos.get("range").and_then(Value::as_str).unwrap_or("");
+        format!("{sheet}!{range}").trim_end_matches('!').to_owned()
+    } else if let Some(page) = pos.get("page").and_then(Value::as_i64) {
+        format!("p.{page}")
+    } else if let Some(slide) = pos.get("slide").and_then(Value::as_i64) {
+        format!("slide {slide}")
+    } else {
+        format!("{} #{}", node.node_type, node.ordinal + 1)
+    };
+    format!(
+        "{title} / {}",
+        location.chars().take(80).collect::<String>()
+    )
 }
 
 impl Store {
@@ -1805,4 +1614,26 @@ pub struct OntologyVersionRow {
     pub version: String,
     pub status: String,
     pub published_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_labels_use_positions_and_never_copy_page_text() {
+        let mut node = NodeDraft {
+            id: Uuid::new_v4(),
+            revision_id: Uuid::new_v4(),
+            parent_id: None,
+            node_type: "SECTION".into(),
+            locator: json!({"page": 7}),
+            ordinal: 6,
+            text: Some("本文を含めない".into()),
+            meta: json!({}),
+        };
+        assert_eq!(node_name(&node, "基本設計"), "基本設計 / p.7");
+        node.locator = json!({"sheet":"顧客","range":"C3:F4"});
+        assert_eq!(node_name(&node, "項目一覧"), "項目一覧 / 顧客!C3:F4");
+    }
 }

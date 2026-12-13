@@ -8,6 +8,7 @@ import {
   deleteDocument,
   documentRevisionContentUrl,
   getDocument,
+  getEvidence,
   getJob,
   listDocumentRevisions,
   parseDocument,
@@ -16,11 +17,14 @@ import { useAsyncAction } from "../lib/useAsyncAction";
 import { formatBytes, formatDate } from "../lib/format";
 import type {
   DocumentDetail,
+  EvidenceResponse,
   JobResponse,
   Me,
   Membership,
   RevisionSummary,
 } from "../lib/types";
+import { locationLabel, matchesEvidence } from "../lib/evidence";
+import { asLocator, canManageDocuments } from "../lib/types";
 import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice, JobStrip, Modal, StatusBadge, statusText } from "../components/ui";
 import { PdfViewer } from "../pdf/PdfViewer";
@@ -44,6 +48,8 @@ export function DocumentPage({
   const [loadedRevisions, setRevisions] = useState<RevisionSummary[]>([]);
   const [activating, setActivating] = useState("");
   const { loading, error, run: runLoad, setError } = useAsyncAction();
+  const canWrite = canManageDocuments(membership);
+  const [parsing, setParsing] = useState(false);
   const [job, setJob] = useState<JobResponse | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -55,8 +61,13 @@ export function DocumentPage({
   const revisionId = searchParams.get("revision") ?? "";
   const revision = revisionId ? revisions.find((item) => item.id === revisionId) : document?.current_revision;
   const viewingCurrent = revision?.id === document?.current_revision?.id;
-  const quote = searchParams.get("quote") ?? "";
-  const requestedPage = Number(searchParams.get("page") ?? "1");
+  const evidenceId = searchParams.get("evidence_id") ?? "";
+  const [citation, setCitation] = useState<EvidenceResponse | null>(null);
+  const evidence = citation && evidenceId && revisionId &&
+    matchesEvidence(citation, evidenceId, did, revisionId) ? citation : null;
+  const locator = asLocator(evidence?.locator);
+  const quote = evidence?.quote ?? "";
+  const requestedPage = evidenceId ? locator.page ?? 1 : Number(searchParams.get("page") ?? "1");
   const pageCount = Math.max(1, revision?.page_count ?? 1);
   const page = Number.isFinite(requestedPage) && requestedPage > 0
     ? Math.min(pageCount, Math.floor(requestedPage))
@@ -77,31 +88,55 @@ export function DocumentPage({
         getDocument(did),
         listDocumentRevisions(did),
       ]);
+      if (loaded.id !== did || loaded.project_id !== membership.project_id) {
+        throw new Error(t("document.requestedRevisionMissing"));
+      }
+      let source = null;
+      if (evidenceId) {
+        const fixed = history.items.find((item) => item.id === revisionId);
+        if (!fixed) throw new Error(t("document.requestedRevisionMissing"));
+        source = await getEvidence(evidenceId);
+        const position = asLocator(source.locator);
+        if (!matchesEvidence(source, evidenceId, did, revisionId) ||
+            (source.mime_type && source.mime_type !== fixed.mime_type) ||
+            (fixed.mime_type === "application/pdf" &&
+              (position.kind !== "pdf" || !position.page || position.page > fixed.page_count))) {
+          throw new Error(t("evidence.mismatch"));
+        }
+      }
       if (isCurrent()) {
+        setCitation(source);
         setDocument(loaded);
         setRevisions(history.items);
       }
     });
-  }, [did, runLoad]);
+  }, [did, evidenceId, revisionId, membership.project_id, runLoad, t]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  async function runParse() {
-    const revision = document?.current_revision;
-    if (!revision) return;
+  async function runParse(target = document?.current_revision) {
+    if (!target || parsing || !canWrite || activating) return;
+    setParsing(true);
+    setJob(null);
     try {
-      const accepted = await parseDocument(did, revision.id, crypto.randomUUID());
+      const accepted = await parseDocument(did, target.id, crypto.randomUUID());
       for (let attempt = 0; attempt < 1200; attempt += 1) {
         const current = await getJob(accepted.job_id);
         setJob(current);
-        if (TERMINAL.has(current.status)) break;
+        if (TERMINAL.has(current.status)) {
+          await load();
+          return;
+        }
         await new Promise((resolve) => setTimeout(resolve, 600));
       }
       await load();
+      setError(new Error(t("upload.waitTimeout")));
     } catch (cause) {
       setError(cause);
+    } finally {
+      setParsing(false);
     }
   }
 
@@ -148,6 +183,8 @@ export function DocumentPage({
   function movePage(nextPage: number) {
     const clamped = Math.max(1, Math.min(pageCount || 1, nextPage));
     const next = new URLSearchParams(searchParams);
+    next.delete("evidence_id");
+    next.delete("quote");
     next.set("page", String(clamped));
     setSearchParams(next, { replace: true });
   }
@@ -172,7 +209,7 @@ export function DocumentPage({
           ) : null}
         </div>
         <div className="actions">
-          {revision && viewingCurrent ? (
+          {revision?.parsed_at && viewingCurrent ? (
             <Link
               className="btn"
               to={`/projects/${membership.project_id}/documents/${did}/explorer`}
@@ -180,11 +217,11 @@ export function DocumentPage({
               {t("document.explorer")}
             </Link>
           ) : null}
-          {revision && viewingCurrent ? (
+          {canWrite && revision && viewingCurrent ? (
             <button
               className="btn"
               onClick={() => void runParse()}
-              disabled={job !== null && !TERMINAL.has(job.status)}
+              disabled={parsing || !!activating || ["RUNNING", "PENDING", "QUEUED"].includes(revision.parse_status)}
             >
               {revision.parse_status === "NOT_PARSED" ? t("document.parse") : t("document.reparse")}
             </button>
@@ -194,9 +231,11 @@ export function DocumentPage({
               {t("document.cancelParse")}
             </button>
           ) : null}
-          <button className="btn btn-danger" onClick={() => setConfirmOpen(true)}>
-            {t("document.delete")}
-          </button>
+          {canWrite && (
+            <button className="btn btn-danger" disabled={parsing || !!activating} onClick={() => setConfirmOpen(true)}>
+              {t("document.delete")}
+            </button>
+          )}
         </div>
       </div>
 
@@ -237,6 +276,10 @@ export function DocumentPage({
                       >
                         {item.status}
                       </span>
+                      <StatusBadge status={item.parse_status} />
+                      {!item.parsed_at && item.status === "SUPERSEDED" && (
+                        <p className="muted">{t("document.reopenHint")}</p>
+                      )}
                     </td>
                     <td className="num">{item.chunk_count}</td>
                     <td className="num">{formatDate(item.acquired_at, lang)}</td>
@@ -250,21 +293,33 @@ export function DocumentPage({
                         >
                           {t("document.revisionOriginal")}
                         </a>
-                        <Link
-                          className="btn btn-sm"
-                          to={`/projects/${membership.project_id}/search?revision=${item.id}`}
-                        >
-                          {t("document.revisionSearch")}
-                        </Link>
-                        {item.status !== "CURRENT" ? (
+                        {item.status === "PENDING" ? (
+                          canWrite && (
+                            <button
+                              className="btn btn-sm"
+                              disabled={!!activating || parsing || ["RUNNING", "PENDING", "QUEUED"].includes(item.parse_status)}
+                              onClick={() => void runParse(item)}
+                            >
+                              {t("document.retryPending")}
+                            </button>
+                          )
+                        ) : item.parsed_at ? (
+                          <Link
+                            className="btn btn-sm"
+                            to={`/projects/${membership.project_id}/search?revision=${item.id}`}
+                          >
+                            {t("document.revisionSearch")}
+                          </Link>
+                        ) : null}
+                        {canWrite && item.status === "SUPERSEDED" && item.parsed_at && (
                           <button
                             className="btn btn-sm"
-                            disabled={activating !== ""}
+                            disabled={!!activating || parsing}
                             onClick={() => void activateRevision(item.id)}
                           >
                             {t("document.revisionActivate")}
                           </button>
-                        ) : null}
+                        )}
                       </span>
                     </td>
                   </tr>
@@ -280,7 +335,7 @@ export function DocumentPage({
           <div className="skeleton skeleton-60" />
           <div className="skeleton skeleton-40" />
         </div>
-      ) : !document ? (
+      ) : evidenceId && !evidence ? null : !document ? (
         <div className="panel"><EmptyState title={t("error.title")} /></div>
       ) : !revision ? (
         <div className="panel">
@@ -368,6 +423,7 @@ export function DocumentPage({
               <div className="panel panel-body stack">
                 <span className="panel-title">{t("document.office")}</span>
                 <p className="muted" style={{ margin: 0 }}>{t("document.officeHint")}</p>
+                {evidence && <strong className="evidence-location">{locationLabel(locator, t)}</strong>}
                 {quote ? <blockquote className="quote">{quote}</blockquote> : null}
                 <a
                   className="btn btn-primary"

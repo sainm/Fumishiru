@@ -1,221 +1,176 @@
 #!/usr/bin/env bash
-# バックアップからの復旧訓練。
-#
-# 別 DB へ pg_restore し、件数・内容ハッシュ・RLS・FTS・Fact 一意性を照合した後、
-# 復元 DB に対して API を起動し Neo4j の再構築と drift 0 を確認する。
-#
-# 使い方:
-#   ./scripts/restore-drill.sh [backup dir]
-#   KEEP=1 ./scripts/restore-drill.sh   # 復元 DB と展開先を残す
-
+# KB 復旧訓練。既存の PostgreSQL / Neo4j / API には接続しない。
 set -euo pipefail
-
-export SEED_PASSWORD="${SEED_PASSWORD:?Set SEED_PASSWORD for the restored development account}"
-: "${NEO4J_PASSWORD:?Set NEO4J_PASSWORD for the isolated restore environment}"
-
+umask 077
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CHECK="$ROOT/scripts/backup_integrity.py"
 BACKUP_ROOT="${BACKUP_ROOT:-$ROOT/backups}"
-BACKUP_DIR="${1:-$(ls -1d "$BACKUP_ROOT"/*/ 2>/dev/null | sort | tail -1)}"
-BACKUP_DIR="${BACKUP_DIR%/}"
-MANIFEST="$BACKUP_DIR/manifest.json"
-TABLES="$ROOT/scripts/backup-tables.txt"
-DB="systivra_restore_$$"
-PORT="${RESTORE_API_PORT:-18091}"
+BACKUP_DIR="${1:-}"
+if [ -z "$BACKUP_DIR" ]; then
+  for candidate in "$BACKUP_ROOT"/????????T??????Z; do
+    [ ! -f "$candidate/manifest.json" ] || BACKUP_DIR="$candidate"
+  done
+fi
+[ -n "$BACKUP_DIR" ] || { echo "完了済みバックアップがありません" >&2; exit 1; }
+# ハッシュ不一致や欠落は、復号・DB 起動より前に停止する。
+ENCRYPTED="$(python3 "$CHECK" preflight "$BACKUP_DIR")"
+# 訓練専用 DB にだけ一時利用者を作成する。既存の利用者情報や SSO は使わない。
+DRILL_USER="restore-$(openssl rand -hex 12)"
+DRILL_PASSWORD="$(openssl rand -hex 32)"
 KEEP="${KEEP:-0}"
-DATA_TMP="$(mktemp -d /tmp/fumishiru-restore-data.XXXXXX)"
-API_PID=""
-FAIL=0
-LOG="$ROOT/data/phase8/restore-drill.log"
-START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-
-mkdir -p "$(dirname "$LOG")"
-
-say() { printf '%s\n' "$*"; }
-ok()  { printf '  \033[32mok\033[0m   %s\n' "$*"; }
-no()  { printf '  \033[31mFAIL\033[0m %s\n' "$*"; FAIL=1; }
-
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/fumishiru-drill.XXXXXXXX")"
+PG=""
+GRAPH=""
+API=""
+NET=""
 cleanup() {
-  if [ -n "$API_PID" ]; then kill "$API_PID" >/dev/null 2>&1 || true; fi
-  if [ "$KEEP" != "1" ]; then
-    psql -d postgres -q -c "DROP DATABASE IF EXISTS $DB;" >/dev/null 2>&1 || true
-    rm -rf "$DATA_TMP"
+  if [ -n "$API" ]; then docker rm -fv "$API" >/dev/null || true; fi
+  if [ "$KEEP" = 1 ] && [ -n "$PG" ]; then
+    sql -c "UPDATE core.app_user SET is_active=false,password_hash=NULL WHERE login_id='$DRILL_USER'; UPDATE core.session SET revoked_at=now() WHERE revoked_at IS NULL" >/dev/null 2>&1 || true
+    echo "KEEP=1: PG=$PG Neo4j=$GRAPH network=$NET data=$TMP"
+    return
   fi
+  if [ -n "$GRAPH" ]; then docker rm -fv "$GRAPH" >/dev/null || true; fi
+  if [ -n "$PG" ]; then docker rm -fv "$PG" >/dev/null || true; fi
+  if [ -n "$NET" ]; then docker network rm "$NET" >/dev/null || true; fi
+  rm -rf -- "$TMP"
 }
 trap cleanup EXIT
-
-[ -f "$MANIFEST" ] || { say "manifest がありません: $MANIFEST"; exit 1; }
-
-ENCRYPTED=$(python3 -c 'import json,sys;print(int(json.load(open(sys.argv[1])).get("encrypted",False)))' "$MANIFEST")
-DUMP_NAME=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["dump"])' "$MANIFEST")
-ORIG_NAME=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("originals") or "")' "$MANIFEST")
-DUMP_FILE="$BACKUP_DIR/$DUMP_NAME"
-ORIG_FILE="$BACKUP_DIR/$ORIG_NAME"
-ORIG_TAR="$ORIG_FILE"
-
-say "== restore drill =="
-say "backup=$BACKUP_DIR"
-say "db=$DB"
-
-if [ "$ENCRYPTED" = "1" ]; then
-  if [ -z "${BACKUP_ENCRYPTION_KEY:-}" ]; then
-    say "BACKUP_ENCRYPTION_KEY が必要です"
-    exit 1
-  fi
-  openssl enc -d -aes-256-cbc -pbkdf2 \
-    -pass env:BACKUP_ENCRYPTION_KEY -in "$DUMP_FILE" -out "$DATA_TMP/db.pgdump"
-  DUMP_FILE="$DATA_TMP/db.pgdump"
-  if [ -n "$ORIG_NAME" ]; then
-    openssl enc -d -aes-256-cbc -pbkdf2 \
-      -pass env:BACKUP_ENCRYPTION_KEY -in "$ORIG_FILE" -out "$DATA_TMP/originals.tar.gz"
-    ORIG_TAR="$DATA_TMP/originals.tar.gz"
-  fi
-  ok "バックアップを復号"
+trap 'exit 130' INT TERM
+DUMP="$BACKUP_DIR/db.pgdump"
+ORIGINALS="$BACKUP_DIR/originals.tar.gz"
+if [ "$ENCRYPTED" = 1 ]; then
+  : "${BACKUP_ENCRYPTION_KEY:?BACKUP_ENCRYPTION_KEY が必要です}"
+  for name in db.pgdump originals.tar.gz; do
+    openssl enc -d -aes-256-cbc -pbkdf2 -pass env:BACKUP_ENCRYPTION_KEY \
+      -in "$BACKUP_DIR/$name" -out "$TMP/$name"
+  done
+  DUMP="$TMP/db.pgdump"
+  ORIGINALS="$TMP/originals.tar.gz"
 fi
 
-psql -d postgres -q -c "CREATE DATABASE $DB;"
-pg_restore --no-owner --no-privileges -d "$DB" "$DUMP_FILE"
-psql -d "$DB" -v ON_ERROR_STOP=1 -q -f "$ROOT/deployment/postgres/roles.sql"
-psql -d "$DB" -q -c "UPDATE core.session SET revoked_at = now() WHERE revoked_at IS NULL;"
-ok "pg_restore + roles.sql（復元後は全セッションを失効）"
-
-say "== counts =="
-python3 - "$MANIFEST" <<'PY' > /tmp/fumishiru-expected-counts.tsv
-import json, sys
-manifest = json.load(open(sys.argv[1]))
-for table, count in manifest["table_counts"].items():
-    print(f"{table}\t{count}")
-PY
-while IFS=$'\t' read -r table expected; do
-  actual=$(psql -d "$DB" -Atc "SELECT count(*) FROM $table;" | tr -d ' ')
-  if [ "$actual" = "$expected" ]; then
-    ok "$table = $actual"
-  else
-    no "$table expected=$expected actual=$actual"
-  fi
-done < /tmp/fumishiru-expected-counts.tsv
-
-say "== content hashes =="
-python3 - "$MANIFEST" <<'PY' > /tmp/fumishiru-expected-hashes.tsv
-import json, sys
-manifest = json.load(open(sys.argv[1]))
-for table, digest in manifest["content_hashes"].items():
-    print(f"{table}\t{digest}")
-PY
-while IFS=$'\t' read -r table expected; do
-  actual=$(psql -d "$DB" -Atc "SELECT md5(string_agg(id::text, ',' ORDER BY id)) FROM $table;" | tr -d ' ')
-  if [ "$actual" = "$expected" ]; then
-    ok "$table hash"
-  else
-    no "$table hash expected=$expected actual=$actual"
-  fi
-done < /tmp/fumishiru-expected-hashes.tsv
-
-say "== RLS / scope =="
-PID=$(psql -d "$DB" -Atc "SELECT id FROM core.project ORDER BY code LIMIT 1;" | tr -d ' ')
-DOC=$(psql -d "$DB" -Atc "SELECT id FROM corpus.document LIMIT 1;" | tr -d ' ')
-n=$(psql -U systivra_app -d "$DB" -Atc "SELECT count(*) FROM corpus.chunk;" | tail -1)
-[ "$n" = "0" ] && ok "未スコープの chunk は 0 件" || no "未スコープで chunk が見える（$n）"
-n=$(psql -U systivra_app -d "$DB" -Atc "SET app.project_id='$PID'; SELECT count(*) FROM corpus.chunk;" | tail -1)
-expected=$(python3 -c "import json;print(json.load(open('$MANIFEST'))['table_counts']['corpus.chunk'])")
-[ "$n" = "$expected" ] && ok "スコープ内の chunk は $n 件" || no "スコープ内 chunk expected=$expected actual=$n"
-resolved=$(psql -d "$DB" -Atc "SELECT core.project_of('document', '$DOC');" | tr -d ' ')
-[ "$resolved" = "$PID" ] && ok "core.project_of が document を解決" || no "project_of document 不一致"
-
-say "== search / evidence / fact =="
-n=$(psql -d "$DB" -Atc "SELECT count(*) FROM corpus.chunk WHERE fts IS NOT NULL;" | tr -d ' ')
-[ "$n" -gt 0 ] && ok "FTS 列が復元されている（$n 件）" || no "FTS 列が空"
-n=$(psql -d "$DB" -Atc "SELECT count(*) FROM corpus.evidence e JOIN corpus.chunk c ON c.id=e.chunk_id;" | tr -d ' ')
-[ "$n" -gt 0 ] && ok "evidence と chunk の結合が通る（$n 件）" || no "evidence/chunk の結合が 0 件"
-n=$(psql -d "$DB" -Atc "SELECT count(*) FROM (SELECT project_id, revision_id, subject_key, relation, object_key, analysis_engine FROM code.fact WHERE valid_to IS NULL GROUP BY 1,2,3,4,5,6 HAVING count(*) > 1) d;" | tr -d ' ')
-[ "$n" = "0" ] && ok "live Fact の重複 0" || no "live Fact の重複 $n"
-n=$(psql -d "$DB" -Atc "SELECT count(*) FROM core.session WHERE revoked_at IS NULL;" | tr -d ' ')
-[ "$n" = "0" ] && ok "復元後の live session は 0（全失効）" || no "復元後に live session が残る（$n）"
-
-say "== originals =="
-ORIG_SHA=$(python3 -c "import json;print(json.load(open('$MANIFEST')).get('originals_sha256') or '')")
-if [ -n "$ORIG_SHA" ] && [ -f "$ORIG_FILE" ]; then
-  actual=$(shasum -a 256 "$ORIG_FILE" | cut -d' ' -f1)
-  [ "$actual" = "$ORIG_SHA" ] && ok "originals の SHA-256 一致" || no "originals の SHA-256 不一致"
-  tar -xzf "$ORIG_TAR" -C "$DATA_TMP"
-  files=$(find "$DATA_TMP" -type f | wc -l | tr -d ' ')
-  [ "$files" -gt 0 ] && ok "originals を展開できる（$files ファイル）" || no "originals が空"
-else
-  say "  (originals なし)"
+# 旧 CLEAN_ROOM 方式の既存グラフ消去は廃止。使い捨て DB に限る。
+SECRET="$(openssl rand -hex 32)"
+NET="$(docker network create "fumishiru-drill-${SECRET:0:16}")"
+API_IMAGE="${RESTORE_API_IMAGE:-}"
+if [ -z "$API_IMAGE" ]; then
+  docker build --iidfile "$TMP/api-image" -f "$ROOT/deployment/docker/Dockerfile" "$ROOT"
+  API_IMAGE="$(cat "$TMP/api-image")"
 fi
-
-say "== graph rebuild =="
-DATABASE_URL="postgres://systivra_app@localhost:5432/$DB" \
-PORT="$PORT" \
-SESSION_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
-SESSION_COOKIE_SECURE=false \
-PUBLIC_BASE_URL="http://127.0.0.1:$PORT" \
-FUMISHIRU_DATA_DIR="$DATA_TMP" \
-NEO4J_URI="${NEO4J_URI:-bolt://localhost:7687}" \
-NEO4J_USER="${NEO4J_USER:-neo4j}" \
-NEO4J_PASSWORD="$NEO4J_PASSWORD" \
-"$ROOT/target/debug/fumishiru-api" > /tmp/fumishiru-restore-api.log 2>&1 &
-API_PID=$!
-
-for _ in $(seq 1 50); do
-  if curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1; then break; fi
-  sleep 0.2
+START="$(python3 -c 'import time; print(time.monotonic())')"
+PG="$(docker run -d --network "$NET" --network-alias db \
+  -e POSTGRES_DB=drill -e POSTGRES_PASSWORD="$SECRET" pgvector/pgvector:pg16)"
+sql() { docker exec -i "$PG" psql -U postgres -XqAt -v ON_ERROR_STOP=1 -d drill "$@"; }
+for _ in $(seq 1 90); do
+  if docker exec "$PG" pg_isready -h 127.0.0.1 -U postgres -d drill >/dev/null; then break; fi
+  sleep 1
 done
-
-COOKIE="$(mktemp /tmp/fumishiru-restore-cookie.XXXXXX)"
-LOGIN=$(python3 -c 'import json, os; print(json.dumps({"login_id": "alice", "password": os.environ["SEED_PASSWORD"]}))' | curl -s -o /tmp/fumishiru-restore-login.json -w '%{http_code}' \
-  -c "$COOKIE" -H 'Content-Type: application/json' \
-  --data-binary @- \
-  "http://127.0.0.1:$PORT/api/v1/auth/login" || true)
-[ "$LOGIN" = "200" ] && ok "復元 DB のユーザーでログイン" || no "復元 DB のログイン（$LOGIN）"
-
-if [ "${CLEAN_ROOM:-0}" = "1" ]; then
-  cypher-shell -a "${NEO4J_URI:-bolt://localhost:7687}" \
-    -u "${NEO4J_USER:-neo4j}" -p "$NEO4J_PASSWORD" \
-    "MATCH (n {project_id: '$PID'}) DETACH DELETE n" >/dev/null
-  remaining=$(cypher-shell -a "${NEO4J_URI:-bolt://localhost:7687}" \
-    -u "${NEO4J_USER:-neo4j}" -p "$NEO4J_PASSWORD" \
-    --format plain "MATCH (n {project_id: '$PID'}) RETURN count(n)" | tail -1 | tr -d ' ')
-  [ "$remaining" = "0" ] && ok "Neo4j のプロジェクト投影を空にした" || no "Neo4j に $remaining ノードが残る"
-fi
-
-REBUILD=$(curl -s -o /tmp/fumishiru-restore-rebuild.json -w '%{http_code}' \
-  -b "$COOKIE" -X POST "http://127.0.0.1:$PORT/api/v1/projects/$PID/graph/rebuild" || true)
-[ "$REBUILD" = "200" ] && ok "graph rebuild が 200" || no "graph rebuild（$REBUILD）"
-
-STATS=$(curl -s -b "$COOKIE" "http://127.0.0.1:$PORT/api/v1/projects/$PID/graph/stats" || true)
-printf '%s' "$STATS" > /tmp/fumishiru-restore-stats.json
-DRIFT=$(printf '%s' "$STATS" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("drift_rate", 1))' 2>/dev/null || echo 1)
-PGN=$(printf '%s' "$STATS" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("pg_nodes", -1))' 2>/dev/null || echo -1)
-NEON=$(printf '%s' "$STATS" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("neo4j_nodes", -2))' 2>/dev/null || echo -2)
-[ "$DRIFT" = "0.0" ] && [ "$PGN" = "$NEON" ] && ok "Pg/Neo4j の node 数一致・drift 0（$PGN）" || no "graph drift=$DRIFT pg=$PGN neo4j=$NEON"
-
-kill "$API_PID" >/dev/null 2>&1 || true
-API_PID=""
-END_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-RTO_MS=$((END_MS - START_MS))
-
-python3 - "$MANIFEST" "$RTO_MS" "$LOG" "$FAIL" "$DRIFT" "$PGN" "$NEON" "$BACKUP_DIR" <<'PY'
-import json, sys
-manifest_path, rto_ms, log_path, fail, drift, pg_nodes, neo4j_nodes, backup_dir = sys.argv[1:9]
-report = {
-    "backup_dir": backup_dir,
-    "captured_at": json.load(open(manifest_path))["captured_at"],
-    "rto_ms": int(rto_ms),
-    "rto_sec": round(int(rto_ms) / 1000, 2),
-    "rpo_note": "pg_dump の一貫したスナップショット。WAL 継続転送は未実装。",
-    "checks_failed": int(fail),
-    "graph": {"drift_rate": float(drift), "pg_nodes": int(pg_nodes), "neo4j_nodes": int(neo4j_nodes)},
-}
-path = "data/phase8/restore-drill.json"
-with open(path, "w") as handle:
-    json.dump(report, handle, ensure_ascii=False, indent=2)
-    handle.write("\n")
-print(json.dumps(report, ensure_ascii=False))
+docker exec "$PG" pg_isready -h 127.0.0.1 -U postgres -d drill
+# 初期の schema 構成に含まれるロールを取り込み前に用意する。
+sql < "$ROOT/deployment/postgres/roles.sql"
+docker exec -i "$PG" pg_restore -U postgres --exit-on-error --no-owner --no-privileges -d drill < "$DUMP"
+sql < "$ROOT/deployment/postgres/roles.sql"
+python3 "$CHECK" compare "$BACKUP_DIR" --database drill --container "$PG" --originals "$ORIGINALS"
+# まず旧版そのものを検証する。その後に限り隔離した復元先を現行版に更新する。
+# 未記録の履歴は推測しない。指定できる既存版は実際の DDL でも検証される。
+adoption=()
+case "${RESTORE_ADOPT_LEGACY_THROUGH:-}" in
+  "") ;;
+  031|033|035|036) adoption+=("--adopt-legacy-through=$RESTORE_ADOPT_LEGACY_THROUGH") ;;
+  *) echo "既存版の指定が不正です" >&2; exit 1 ;;
+esac
+docker exec "$PG" mkdir -p /tmp/rehearsal/scripts /tmp/rehearsal/deployment
+docker cp "$ROOT/scripts/migrate-catchup.sh" "$PG:/tmp/rehearsal/scripts/"
+docker cp "$ROOT/migrations" "$PG:/tmp/rehearsal/"
+docker cp "$ROOT/deployment/postgres" "$PG:/tmp/rehearsal/deployment/"
+docker exec -e PGUSER=postgres "$PG" bash /tmp/rehearsal/scripts/migrate-catchup.sh drill "${adoption[@]}"
+for role in systivra_app systivra_scheduler; do
+  result="$(sql -c "SET ROLE $role" -f - < "$ROOT/crates/store/src/readiness.sql")"
+  [ "$result" = "$role|t" ] || { echo "更新後の権限・スキーマ不一致: $role" >&2; exit 1; }
+done
+sql <<SQL
+ALTER ROLE systivra_app PASSWORD '$SECRET';
+UPDATE core.session SET revoked_at = now() WHERE revoked_at IS NULL;
+SQL
+[ "$(sql -c 'SELECT count(*) FROM core.session WHERE revoked_at IS NULL')" = 0 ]
+[ "$(sql -c 'SET ROLE systivra_app; SELECT count(*) FROM corpus.chunk')" = 0 ]
+sql -F $'\t' -c "SELECT p.id, (SELECT count(*) FROM corpus.chunk c WHERE c.project_id=p.id)
+                  FROM core.project p WHERE p.deleted_at IS NULL ORDER BY p.id" > "$TMP/projects"
+[ -s "$TMP/projects" ] || { echo "検証対象のプロジェクトがありません" >&2; exit 1; }
+while IFS=$'\t' read -r pid expected; do
+  actual="$(sql -c "SET ROLE systivra_app; SET app.project_id='$pid'; SELECT count(*) FROM corpus.chunk" </dev/null)"
+  [ "$actual" = "$expected" ] || { echo "RLS 件数不一致: $pid" >&2; exit 1; }
+done < "$TMP/projects"
+[ "$(sql -c "SELECT count(*) FROM corpus.document WHERE core.project_of('document', id) IS DISTINCT FROM project_id")" = 0 ]
+[ "$(sql -c 'SELECT count(*) FROM corpus.chunk WHERE fts IS NULL')" = 0 ]
+[ "$(sql -c 'SELECT count(*) FROM corpus.evidence e WHERE e.chunk_id IS NOT NULL AND NOT EXISTS
+  (SELECT 1 FROM corpus.chunk c WHERE c.id=e.chunk_id AND c.project_id=e.project_id)')" = 0 ]
+# 展開に失敗した場合も復旧成功と扱わない。原本は別ディレクトリにのみ展開する。
+python3 - "$ORIGINALS" "$TMP/data" <<'PY'
+import sys, tarfile
+with tarfile.open(sys.argv[1], 'r:gz') as archive:
+    archive.extractall(sys.argv[2], filter='data')
 PY
 
-if [ "$FAIL" -eq 0 ]; then
-  printf '\033[32m復旧訓練 合格（RTO %s 秒）\033[0m\n' "$(python3 -c "print(round($RTO_MS/1000,2))")"
-else
-  printf '\033[31m復旧訓練 失敗\033[0m\n'
-  exit 1
-fi
+GRAPH="$(docker run -d --network "$NET" --network-alias graph \
+  -e NEO4J_AUTH="neo4j/$SECRET" neo4j:5.26-community)"
+ready() { docker exec -e NEO4J_USERNAME=neo4j -e NEO4J_PASSWORD="$SECRET" "$GRAPH" cypher-shell 'RETURN 1' >/dev/null 2>&1; }
+for _ in $(seq 1 60); do
+  if ready; then break; fi
+  sleep 1
+done
+ready || { echo "訓練用 Neo4j の起動失敗" >&2; exit 1; }
+API="$(docker run -d --network "$NET" -p 127.0.0.1::8080 \
+  -e DATABASE_URL="postgres://systivra_app:$SECRET@db:5432/drill" \
+  -e SESSION_SECRET="$(openssl rand -hex 32)" -e SESSION_COOKIE_SECURE=false \
+  -e PUBLIC_BASE_URL=http://127.0.0.1:8080 -e PORT=8080 -e FUMISHIRU_DATA_DIR=/data \
+  -e NEO4J_URI=bolt://graph:7687 -e NEO4J_USER=neo4j -e NEO4J_PASSWORD="$SECRET" "$API_IMAGE")"
+docker cp "$TMP/data/." "$API:/data/"
+docker exec -u 0 "$API" chown -R 10001:10001 /data
+endpoint="$(docker port "$API" 8080/tcp)"
+[[ "$endpoint" =~ ^127\.0\.0\.1:[0-9]+$ ]] || { echo "API 接続先異常" >&2; exit 1; }
+BASE="http://$endpoint"
+call() { curl --noproxy '*' --fail --silent --show-error --max-time 600 "$@"; }
+call --retry 20 --retry-all-errors --retry-delay 1 "$BASE/readyz" >/dev/null
+drill_hash="$(printf '%s\n' "$DRILL_PASSWORD" | docker exec -i "$API" /usr/local/bin/fumishiru-hash-password)"
+sql -v drill_user="$DRILL_USER" -v drill_hash="$drill_hash" <<'SQL'
+WITH created AS (
+  INSERT INTO core.app_user(login_id, display_name, password_hash)
+  VALUES (:'drill_user', '復旧確認専用', :'drill_hash') RETURNING id
+)
+INSERT INTO core.project_member(project_id,user_id,role)
+SELECT p.id,created.id,'OWNER' FROM core.project p CROSS JOIN created WHERE p.deleted_at IS NULL;
+SQL
+printf '{"login_id":"%s","password":"%s"}' "$DRILL_USER" "$DRILL_PASSWORD" | \
+  call -c "$TMP/cookie" -H 'Content-Type: application/json' --data-binary @- "$BASE/api/v1/auth/login" >/dev/null
+while IFS=$'\t' read -r pid expected; do
+  url="$BASE/api/v1/projects/$pid/graph"
+  call -b "$TMP/cookie" -X POST "$url/rebuild" > "$TMP/rebuild.json"
+  call -b "$TMP/cookie" "$url/stats" > "$TMP/stats.json"
+  python3 - "$TMP" "$pid" <<'PY'
+import json, sys
+from pathlib import Path
+root, project = Path(sys.argv[1]), sys.argv[2]
+build = json.loads((root / "rebuild.json").read_text())
+stats = json.loads((root / "stats.json").read_text())
+if build["status"] != "SWITCHED" or stats["drift_rate"] != 0 or any(
+    stats["pg_" + key] != stats["neo4j_" + key] for key in ("nodes", "relationships")
+):
+    sys.exit(f"グラフ検証失敗: {project}")
+with (root / "projects.jsonl").open("a") as out:
+    print(json.dumps({"project": project, "nodes": stats["pg_nodes"],
+                      "relationships": stats["pg_relationships"], "drift_rate": 0}), file=out)
+PY
+done < "$TMP/projects"
+sql -c "UPDATE core.session SET revoked_at=now() WHERE revoked_at IS NULL"
+python3 - "$START" "$BACKUP_DIR" "$TMP" "$ROOT/data/phase8/restore-drill.json" <<'PY'
+import json, sys, time
+from pathlib import Path
+start, backup, tmp, report = sys.argv[1:]
+path = Path(report)
+path.parent.mkdir(parents=True, exist_ok=True)
+result = {"backup_dir": backup, "checks_failed": 0, "rto_sec": round(time.monotonic()-float(start), 2),
+          "projects": [json.loads(row) for row in (Path(tmp)/"projects.jsonl").read_text().splitlines()]}
+path.write_text(json.dumps(result, indent=2)+"\n")
+print(json.dumps(result))
+PY

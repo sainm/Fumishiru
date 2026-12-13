@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# 監査ログの SIEM 転送をローカル受信機で実測する。
+# テスト専用 DB の監査ログを、一時的なローカル受信機へ明示的に再送する。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${MOCK_SIEM_PORT:-11550}"
 OUT="$(mktemp /tmp/fumishiru-siem.XXXXXX)"
 CURSOR="$(mktemp /tmp/fumishiru-cursor.XXXXXX)"
+SINK="http://127.0.0.1:$PORT/audit?test=$(basename "$CURSOR")"
 SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 
 MOCK_SIEM_PORT="$PORT" MOCK_SIEM_OUT="$OUT" MOCK_SIEM_SECRET="$SECRET" \
@@ -20,14 +21,14 @@ done
 
 PGHOST="${PGHOST:-localhost}" PGUSER="${PGUSER:-$(whoami)}" PGDATABASE="${PGDATABASE:-systivra}" \
 AUDIT_CURSOR_FILE="$CURSOR" AUDIT_BATCH_SIZE=10000 \
-AUDIT_WEBHOOK_URL="http://127.0.0.1:$PORT/audit" AUDIT_WEBHOOK_SECRET="$SECRET" \
-  python3 "$ROOT/scripts/audit-forward.py" --once > /tmp/fumishiru-forward-1.json
+AUDIT_WEBHOOK_URL="$SINK" AUDIT_WEBHOOK_SECRET="$SECRET" \
+  python3 "$ROOT/scripts/audit-forward.py" --once --replay-existing > /tmp/fumishiru-forward-1.json
 
 FIRST=$(cat /tmp/fumishiru-forward-1.json)
 LINES=$(wc -l < "$OUT" | tr -d ' ')
 PGHOST="${PGHOST:-localhost}" PGUSER="${PGUSER:-$(whoami)}" PGDATABASE="${PGDATABASE:-systivra}" \
 AUDIT_CURSOR_FILE="$CURSOR" AUDIT_BATCH_SIZE=10000 \
-AUDIT_WEBHOOK_URL="http://127.0.0.1:$PORT/audit" AUDIT_WEBHOOK_SECRET="$SECRET" \
+AUDIT_WEBHOOK_URL="$SINK" AUDIT_WEBHOOK_SECRET="$SECRET" \
   python3 "$ROOT/scripts/audit-forward.py" --once > /tmp/fumishiru-forward-2.json
 SECOND=$(cat /tmp/fumishiru-forward-2.json)
 

@@ -69,11 +69,12 @@ pub(crate) async fn list_members(
         ("uid" = uuid::Uuid, Path, description = "User ID")
     ),
     request_body = UpdateMemberRoleRequest,
-    responses((status = 204), (status = 403, body = contracts::Problem), (status = 404, body = contracts::Problem))
+    responses((status = 204), (status = 400, body = contracts::Problem), (status = 403, body = contracts::Problem), (status = 404, body = contracts::Problem))
 )]
 pub(crate) async fn update_member_role(
     State(state): State<ApiState>,
     scope: ProjectScope,
+    Extension(actor): Extension<app::Authenticated>,
     Extension(trace): Extension<TraceId>,
     Path((_pid, raw_uid)): Path<(String, String)>,
     Json(request): Json<UpdateMemberRoleRequest>,
@@ -84,20 +85,24 @@ pub(crate) async fn update_member_role(
     let user: UserId = raw_uid
         .parse()
         .map_err(|_| ApiError::new(ErrorCode::NotFound, &trace))?;
-    let members = state.app.list_members(scope.project).await.map_err(|e| {
-        tracing::error!(error = %e, "member list failed");
-        ApiError::new(ErrorCode::Internal, &trace)
-    })?;
-    if !members.iter().any(|member| member.user_id == user) {
-        return Err(ApiError::new(ErrorCode::NotFound, &trace));
-    }
     state
         .app
-        .set_member_role(scope.project, user, request.role)
+        .set_member_role(
+            scope.project,
+            actor.user_id,
+            user,
+            request.role,
+            trace.as_str(),
+        )
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "member role update failed");
-            ApiError::new(ErrorCode::Internal, &trace)
+        .map_err(|error| match error {
+            app::AppError::Validation(_)
+            | app::AppError::Forbidden(_)
+            | app::AppError::NotFound(_) => ApiError::from_app(error, &trace),
+            _ => {
+                tracing::error!(error = %error, "member role update failed");
+                ApiError::new(ErrorCode::Internal, &trace)
+            }
         })?;
     Ok(StatusCode::NO_CONTENT)
 }

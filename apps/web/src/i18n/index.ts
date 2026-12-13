@@ -17,6 +17,10 @@ if (savedLanguage !== null) {
   localStorage.setItem(LANGUAGE_KEY, savedLanguage);
 }
 
+i18n.on("languageChanged", (lng) => {
+  document.documentElement.lang = i18n.resolvedLanguage ?? lng;
+});
+
 void i18n.use(initReactI18next).init({
   resources: {
     ja: { translation: ja },

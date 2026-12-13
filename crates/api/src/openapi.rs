@@ -5,7 +5,7 @@ use utoipa::OpenApi;
     info(
         title = "Fumishiru API",
         version = "0.1.0",
-        description = "Fumishiru document, graph, source-code, impact and test-engineering APIs (Phase 1-7 partial)."
+        description = "Fumishiru knowledge management, document import, retrieval, evidence and ontology APIs."
     ),
     paths(
         crate::routes::auth::login,
@@ -38,18 +38,6 @@ use utoipa::OpenApi;
         crate::routes::document::delete_document,
         crate::routes::document::parse,
         crate::routes::document::audit_logs,
-        crate::routes::code::list_repositories,
-        crate::routes::code::create_repository,
-        crate::routes::code::sync_revision,
-        crate::routes::code::list_revisions,
-        crate::routes::code::list_source_files,
-        crate::routes::code::list_analysis_runs,
-        crate::routes::code::create_analysis_run,
-        crate::routes::code::analysis_run,
-        crate::routes::code::list_symbols,
-        crate::routes::code::list_facts,
-        crate::routes::code::source_content,
-        crate::routes::code::source_text,
         crate::routes::index_build::list_index_builds,
         crate::routes::index_build::create_index_build,
         crate::routes::index_build::activate_index_build,
@@ -71,50 +59,6 @@ use utoipa::OpenApi;
         crate::routes::graph::stats,
         crate::routes::graph::rebuild,
         crate::routes::graph::rebuild_abort,
-        crate::routes::impact::create_impact,
-        crate::routes::impact::list_impacts,
-        crate::routes::impact::impact,
-        crate::routes::impact::narrate_impact,
-        crate::routes::impact::impact_markdown,
-        crate::routes::impact::impact_pdf,
-        crate::routes::test::extract_rules,
-        crate::routes::test::derive_plan,
-        crate::routes::test::overview,
-        crate::routes::test::approve_case,
-        crate::routes::test::create_run,
-        crate::routes::test::import_executions,
-        crate::routes::test::expire_artifacts,
-        crate::routes::test::cleanup_run_artifacts,
-        crate::routes::test::recompute_coverage,
-        crate::routes::test::create_defect,
-        crate::routes::ai::register_agent,
-        crate::routes::ai::list_agents,
-        crate::routes::ai::create_agent_run,
-        crate::routes::ai::list_agent_runs,
-        crate::routes::ai::agent_run,
-        crate::routes::ai::cancel_agent_run,
-        crate::routes::ai::ai_overview,
-        crate::routes::ai::register_mcp_server,
-        crate::routes::ai::list_mcp_servers,
-        crate::routes::ai::discover_mcp_server,
-        crate::routes::ai::mcp_tools,
-        crate::routes::ai::create_workflow,
-        crate::routes::ai::list_workflows,
-        crate::routes::ai::workflow_detail,
-        crate::routes::ai::export_workflow,
-        crate::routes::ai::create_workflow_run,
-        crate::routes::ai::list_workflow_runs,
-        crate::routes::ai::workflow_run,
-        crate::routes::ai::list_approvals,
-        crate::routes::ai::decide_approval,
-        crate::routes::inquiry::create_inquiry,
-        crate::routes::inquiry::list_inquiries,
-        crate::routes::inquiry::inquiry,
-        crate::routes::inquiry::inquiry_events,
-        crate::routes::inquiry::inquiry_markdown,
-        crate::routes::inquiry::inquiry_pdf,
-        crate::routes::inquiry::narrate_inquiry,
-        crate::routes::inquiry::derive_inquiry_plan,
         crate::routes::knowledge::search,
         crate::routes::retrieval::retrieval_query,
         crate::routes::retrieval::list_runs,
@@ -130,3 +74,16 @@ use utoipa::OpenApi;
     components(schemas(contracts::Problem, contracts::FieldError))
 )]
 pub struct ApiDoc;
+
+/// An uninterpreted file, not an array of JSON integers.
+pub struct Binary;
+impl utoipa::PartialSchema for Binary {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        use utoipa::openapi::schema::{KnownFormat, ObjectBuilder, SchemaFormat, Type};
+        ObjectBuilder::new()
+            .schema_type(Type::String)
+            .format(Some(SchemaFormat::KnownFormat(KnownFormat::Binary)))
+            .into()
+    }
+}
+impl utoipa::ToSchema for Binary {}

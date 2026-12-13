@@ -1,25 +1,17 @@
 #![forbid(unsafe_code)]
 
-pub mod ai;
-pub mod artifacts;
 pub mod auth;
-pub mod code;
 pub mod document;
 pub mod error;
 pub mod explorer;
 pub mod graph;
 pub mod health;
-pub mod impact;
 pub mod index_build;
-pub mod inquiry;
 pub mod job;
 pub mod knowledge;
-mod mcp_client;
 pub mod parse;
-pub mod report;
 pub mod retrieval;
 pub mod scim;
-pub mod test;
 
 pub use auth::{AuthAudit, AuthError, Authenticated, Credential};
 pub use error::AppError;
@@ -34,11 +26,9 @@ pub fn is_lost_job_claim(error: &AppError) -> bool {
 pub use parse::{ParsePage, ParseTarget};
 pub use store::commit as commit_tx;
 pub use store::{
-    AuditDraft, ChunkDraft, CodeAnalysisRunRow, CodeFactRow, CodeRepositoryRow, CodeRevisionRow,
-    CodeSourceFileRow, CodeSymbolRow, DocumentFilter, EvidenceDraft, JobEvent, JobRow, MemberRow,
-    NewCodeAnalysisRun, NewCodeEvidence, NewCodeFact, NewCodeRepository, NewCodeRevision,
-    NewCodeSymbol, NewDocument, NewJob, NewRevision, NewSourceFile, NodeDraft, RevisionRow,
-    ScimGroupRow, ScimUserRow, SearchFilter, SessionIdentity, SessionRow,
+    AuditDraft, ChunkDraft, DocumentFilter, EvidenceDraft, JobEvent, JobRow, MemberRow,
+    NewDocument, NewJob, NewRevision, NodeDraft, RevisionRow, ScimGroupRow, ScimUserRow,
+    SearchFilter, SessionIdentity, SessionRow,
 };
 
 use std::path::{Path, PathBuf};
@@ -63,28 +53,13 @@ pub(crate) fn branded_path(primary: &str, legacy: &str) -> Option<PathBuf> {
 pub struct App {
     store: Store,
     data_dir: PathBuf,
-    /// 未設定なら `DisabledAiProvider`。生成物を捏造しないための境界。
-    ai: std::sync::Arc<dyn providers::AiProvider>,
 }
 
 impl App {
     pub fn new(store: Store) -> Self {
         let data_dir = branded_path("FUMISHIRU_DATA_DIR", "SYSTIVRA_DATA_DIR")
             .unwrap_or_else(|| PathBuf::from("data"));
-        Self {
-            store,
-            data_dir,
-            ai: std::sync::Arc::from(providers::ai_from_env()),
-        }
-    }
-
-    pub fn with_ai_provider(mut self, ai: std::sync::Arc<dyn providers::AiProvider>) -> Self {
-        self.ai = ai;
-        self
-    }
-
-    pub fn ai(&self) -> &dyn providers::AiProvider {
-        self.ai.as_ref()
+        Self { store, data_dir }
     }
 
     pub fn with_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {

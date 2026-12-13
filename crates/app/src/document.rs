@@ -59,13 +59,72 @@ impl App {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        tokio::fs::write(path, bytes).await?;
-        Ok(())
+        // Write to a sibling, then link without replacement. Readers can never
+        // register a partially written file, and retry cannot change a revision.
+        let tmp = path.with_file_name(format!(".upload-{}", Uuid::new_v4()));
+        let result = async {
+            use tokio::io::AsyncWriteExt;
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .await?;
+            file.write_all(bytes).await?;
+            file.sync_all().await?;
+            drop(file);
+            match tokio::fs::hard_link(&tmp, &path).await {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if tokio::fs::read(&path).await? == bytes {
+                        Ok(())
+                    } else {
+                        Err(AppError::Conflict(ErrorCode::ConflictAlreadyImported))
+                    }
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        .await;
+        let _ = tokio::fs::remove_file(tmp).await;
+        result
     }
 
     pub async fn read_object(&self, object_key: &str) -> Result<Vec<u8>, AppError> {
         let path = self.object_path(object_key)?;
         Ok(tokio::fs::read(path).await?)
+    }
+
+    pub(crate) async fn verified_revision_bytes(
+        &self,
+        revision: &store::RevisionRow,
+    ) -> Result<Vec<u8>, AppError> {
+        let bytes = self.read_object(&revision.object_key).await?;
+        if bytes.len() as i64 != revision.file_size
+            || engine_rag::sha256(&bytes) != revision.content_hash
+        {
+            return Err(AppError::Validation(
+                "原本と登録時のハッシュが一致しません".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    pub async fn verified_parse_object(
+        &self,
+        target: &crate::ParseTarget,
+    ) -> Result<Vec<u8>, AppError> {
+        let mut tx = self.store().begin_scoped(target.project_id).await?;
+        let revision = self
+            .store()
+            .find_revision(&mut tx, target.revision_id.0)
+            .await?
+            .ok_or_else(Self::not_found_document)?;
+        store::commit(tx).await?;
+        if revision.document_id != target.document_id.0 || revision.object_key != target.object_key
+        {
+            return Err(AppError::Validation("解析対象の版が一致しません".into()));
+        }
+        self.verified_revision_bytes(&revision).await
     }
 
     pub fn object_path(&self, object_key: &str) -> Result<std::path::PathBuf, AppError> {
@@ -304,6 +363,9 @@ impl App {
         let revision_id = RevisionId::new();
         let now = Utc::now();
         let mut tx = self.store().begin_scoped(project).await?;
+        if !self.store().lock_document(&mut tx, document_id.0).await? {
+            return Err(Self::not_found_document());
+        }
         let doc = self
             .store()
             .find_document(&mut tx, document_id.0)
@@ -312,15 +374,57 @@ impl App {
         if doc.project_id != project.0 {
             return Err(AppError::NotFound(ErrorCode::NotFoundDocument));
         }
-        if let Some((_existing_document, _)) = self
+        if let Some((existing_document, existing_revision)) = self
             .store()
             .find_revision_by_hash(&mut tx, &content_hash)
             .await?
         {
-            return Err(AppError::Conflict(ErrorCode::ConflictAlreadyImported));
+            let mut old = self
+                .store()
+                .find_revision(&mut tx, existing_revision)
+                .await?
+                .ok_or_else(Self::not_found_document)?;
+            if existing_document != document_id.0
+                || old.status != "SUPERSEDED"
+                || old.parsed_at.is_some()
+                || !old.mime_type.eq_ignore_ascii_case(&mime_type)
+            {
+                return Err(AppError::Conflict(ErrorCode::ConflictAlreadyImported));
+            }
+            // This is a retry of an immutable version, not a new source label or object.
+            self.verified_revision_bytes(&old).await?;
+            self.store()
+                .supersede_pending_revision(&mut tx, document_id.0)
+                .await?;
+            if !self
+                .store()
+                .reopen_unparsed_revision(&mut tx, document_id.0, existing_revision)
+                .await?
+            {
+                return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
+            }
+            self.store().append_audit(&mut tx, &store::AuditDraft {
+                project_id: Some(project.0), actor_type: "USER".into(),
+                actor_id: auth.user_id.to_string(), action: "document.revision.reopen".into(),
+                target_type: Some("document".into()), target_id: Some(document_id.to_string()),
+                input_digest: Some(content_hash), result: "SUCCESS".into(),
+                detail: json!({"revision_id":existing_revision, "source_revision":old.source_revision}),
+                trace_id: trace,
+            }).await?;
+            store::commit(tx).await?;
+            old.status = "PENDING".into();
+            old.parse_status = "NOT_PARSED".into();
+            return Ok(RegisterRevisionResponse {
+                revision: Self::revision_summary(&old),
+                next: NextLinks {
+                    parse: format!(
+                        "/api/v1/documents/{document_id}/revisions/{existing_revision}:parse"
+                    ),
+                },
+            });
         }
         self.store()
-            .demote_current_revision(&mut tx, document_id.0)
+            .supersede_pending_revision(&mut tx, document_id.0)
             .await?;
         self.store()
             .insert_revision(
@@ -336,9 +440,6 @@ impl App {
                     acquired_at: now,
                 },
             )
-            .await?;
-        self.store()
-            .activate_revision(&mut tx, document_id.0, revision_id.0)
             .await?;
         self.store()
             .append_audit(
@@ -369,7 +470,7 @@ impl App {
                 id: revision_id,
                 source_revision: req.source_revision,
                 content_hash: engine_rag::hash_to_sha256(&content_hash),
-                status: "CURRENT".into(),
+                status: "PENDING".into(),
                 acquired_at: now,
                 parsed_at: None,
                 file_size: meta.len() as i64,
@@ -441,7 +542,7 @@ impl App {
         if revision.document_id != document_id.0 {
             return Err(AppError::NotFound(ErrorCode::NotFoundDocument));
         }
-        let bytes = self.read_object(&revision.object_key).await?;
+        let bytes = self.verified_revision_bytes(&revision).await?;
         Ok((bytes, revision.mime_type))
     }
 
@@ -461,6 +562,12 @@ impl App {
             return Err(AppError::Forbidden("document:write がありません".into()));
         }
         let mut tx = self.store().begin_scoped(project).await?;
+        self.store()
+            .lock_index_publication(&mut tx, project.0)
+            .await?;
+        if !self.store().lock_document(&mut tx, document_id.0).await? {
+            return Err(Self::not_found_document());
+        }
         let doc = self
             .store()
             .find_document(&mut tx, document_id.0)
@@ -477,12 +584,22 @@ impl App {
         if revision.document_id != document_id.0 {
             return Err(AppError::NotFound(ErrorCode::NotFoundDocument));
         }
+        if revision.parsed_at.is_none() || revision.status == "PENDING" {
+            return Err(AppError::Validation("未解析の版は有効化できません".into()));
+        }
+        self.verified_revision_bytes(&revision).await?;
         let previous = self
             .store()
             .current_revision_of(&mut tx, document_id.0)
             .await?;
         self.store()
             .activate_revision(&mut tx, document_id.0, revision_id.0)
+            .await?;
+        let (model, _, model_rev) = self
+            .store()
+            .active_embedding_model(&mut tx, project.0)
+            .await?;
+        self.fill_missing_embeddings(&mut tx, project, model, &model_rev)
             .await?;
         if let Some(previous) = previous {
             if previous != revision_id.0 {
@@ -674,7 +791,7 @@ impl App {
             .await?
             .ok_or(AppError::NotFound(ErrorCode::NotFoundDocument))?;
         store::commit(tx).await?;
-        let bytes = self.read_object(&revision.object_key).await?;
+        let bytes = self.verified_revision_bytes(&revision).await?;
         Ok((bytes, revision.mime_type))
     }
 
@@ -743,6 +860,9 @@ impl App {
         }
 
         let mut tx = self.store().begin_scoped(project).await?;
+        if !self.store().lock_document(&mut tx, document_id.0).await? {
+            return Err(Self::not_found_document());
+        }
         let doc = self
             .store()
             .find_document(&mut tx, document_id.0)
@@ -757,12 +877,51 @@ impl App {
             return Err(AppError::NotFound(ErrorCode::NotFoundDocument));
         }
 
-        let key = idempotency_key.unwrap_or_else(|| format!("parse:{}", revision_id.0));
+        if !matches!(revision.status.as_str(), "CURRENT" | "PENDING") {
+            return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
+        }
+        let epoch = self.store().parse_epoch(&mut tx, revision_id.0).await?;
+        let key = idempotency_key.unwrap_or_else(|| {
+            if epoch == 0 {
+                format!("parse:{}", revision_id.0)
+            } else {
+                format!("parse:{}:{epoch}", revision_id.0)
+            }
+        });
+        if key.trim().is_empty() || key.len() > 256 {
+            return Err(AppError::Validation(
+                "Idempotency-Key は 1～256 バイトで指定してください".into(),
+            ));
+        }
+        // Serialize the same key even across documents before creating any run.
+        self.store()
+            .lock_import_key(&mut tx, project.0, &format!("parse:{key}"))
+            .await?;
+        let fingerprint = URL_SAFE_NO_PAD.encode(engine_rag::sha256(
+            format!(
+                "DOCUMENT_PARSE:{document_id}:{revision_id}:{epoch}:{}",
+                URL_SAFE_NO_PAD.encode(&revision.content_hash)
+            )
+            .as_bytes(),
+        ));
+
         if let Some(existing) = self
             .store()
             .find_job_by_idempotency(&mut tx, project.0, &key)
             .await?
         {
+            let same_target = existing.kind == "DOCUMENT_PARSE"
+                && existing.input["document_id"] == json!(document_id)
+                && existing.input["revision_id"] == json!(revision_id)
+                && match existing.input.get("request_hash") {
+                    Some(prior) => prior == &json!(fingerprint),
+                    None => {
+                        epoch == 0 && existing.input["object_key"] == json!(revision.object_key)
+                    }
+                };
+            if !same_target {
+                return Err(AppError::Conflict(ErrorCode::ConflictIdempotencyKey));
+            }
             store::commit(tx).await?;
             return Ok(ParseAcceptedResponse {
                 job_id: domain::JobId(existing.id),
@@ -788,6 +947,7 @@ impl App {
             .await?;
         let input = json!({
             "project_id": project,
+            "request_hash": fingerprint,
             "document_id": document_id,
             "revision_id": revision_id,
             "parse_run_id": parse_run_id,
@@ -808,6 +968,10 @@ impl App {
             )
             .await?;
 
+        if !enqueued.created {
+            // Roll back the provisional run if a different producer won.
+            return Err(AppError::Conflict(ErrorCode::ConflictIdempotencyKey));
+        }
         self.store()
             .append_audit(
                 &mut tx,
@@ -838,305 +1002,9 @@ impl App {
             mode: "FULL".into(),
         })
     }
-
-    pub async fn enqueue_bulk_import(
-        &self,
-        auth: &Authenticated,
-        project: ProjectId,
-        req: BulkImportRequest,
-        trace: Option<String>,
-    ) -> Result<BulkImportResponse, AppError> {
-        let role = self
-            .role_in(auth.user_id, project)
-            .await?
-            .ok_or(AppError::NotFound(ErrorCode::NotFoundDocument))?;
-        if !Permission::DocumentIngest.access_for(role).can_write() {
-            return Err(AppError::Forbidden("document:write がありません".into()));
-        }
-
-        let manifest_key = self.manifest_key(&req.manifest_url)?;
-        let path = self.data_dir().join(&manifest_key);
-        let content = tokio::fs::read(&path)
-            .await
-            .map_err(|_| AppError::Validation("manifest を読み込めません".into()))?;
-        let estimated_files = content
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.iter().all(|byte| byte.is_ascii_whitespace()))
-            .count() as i64;
-        let idempotency_key = format!(
-            "bulk:{manifest_key}:{}:{:?}:{:?}",
-            content.len(),
-            req.mode,
-            req.on_duplicate
-        );
-        let input = json!({
-            "project_id": project,
-            "manifest_key": manifest_key,
-            "mode": req.mode,
-            "on_duplicate": req.on_duplicate,
-        });
-
-        let mut tx = self.store().begin_scoped(project).await?;
-        let enqueued = self
-            .store()
-            .enqueue_job(
-                &mut tx,
-                &store::NewJob {
-                    project_id: project.0,
-                    kind: "BULK_IMPORT".into(),
-                    idempotency_key,
-                    input,
-                },
-            )
-            .await?;
-        self.store()
-            .append_audit(
-                &mut tx,
-                &store::AuditDraft {
-                    project_id: Some(project.0),
-                    actor_type: "USER".into(),
-                    actor_id: auth.user_id.to_string(),
-                    action: "document.bulk_import".into(),
-                    target_type: Some("job".into()),
-                    target_id: Some(enqueued.job.id.to_string()),
-                    input_digest: None,
-                    result: "QUEUED".into(),
-                    detail: json!({
-                        "manifest_key": manifest_key,
-                        "estimated_files": estimated_files,
-                        "mode": req.mode,
-                        "on_duplicate": req.on_duplicate,
-                    }),
-                    trace_id: trace,
-                },
-            )
-            .await?;
-        store::commit(tx).await?;
-
-        Ok(BulkImportResponse {
-            job_id: JobId(enqueued.job.id),
-            status: JobStatus::parse(&enqueued.job.status).unwrap_or(JobStatus::Queued),
-            estimated_files,
-            links: JobLinks {
-                events: format!("/api/v1/jobs/{}/events", enqueued.job.id),
-            },
-        })
-    }
-
-    pub fn manifest_key(&self, manifest_url: &str) -> Result<String, AppError> {
-        let raw = manifest_url.strip_prefix("file://").unwrap_or(manifest_url);
-        let path = std::path::Path::new(raw);
-        let data_dir = self
-            .data_dir()
-            .canonicalize()
-            .unwrap_or_else(|_| self.data_dir().to_path_buf());
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            data_dir.join(path)
-        };
-        let canonical = candidate
-            .canonicalize()
-            .map_err(|_| AppError::Validation("manifest が見つかりません".into()))?;
-        let relative = canonical.strip_prefix(&data_dir).map_err(|_| {
-            AppError::Validation("manifest はデータディレクトリ内に置いてください".into())
-        })?;
-        let key = relative.to_string_lossy().replace('\\', "/");
-        if key.is_empty() || key.contains("..") {
-            return Err(AppError::Validation("manifest のパスが不正です".into()));
-        }
-        Ok(key)
-    }
-
-    pub async fn bulk_import_entry(
-        &self,
-        project: ProjectId,
-        entry: BulkEntry,
-        mode: BulkImportMode,
-        on_duplicate: BulkDuplicate,
-        parent_job: Uuid,
-        line: usize,
-    ) -> Result<BulkEntryOutcome, AppError> {
-        if entry.title.trim().is_empty() {
-            return Err(AppError::Validation("title は必須です".into()));
-        }
-        let mime_type = mime_for_filename(&entry.filename)?;
-        if entry.bytes.is_empty() {
-            return Err(AppError::Validation("空のファイルは登録できません".into()));
-        }
-        if entry.bytes.len() as u64 > MAX_UPLOAD_BYTES {
-            return Err(AppError::Validation(
-                "ファイルサイズが上限を超えています".into(),
-            ));
-        }
-        let content_hash = engine_rag::sha256(&entry.bytes);
-
-        let mut tx = self.store().begin_scoped(project).await?;
-        if let Some((document_id, revision_id)) = self
-            .store()
-            .find_revision_by_hash(&mut tx, &content_hash)
-            .await?
-        {
-            if on_duplicate == BulkDuplicate::Fail {
-                return Err(AppError::Conflict(ErrorCode::ConflictAlreadyImported));
-            }
-            if mode != BulkImportMode::Reindex {
-                store::commit(tx).await?;
-                return Ok(BulkEntryOutcome::SkippedDuplicate);
-            }
-            let revision = self
-                .store()
-                .find_revision(&mut tx, revision_id)
-                .await?
-                .ok_or(AppError::NotFound(ErrorCode::NotFoundDocument))?;
-            let (parser, version) = parser_for_mime(&revision.mime_type);
-            let parse_run_id = self
-                .store()
-                .insert_parse_run(&mut tx, revision_id, parser, version)
-                .await?;
-            let input = json!({
-                "project_id": project,
-                "document_id": document_id,
-                "revision_id": revision_id,
-                "parse_run_id": parse_run_id,
-                "object_key": revision.object_key,
-                "mime_type": revision.mime_type,
-                "file_size": revision.file_size,
-            });
-            self.store()
-                .enqueue_job(
-                    &mut tx,
-                    &store::NewJob {
-                        project_id: project.0,
-                        kind: "DOCUMENT_PARSE".into(),
-                        idempotency_key: format!("bulk:{parent_job}:{line}:parse"),
-                        input,
-                    },
-                )
-                .await?;
-            store::commit(tx).await?;
-            return Ok(BulkEntryOutcome::Reindexed {
-                document_id,
-                revision_id,
-            });
-        }
-
-        let object_key = self.new_object_key(project, &entry.filename);
-        self.put_object(&object_key, &entry.bytes).await?;
-        let document_id = DocumentId::new();
-        let revision_id = RevisionId::new();
-        let now = Utc::now();
-        self.store()
-            .insert_document(
-                &mut tx,
-                &store::NewDocument {
-                    id: document_id.0,
-                    project_id: project.0,
-                    doc_type: entry.doc_type.as_str().to_string(),
-                    title: engine_rag::normalize_nfc(entry.title.trim()),
-                    business_domain: entry.business_domain,
-                    acl_groups: entry.acl_groups,
-                },
-            )
-            .await?;
-        self.store()
-            .insert_revision(
-                &mut tx,
-                &store::NewRevision {
-                    id: revision_id.0,
-                    document_id: document_id.0,
-                    source_revision: entry.source_revision,
-                    content_hash: content_hash.clone(),
-                    object_key: object_key.clone(),
-                    file_size: entry.bytes.len() as i64,
-                    mime_type: mime_type.clone(),
-                    acquired_at: now,
-                },
-            )
-            .await?;
-        self.store()
-            .set_current_revision(&mut tx, document_id.0, revision_id.0)
-            .await?;
-
-        let (parser, version) = parser_for_mime(&mime_type);
-        let parse_run_id = self
-            .store()
-            .insert_parse_run(&mut tx, revision_id.0, parser, version)
-            .await?;
-        let input = json!({
-            "project_id": project,
-            "document_id": document_id,
-            "revision_id": revision_id,
-            "parse_run_id": parse_run_id,
-            "object_key": object_key,
-            "mime_type": mime_type,
-            "file_size": entry.bytes.len(),
-        });
-        let child = self
-            .store()
-            .enqueue_job(
-                &mut tx,
-                &store::NewJob {
-                    project_id: project.0,
-                    kind: "DOCUMENT_PARSE".into(),
-                    idempotency_key: format!("bulk:{parent_job}:{line}:parse"),
-                    input,
-                },
-            )
-            .await?;
-        self.store()
-            .append_audit(
-                &mut tx,
-                &store::AuditDraft {
-                    project_id: Some(project.0),
-                    actor_type: "SYSTEM".into(),
-                    actor_id: "fumishiru-worker".into(),
-                    action: "document.bulk_import.registered".into(),
-                    target_type: Some("document".into()),
-                    target_id: Some(document_id.to_string()),
-                    input_digest: Some(content_hash),
-                    result: "QUEUED".into(),
-                    detail: json!({
-                        "filename": entry.filename,
-                        "line": line,
-                        "job_id": child.job.id,
-                    }),
-                    trace_id: None,
-                },
-            )
-            .await?;
-        store::commit(tx).await?;
-
-        Ok(BulkEntryOutcome::Queued {
-            document_id: document_id.0,
-            revision_id: revision_id.0,
-        })
-    }
 }
 
-#[derive(Debug, Clone)]
-pub struct BulkEntry {
-    pub doc_type: DocType,
-    pub title: String,
-    pub business_domain: Option<String>,
-    pub acl_groups: Vec<String>,
-    pub source_revision: Option<String>,
-    pub filename: String,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BulkEntryOutcome {
-    Queued {
-        document_id: Uuid,
-        revision_id: Uuid,
-    },
-    Reindexed {
-        document_id: Uuid,
-        revision_id: Uuid,
-    },
-    SkippedDuplicate,
-}
+mod bulk;
 
 fn mime_for_filename(filename: &str) -> Result<String, AppError> {
     let lower = filename.to_ascii_lowercase();
@@ -1200,4 +1068,48 @@ fn decode_cursor(cursor: &str) -> Result<(Option<DateTime<Utc>>, Option<Uuid>), 
         .and_then(|v| v.parse::<Uuid>().ok())
         .ok_or_else(|| AppError::Validation("cursor が不正です".into()))?;
     Ok((Some(time), Some(id)))
+}
+
+#[cfg(test)]
+mod immutable_object_tests {
+    use super::*;
+    #[tokio::test]
+    async fn identical_retry_is_safe_and_overwrite_is_refused() {
+        let root = std::env::temp_dir().join(format!("fumishiru-immutable-{}", Uuid::new_v4()));
+        let app = App::from_database_url("postgres://localhost/unused")
+            .unwrap()
+            .with_data_dir(&root);
+        let key = "raw/fixture/doc.pdf";
+        app.put_object(key, b"first").await.unwrap();
+        app.put_object(key, b"first").await.unwrap();
+        assert!(matches!(
+            app.put_object(key, b"different").await,
+            Err(AppError::Conflict(_))
+        ));
+        assert_eq!(app.read_object(key).await.unwrap(), b"first");
+        let mut row = store::RevisionRow {
+            id: Uuid::new_v4(),
+            document_id: Uuid::new_v4(),
+            source_revision: None,
+            content_hash: engine_rag::sha256(b"first"),
+            object_key: key.into(),
+            file_size: 5,
+            mime_type: PDF_MIME.into(),
+            status: "CURRENT".into(),
+            parser: None,
+            parser_version: None,
+            acquired_at: Utc::now(),
+            parsed_at: None,
+            page_count: 0,
+            chunk_count: 0,
+            parse_status: "NOT_PARSED".into(),
+        };
+        assert_eq!(app.verified_revision_bytes(&row).await.unwrap(), b"first");
+        row.content_hash = engine_rag::sha256(b"other");
+        assert!(matches!(
+            app.verified_revision_bytes(&row).await,
+            Err(AppError::Validation(_))
+        ));
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
 }

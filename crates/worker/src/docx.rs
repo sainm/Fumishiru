@@ -166,13 +166,14 @@ pub fn read(
 
         let mut chunks = Vec::new();
         let mut evidence = Vec::new();
-        for (text, locator, chunk_type) in render_section(section) {
+        for (text, locator, chunk_type, original) in render_section(section) {
             let (draft, item) = drafts_for_chunk(
                 project_id,
                 document_id,
                 revision_id,
                 object_key,
                 &text,
+                &original,
                 locator,
                 chunk_type,
                 chunk_ordinal,
@@ -360,7 +361,7 @@ fn table_rows(table: &Node) -> Vec<Vec<String>> {
         .collect()
 }
 
-fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, String)> {
+fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, String, String)> {
     let mut out = Vec::new();
     let prefix = if section.heading_path.is_empty() {
         "【本文】".to_string()
@@ -368,6 +369,7 @@ fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, Stri
         format!("【{}】", section.heading_path.join(" / "))
     };
 
+    let heading = format!("{prefix}\n");
     let mut current = String::new();
     let mut first_paragraph = None;
     for (paragraph_index, text) in &section.paragraphs {
@@ -377,6 +379,10 @@ fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, Stri
             format!("{current}\n\n{text}")
         };
         if !current.is_empty() && engine_rag::tokenize(&candidate).len() as i32 > CHUNK_TOKENS {
+            let original = current
+                .strip_prefix(&heading)
+                .unwrap_or(&current)
+                .to_owned();
             out.push((
                 current,
                 json!({
@@ -385,6 +391,7 @@ fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, Stri
                     "paragraph": first_paragraph.unwrap_or(0) + 1,
                 }),
                 "TEXT".to_string(),
+                original,
             ));
             current = format!("{prefix}\n{text}");
             first_paragraph = Some(*paragraph_index);
@@ -396,6 +403,10 @@ fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, Stri
         }
     }
     if !current.is_empty() {
+        let original = current
+            .strip_prefix(&heading)
+            .unwrap_or(&current)
+            .to_owned();
         out.push((
             current,
             json!({
@@ -404,6 +415,7 @@ fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, Stri
                 "paragraph": first_paragraph.unwrap_or(0) + 1,
             }),
             "TEXT".to_string(),
+            original,
         ));
     }
 
@@ -431,6 +443,10 @@ fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, Stri
                     "row_end": start + rows.len(),
                 }),
                 "TABLE".to_string(),
+                rows.iter()
+                    .map(|row| row.join("\t"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
             ));
         }
     }
@@ -449,6 +465,7 @@ fn drafts_for_chunk(
     revision_id: Uuid,
     object_key: &str,
     text: &str,
+    original: &str,
     locator: serde_json::Value,
     chunk_type: String,
     ordinal: i32,
@@ -506,8 +523,8 @@ fn drafts_for_chunk(
         revision_id: Some(revision_id),
         chunk_id: Some(chunk_id),
         locator,
-        quote: normalized,
-        quote_hash: engine_rag::quote_hash(text),
+        quote: engine_rag::normalize_nfc(original),
+        quote_hash: engine_rag::quote_hash(original),
         resolution: "RESOLVED".into(),
         confidence: 1.0,
     };
@@ -570,6 +587,14 @@ mod tests {
             ingest.pages.iter().map(|p| &p.label).collect::<Vec<_>>()
         );
         assert_eq!(ingest.pages[0].label, "3. 画面設計");
+        assert_eq!(
+            ingest.pages[0].evidence[0].quote,
+            "住所は全角20文字以内とする。"
+        );
+        assert_eq!(
+            ingest.pages[1].evidence[1].quote,
+            "項目\t制約\n住所\t全角20文字"
+        );
         assert_eq!(ingest.pages[1].label, "3. 画面設計 / 3.2 入力チェック");
         assert!(ingest.pages[0].chunks[0].text.contains("【3. 画面設計】"));
         let table_chunk = ingest.pages[1]

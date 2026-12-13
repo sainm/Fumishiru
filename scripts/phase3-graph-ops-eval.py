@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Phase 3 投影運用の受入（detail/07 §5–§7 / G-06 / G-07 / G-09 * 複数 projector）。
 
-前提: 001〜028 適用済み DB（既定 systivra_phase6_verify）、API（既定 18088、
+前提: 全 migration 適用済みの使い捨て DB（例 fumishiru_verify）、API（既定 18088、
 NEO4J 有効・GRAPH_REBUILD_BATCH / GRAPH_REBUILD_STEP_DELAY_MS 設定済み）、
 Neo4j（bolt://localhost:7687）。worker は本スクリプトが起動する。
 
-  PGHOST=localhost PGUSER=sainm PGDATABASE=systivra_phase6_verify \
+  PGHOST=localhost PGUSER=<admin> PGDATABASE=fumishiru_verify \
   FUMISHIRU_BASE_URL=http://127.0.0.1:18088 python3 scripts/phase3-graph-ops-eval.py
 """
 
 from __future__ import annotations
 
-import importlib.util
+import kb_eval as kb
 import json
 import os
 import pathlib
@@ -22,21 +22,10 @@ import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location(
-    "p6failure", ROOT / "scripts" / "phase6-failure-eval.py"
-)
-p6 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(p6)
+
 
 REPORT_DIR = ROOT / "data" / "phase3-graph-ops"
-NEO4J = ["cypher-shell", "-a", "bolt://localhost:7687", "-u", "neo4j", "-p", "neo4j", "--format", "plain"]
-
-RULES = [
-    {"kind": "SPEC", "field_ref": "user.name", "text": "必須項目", "evidence_ids": []},
-    {"kind": "SPEC", "field_ref": "user.memo", "text": "全角20文字以内", "evidence_ids": []},
-    {"kind": "SPEC", "field_ref": "user.code",
-     "text": "pattern=\"^[ぁ-ん]+$\" 正規表現", "evidence_ids": []},
-]
+NEO4J = kb.NEO4J
 
 
 def cypher(query: str) -> list[str]:
@@ -64,65 +53,41 @@ def shadow_nodes(pid: str) -> int:
     return int(rows[-1])
 
 
-def pending() -> int:
-    return int(p6.psql(
-        "SELECT count(*) FROM core.outbox_event WHERE published_at IS NULL AND NOT dead_letter;"
+def pending(pid: str) -> int:
+    return stats(pid)["pending_events"]
+
+
+def dead(pid: str) -> int:
+    return int(kb.psql(
+        "SELECT count(*) FROM core.outbox_event WHERE dead_letter "
+        f"AND graph_meta.is_kb_event(event_type,payload) AND payload->>'project_id'='{pid}';"
     ))
 
 
-def dead() -> int:
-    return int(p6.psql("SELECT count(*) FROM core.outbox_event WHERE dead_letter;"))
-
-
 def stats(pid: str) -> dict:
-    return p6.call("GET", f"/projects/{pid}/graph/stats")
+    return kb.call("GET", f"/projects/{pid}/graph/stats")
 
 
-def reset(pid: str) -> None:
-    p6.reset()
-    p6.psql("DELETE FROM core.outbox_dead_letter;")
-    p6.psql("DELETE FROM core.outbox_event;")
-    p6.psql(f"DELETE FROM graph_meta.relationship WHERE project_id = '{pid}';")
-    p6.psql(f"DELETE FROM graph_meta.entity WHERE project_id = '{pid}';")
-    p6.psql(f"DELETE FROM graph_meta.projection_build WHERE project_id = '{pid}';")
-    p6.psql(f"DELETE FROM graph_meta.projection_drift WHERE project_id = '{pid}';")
-    p6.psql(f"DELETE FROM graph_meta.projection_state WHERE project_id = '{pid}';")
-    cypher(f"MATCH (e:Entity) WHERE e.project_id = '{pid}' DETACH DELETE e")
-
-
-def derive_plan(pid: str, name: str) -> None:
-    impact_id = "d0000000-0000-4000-8000-0000000000bb"
-    report = {
-        "items": [
-            {"item_id": "e0000000-0000-4000-8000-0000000000c1",
-             "label": "ユーザ編集画面", "category": "SCREENS", "why": "変更画面"},
-            {"item_id": "e0000000-0000-4000-8000-0000000000c2",
-             "label": "UserService.save", "category": "CODE", "why": "変更 Method"},
-        ],
-        "degraded": [],
-        "approval_state": "DRAFT",
-    }
-    p6.psql(
-        "INSERT INTO impact.assessment_draft (id, project_id, input, status, report) "
-        f"VALUES ('{impact_id}', '{pid}', '{{}}', 'SUCCEEDED', {p6.dollar(report)}) "
-        "ON CONFLICT (id) DO UPDATE SET report = EXCLUDED.report;"
-    )
-    p6.call(
-        "POST",
-        f"/projects/{pid}/test/plans:derive",
-        {"impact_id": impact_id, "name": name, "max_drafts": 50},
-    )
+def enqueue_document(pid: str) -> str:
+    if stats(pid)["pg_nodes"] or neo4j_counts(pid) != (0, 0) or pending(pid) or dead(pid):
+        raise RuntimeError("空の評価用プロジェクトと Neo4j を指定してください")
+    data = (ROOT / "tests/fixtures/walking_skeleton_100p.pdf").read_bytes()
+    key = kb.upload(pid, data, "graph-eval.pdf", "application/pdf")
+    document = kb.call("POST", f"/projects/{pid}/documents", {
+        "object_key": key, "doc_type": "BASIC_DESIGN", "title": "投影評価",
+        "mime_type": "application/pdf", "source_revision": "v1",
+    })["document"]
+    revision = document["current_revision"]["id"]
+    kb.parse(document["id"], revision)
+    return revision
 
 
 def start_worker(worker_id: str, claim_limit: int = 5000) -> subprocess.Popen:
     env = dict(os.environ)
     env.update({
-        "DATABASE_URL": f"postgres://systivra_scheduler@localhost:5432/{p6.DB}",
+        "DATABASE_URL": f"postgres://systivra_scheduler@localhost:5432/{kb.DB}",
         "WORKER_TICK_SEC": "1",
         "FUMISHIRU_DATA_DIR": str(ROOT / "data"),
-        "NEO4J_URI": "bolt://localhost:7687",
-        "NEO4J_USER": "neo4j",
-        "NEO4J_PASSWORD": "neo4j",
         "WORKER_ID": worker_id,
         "GRAPH_CLAIM_LIMIT": str(claim_limit),
     })
@@ -158,21 +123,19 @@ def wait_for(condition, timeout: float, what: str):
 
 def main() -> int:
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
-    login = p6.call("POST", "/auth/login", {"login_id": p6.LOGIN_ID, "password": p6.PASSWORD})
+    login = kb.call("POST", "/auth/login", {"login_id": kb.LOGIN_ID, "password": kb.PASSWORD})
     pid = login["memberships"][0]["project_id"]
-    reset(pid)
+    revision = enqueue_document(pid)
     results: dict = {}
-
-    p6.call("POST", f"/projects/{pid}/test/rules:extract", {"sources": RULES})
-    derive_plan(pid, "graph-ops")
-
     worker = start_worker("w1")
     try:
-        wait_for(lambda: pending() == 0, 30, "initial projection drain")
+        if kb.wait_parse(revision) != "SUCCEEDED":
+            raise RuntimeError("文書解析に失敗しました")
+        wait_for(lambda: pending(pid) == 0, 30, "initial projection drain")
     finally:
         log = stop_worker(worker)
     assert "graph outbox projected" in log, log[-1500:]
-    assert dead() == 0
+    assert dead(pid) == 0
     base = stats(pid)
     neo = neo4j_counts(pid)
     assert (base["pg_nodes"], base["pg_relationships"]) == neo, (base, neo)
@@ -188,7 +151,7 @@ def main() -> int:
 
     def rebuild() -> None:
         try:
-            outcome["response"] = p6.call("POST", f"/projects/{pid}/graph/rebuild")
+            outcome["response"] = kb.call("POST", f"/projects/{pid}/graph/rebuild")
         except Exception as error:  # noqa: BLE001
             outcome["error"] = str(error)
 
@@ -230,7 +193,7 @@ def main() -> int:
         15,
         "build start for abort",
     )
-    abort = p6.call("POST", f"/projects/{pid}/graph/rebuild/abort")
+    abort = kb.call("POST", f"/projects/{pid}/graph/rebuild/abort")
     thread.join(timeout=30)
     assert abort["status"] == "ABORTED", abort
     assert outcome.get("response", {}).get("status") == "ABORTED", outcome
@@ -247,23 +210,31 @@ def main() -> int:
     }
     print("ok abort_rebuild")
 
-    derive_plan(pid, "graph-ops-multi")
-    before = pending()
+    # 同一版の通知を複製し、再送と複数 worker の受領を検査する。
+    kb.psql(
+        "INSERT INTO core.outbox_event(aggregate,aggregate_id,event_type,payload) "
+        "SELECT aggregate,aggregate_id,event_type,payload FROM core.outbox_event "
+        f"WHERE payload->>'project_id'='{pid}' AND payload->>'revision'='{revision}' "
+        "AND graph_meta.is_kb_event(event_type,payload) AND published_at IS NOT NULL ORDER BY seq;"
+    )
+    before = pending(pid)
     assert before > 10, before
-    p6.psql(
+    kb.psql(
         "UPDATE core.outbox_event SET locked_by = 'dead-worker', "
         "locked_until = now() - interval '1 minute' "
         "WHERE seq = (SELECT min(seq) FROM core.outbox_event "
-        "WHERE published_at IS NULL AND NOT dead_letter);"
+        "WHERE published_at IS NULL AND NOT dead_letter AND graph_meta.is_kb_event(event_type,payload) "
+        f"AND payload->>'project_id'='{pid}');"
     )
     w1 = start_worker("w1", claim_limit=25)
     w2 = start_worker("w2", claim_limit=25)
     try:
-        wait_for(lambda: pending() == 0, 60, "multi projector drain")
+        wait_for(lambda: pending(pid) == 0, 60, "multi projector drain")
+        assert w1.poll() is None and w2.poll() is None, "projector stopped before drain"
     finally:
         log1 = stop_worker(w1)
         log2 = stop_worker(w2)
-    assert dead() == 0
+    assert dead(pid) == 0
     published = [
         int(match.group(1))
         for log in (log1, log2)
@@ -273,8 +244,10 @@ def main() -> int:
         sum(int(m.group(1)) for m in re.finditer(r"published=(\d+)", log))
         for log in (log1, log2)
     ]
-    assert all("graph outbox projected" in log for log in (log1, log2)), (log1[-800:], log2[-800:])
-    assert sum(per_worker) >= before, (per_worker, log1[-2500:], log2[-2500:])
+    # 同一プロジェクトは排他。両プロセスの生存と重複のない受領を確認し、
+    # ロックの取得順や両方に通知が分配されることは前提としない。
+    assert any("graph outbox projected" in log for log in (log1, log2)), (log1[-800:], log2[-800:])
+    assert sum(per_worker) == before, (per_worker, log1[-2500:], log2[-2500:])
     after = stats(pid)
     assert (after["pg_nodes"], after["pg_relationships"]) == neo4j_counts(pid)
     assert after["pending_events"] == 0, after
@@ -282,7 +255,7 @@ def main() -> int:
         "events": before,
         "published_per_worker": per_worker,
         "published_lines": published,
-        "dead_letters": dead(),
+        "dead_letters": dead(pid),
         "pg": [after["pg_nodes"], after["pg_relationships"]],
         "neo4j": list(neo4j_counts(pid)),
         "stale_lock_reclaimed": True,
@@ -293,7 +266,7 @@ def main() -> int:
     failed: Exception | None = None
     try:
         def drift_row():
-            return p6.psql(
+            return kb.psql(
                 "SELECT count(*) FROM graph_meta.projection_drift "
                 f"WHERE project_id = '{pid}';"
             )
@@ -305,7 +278,7 @@ def main() -> int:
         log = stop_worker(worker)
     assert failed is None, (str(failed), log[-2500:])
     assert "graph drift check ok" in log, log[-1500:]
-    entry = p6.psql(
+    entry = kb.psql(
         "SELECT degraded, drift_rate FROM graph_meta.projection_drift "
         f"WHERE project_id = '{pid}' ORDER BY checked_at DESC LIMIT 1;"
     )
@@ -321,7 +294,7 @@ def main() -> int:
     worker = start_worker("w-drift-2")
     try:
         def degraded_row():
-            return p6.psql(
+            return kb.psql(
                 "SELECT count(*) FROM graph_meta.projection_drift "
                 f"WHERE project_id = '{pid}' AND degraded;"
             )
@@ -332,13 +305,13 @@ def main() -> int:
     assert "graph drift detected" in log, log[-1500:]
     current = stats(pid)
     assert current["drift_degraded"] is True, current
-    audit = p6.psql(
+    audit = kb.psql(
         "SELECT count(*) FROM core.audit_log "
         f"WHERE action = 'graph.drift.detected' AND project_id = '{pid}';"
     )
     assert audit != "0", audit
     results["daily_drift"] = {
-        "checks": int(p6.psql(
+        "checks": int(kb.psql(
             "SELECT count(*) FROM graph_meta.projection_drift "
             f"WHERE project_id = '{pid}';"
         )),
@@ -347,7 +320,7 @@ def main() -> int:
     }
     print("ok daily_drift")
 
-    p6.call("POST", f"/projects/{pid}/graph/rebuild")
+    kb.call("POST", f"/projects/{pid}/graph/rebuild")
     restored = stats(pid)
     assert restored["drift_degraded"] is False or restored["last_build"]["status"] == "SWITCHED"
     assert (restored["pg_nodes"], restored["pg_relationships"]) == neo4j_counts(pid)

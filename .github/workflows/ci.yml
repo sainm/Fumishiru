@@ -21,9 +21,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Japanese PDF font
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
-
       - name: fmt
         run: cargo fmt --all --check
 
@@ -35,12 +32,14 @@ jobs:
 
       - name: openapi snapshot is current
         run: cargo run --quiet -p api --bin openapi -- --check
+      - name: knowledge-only API scope
+        run: python3 scripts/check-openapi-kb-scope.py contracts/api/openapi.json
 
   database:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg18
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_DB: systivra
           POSTGRES_USER: postgres
@@ -57,10 +56,42 @@ jobs:
       PGUSER: postgres
     steps:
       - uses: actions/checkout@v4
+      - name: PostgreSQL 16 runtime
+        run: ./scripts/verify-pg16.sh
       - name: clean cluster and data isolation
         run: ./scripts/verify-db.sh
       - name: upgrade from previously deployed schema
         run: ./scripts/verify-db-upgrade.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: worker cancellation and recovery against PostgreSQL 16
+        run: |
+          db="fumishiru_worker_ci_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          createdb "$db"
+          trap 'dropdb --if-exists "$db"' EXIT
+          ./scripts/migrate-catchup.sh "$db"
+          export FUMISHIRU_JOB_TEST_DATABASE_URL="postgres://systivra_scheduler@127.0.0.1:5432/$db"
+          export FUMISHIRU_JOB_TEST_APP_DATABASE_URL="postgres://systivra_app@127.0.0.1:5432/$db"
+          cargo test --locked -p app --test worker_claim --test graph_lookup --test retrieval_snapshot -- --ignored --test-threads=1
+
+  pg16-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Disposable PostgreSQL 16 backup and restore
+        run: |
+          docker run --rm --entrypoint bash -v "$GITHUB_WORKSPACE:/source:ro" pgvector/pgvector:pg16 -euc '
+            apt-get update
+            apt-get install -y --no-install-recommends python3 openssl git
+            cd /source
+            test -x /usr/lib/postgresql/16/bin/initdb
+            test -x /usr/lib/postgresql/16/bin/pg_ctl
+            runuser -u postgres -- env PATH="/usr/lib/postgresql/16/bin:/usr/bin:/bin" \
+              PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_backup_integrity.py -v
+            runuser -u postgres -- env PATH="/usr/lib/postgresql/16/bin:/usr/bin:/bin" \
+              PITR_REPORT=/tmp/fumishiru-ci-pitr.json bash scripts/pitr-drill.sh
+          '
 
   deployment:
     runs-on: ubuntu-latest
@@ -82,8 +113,17 @@ jobs:
       - name: clean deployment
         run: |
           docker compose up -d --build --wait --wait-timeout 120
+          docker compose exec -T db psql -X -U postgres -d systivra -Atc "SHOW server_version_num" | grep -E '^16[0-9]{4}$'
           curl --fail --retry 20 --retry-all-errors --retry-delay 2 http://127.0.0.1:8080/readyz
           curl --fail --retry 10 --retry-all-errors --retry-delay 2 http://127.0.0.1:3000/
+      - name: bootstrap and sign in as the first owner
+        run: python3 scripts/verify-bootstrap-owner.py --compose --base http://localhost:3000
+      - name: knowledge import and historical evidence
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libargon2-1
+          python3 scripts/knowledge-release-smoke.py --base http://localhost:3000 --seed-compose
+          FUMISHIRU_DISPOSABLE_COMPOSE=1 python3 scripts/bulk-import-smoke.py --compose --base http://localhost:3000
       - name: deployment logs
         if: failure()
         run: docker compose logs --no-color
@@ -118,27 +158,16 @@ jobs:
         working-directory: apps/web
         run: npx playwright-core install --with-deps chromium
 
-      - name: historical search evidence in browser
+      - name: knowledge intake and historical evidence in browser
         working-directory: apps/web
         run: |
           npm run preview -- --host 127.0.0.1 --port 15173 --strictPort > /tmp/fumishiru-web-preview.log 2>&1 &
           preview_pid=$!
           trap 'kill "$preview_pid" 2>/dev/null || true' EXIT
           curl --fail --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:15173/
+          npm run check:ui:import
           npm run check:ui:search-evidence
-
-  runner:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-
-      - name: unit
-        working-directory: workers/runner
-        run: node --test
+          npm run check:ui:knowledge
 
   oasdiff:
     if: github.event_name == 'pull_request'
@@ -159,7 +188,8 @@ jobs:
         run: |
           git fetch origin "${{ github.base_ref }}" --depth=1
           if git show FETCH_HEAD:contracts/api/openapi.json > /tmp/base-openapi.json 2>/dev/null; then
-            "$(go env GOPATH)/bin/oasdiff" breaking /tmp/base-openapi.json contracts/api/openapi.json
+            python3 scripts/check-openapi-kb-scope.py contracts/api/openapi.json --base /tmp/base-openapi.json --normalized-base /tmp/base-knowledge-openapi.json
+            "$(go env GOPATH)/bin/oasdiff" breaking /tmp/base-knowledge-openapi.json contracts/api/openapi.json
           else
             echo "base spec が無いため初回のみスキップ（生成 spec の一致は rust ジョブで検査済み）"
           fi

@@ -1,7 +1,6 @@
 use app::App;
-use contracts::JobStatus;
 use domain::ProjectId;
-use serde_json::{json, Value};
+use serde_json::Value;
 use uuid::Uuid;
 
 pub(super) async fn process_index_build(app: &App, job: &app::JobRow) -> Result<(), app::AppError> {
@@ -26,60 +25,17 @@ pub(super) async fn process_index_build(app: &App, job: &app::JobRow) -> Result<
 
     loop {
         if app.job_cancel_requested(project, job.claim()).await? {
-            let _ = app
-                .fail_index_build(project, build_id, "cancelled by user")
-                .await;
-            let progress = json!({
-                "phase": "CANCELLED",
-                "files_done": 0,
-                "files_total": 0,
-                "cells_done": 0,
-                "cells_total": 0,
-                "chunks_done": 0,
-            });
             return app
-                .finish_job(
-                    project,
-                    job.claim(),
-                    JobStatus::Cancelled,
-                    Vec::new(),
-                    progress,
-                )
+                .finish_index_build(project, job.claim(), build_id, Some("cancelled by user"))
                 .await;
         }
-        let (processed, count) = app
-            .build_index_batch(project, build_id, model_id, revision, 200)
+        let (processed, _) = app
+            .build_index_batch(project, job.claim(), build_id, model_id, revision, 200)
             .await?;
-        app.mark_job_progress(project, job.claim(), "INDEX", count, count, count)
-            .await?;
-        app.save_checkpoint(
-            project,
-            job.claim(),
-            count as i32,
-            &json!({"chunks_done": count}),
-        )
-        .await?;
         if processed == 0 {
             break;
         }
     }
-    let total = app.finish_index_build(project, build_id).await?;
-    let progress = json!({
-        "phase": "DONE",
-        "files_done": total,
-        "files_total": total,
-        "cells_done": 0,
-        "cells_total": 0,
-        "chunks_done": total,
-    });
-    app.finish_job(
-        project,
-        job.claim(),
-        JobStatus::Succeeded,
-        Vec::new(),
-        progress,
-    )
-    .await?;
-    tracing::info!(job_id = %job.id, build_id = %build_id, chunks = total, "index build ready");
-    Ok(())
+    app.finish_index_build(project, job.claim(), build_id, None)
+        .await
 }

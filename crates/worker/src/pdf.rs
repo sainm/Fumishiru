@@ -14,7 +14,7 @@ pub fn extract_pages(path: &Path) -> Result<Vec<String>, PdfError> {
     let pages: Vec<String> = pages
         .into_iter()
         .map(|page| {
-            let page = engine_rag::normalize_nfkc(&page);
+            let page = engine_rag::normalize_nfc(&page);
             let page: String = page
                 .chars()
                 .map(|c| match c {

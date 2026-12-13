@@ -244,4 +244,101 @@ async fn stale_parse_claim_cannot_write_and_cancel_is_atomic() {
             .any(|row| row.data["status"] == expected));
         store::commit(tx).await.unwrap();
     }
+
+    // Reuse the same empty queue: independent tests would compete for claims.
+    index_build_claims(&app, &api_store, project).await;
+}
+
+async fn index_build_claims(app: &App, api_store: &Store, project: ProjectId) {
+    for (outcome, expected_build, expected_job) in [
+        ("success", "READY", "SUCCEEDED"),
+        ("failure", "FAILED", "FAILED"),
+        ("late_cancel", "FAILED", "CANCELLED"),
+        ("stalled_cancel", "FAILED", "CANCELLED"),
+    ] {
+        let mut tx = app.store().begin_scoped(project).await.unwrap();
+        let (model, _, revision) = app
+            .store()
+            .active_embedding_model(&mut tx, project.0)
+            .await
+            .unwrap();
+        let build = app
+            .store()
+            .create_index_build(&mut tx, project.0, model)
+            .await
+            .unwrap();
+        let job = app.store().enqueue_job(&mut tx, &NewJob {
+            project_id: project.0,
+            kind: "INDEX_BUILD".into(),
+            idempotency_key: format!("index-build:{build}"),
+            input: json!({"project_id": project.0, "build_id": build, "model_id": model, "revision": revision}),
+        }).await.unwrap().job;
+        store::commit(tx).await.unwrap();
+
+        let first = app.claim_next_job().await.unwrap().unwrap();
+        assert_eq!(first.id, job.id);
+        assert_eq!(app.requeue_stalled_jobs(-1).await.unwrap(), (1, 0));
+        let current = app.claim_next_job().await.unwrap().unwrap();
+        assert_eq!(current.id, first.id);
+        assert_lost(
+            app.build_index_batch(project, first.claim(), build, model, &revision, 10)
+                .await,
+        );
+        assert_lost(
+            app.finish_index_build(project, first.claim(), build, Some("stale failure"))
+                .await,
+        );
+        assert_lost(
+            app.finish_index_build(project, first.claim(), build, None)
+                .await,
+        );
+
+        app.build_index_batch(project, current.claim(), build, model, &revision, 10)
+            .await
+            .unwrap();
+        if outcome.ends_with("_cancel") {
+            let mut tx = api_store.begin_scoped(project).await.unwrap();
+            assert_eq!(
+                api_store.request_job_cancel(&mut tx, job.id).await.unwrap(),
+                Some(CancelOutcome::Flagged)
+            );
+            store::commit(tx).await.unwrap();
+        }
+        if outcome == "stalled_cancel" {
+            assert_eq!(app.requeue_stalled_jobs(-1).await.unwrap(), (0, 0));
+            assert_lost(
+                app.finish_index_build(project, current.claim(), build, None)
+                    .await,
+            );
+        } else {
+            let failure = (outcome == "failure").then_some("worker error");
+            app.finish_index_build(project, current.claim(), build, failure)
+                .await
+                .unwrap();
+        }
+
+        let mut tx = app.store().begin_scoped(project).await.unwrap();
+        let index = app
+            .store()
+            .index_build(&mut tx, build)
+            .await
+            .unwrap()
+            .unwrap();
+        let terminal = app
+            .store()
+            .find_job(&mut tx, job.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(index.status, expected_build, "{outcome}");
+        assert_eq!(terminal.status, expected_job, "{outcome}");
+        assert!(!index.is_active, "publication requires separate activation");
+        let events = app
+            .store()
+            .events_since(&mut tx, job.id, 0, 50)
+            .await
+            .unwrap();
+        assert_eq!(events.last().unwrap().data["status"], expected_job);
+        store::commit(tx).await.unwrap();
+    }
 }

@@ -161,6 +161,7 @@ pub struct AuditListResponse {
 /// 索引ビルドで選べる埋め込みモデル。UI が名前を直書きしないための一覧。
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct EmbeddingModelOption {
+    pub model_id: Uuid,
     pub name: String,
     pub revision: String,
     pub dim: i32,
@@ -173,6 +174,9 @@ pub struct EmbeddingModelListResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct CreateIndexBuildRequest {
+    /// 同名の有効モデルが複数あるときは必須。指定時にはモデル名も照合する。
+    #[serde(default)]
+    pub model_id: Option<Uuid>,
     pub model: String,
 }
 
@@ -187,6 +191,10 @@ pub struct IndexBuildSummary {
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub is_active: bool,
+    pub target_chunks: Option<i64>,
+    pub job_id: Option<Uuid>,
+    pub job_status: Option<crate::job::JobStatus>,
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

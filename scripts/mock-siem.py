@@ -32,7 +32,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
-        if self.path != "/audit":
+        if self.path.partition("?")[0] != "/audit":
             self.send_response(404)
             self.end_headers()
             return

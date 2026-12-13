@@ -12,7 +12,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-export PATH="/opt/homebrew/opt/postgresql@18/bin:$PATH"
+if [ -n "${PG16_BIN:-}" ]; then export PATH="$PG16_BIN:$PATH"; fi
+for tool in initdb pg_ctl pg_basebackup psql pg_isready; do
+  "$tool" --version | grep -Eq ' 16[.]' || { echo "PostgreSQL 16 required: $tool" >&2; exit 1; }
+done
+unset PGSERVICE PGSERVICEFILE PGOPTIONS PGHOSTADDR
+export PGPASSWORD="$(openssl rand -hex 32)"
 export LC_ALL=C
 export LANG=C
 KEEP="${PITR_KEEP:-0}"
@@ -28,7 +33,8 @@ RESTORE2="$TMP/restore2"
 START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
 FAIL=0
 
-mkdir -p "$ARCHIVE" "$ROOT/data/phase8"
+export PITR_REPORT="${PITR_REPORT:-$ROOT/data/phase8/pitr-drill.json}"
+mkdir -p "$ARCHIVE" "$(dirname "$PITR_REPORT")"
 
 say() { printf '%s\n' "$*"; }
 ok()  { printf '  \033[32mok\033[0m   %s\n' "$*"; }
@@ -52,10 +58,11 @@ wait_ready() {
 }
 
 say "== init primary =="
-initdb -D "$PRIMARY" -A trust -U postgres --no-locale -E UTF8 >/dev/null
+initdb -D "$PRIMARY" -A scram-sha-256 --pwfile=<(printf '%s\n' "$PGPASSWORD") -U postgres --no-locale -E UTF8 >/dev/null
 {
   printf "port = %s\n" "$BASE_PORT"
   printf "listen_addresses = '127.0.0.1'\n"
+  printf "unix_socket_directories = ''\n"
   printf "wal_level = replica\n"
   printf "archive_mode = on\n"
   printf "archive_command = 'test ! -f %s/%%f && cp %%p %s/%%f'\n" "$ARCHIVE" "$ARCHIVE"
@@ -69,10 +76,11 @@ export PGUSER=postgres
 
 psql -d postgres -v ON_ERROR_STOP=1 -q -c "CREATE DATABASE pitr;"
 export PGDATABASE=pitr
+"$ROOT/scripts/verify-pg16.sh" pitr
 for migration in "$ROOT"/migrations/*.sql; do
   psql -v ON_ERROR_STOP=1 -q -f "$migration"
 done
-ok "専用クラスタに 001〜021 を適用"
+ok "専用 PG16 クラスタに $(basename "$migration") まで適用"
 
 psql -v ON_ERROR_STOP=1 -q <<'SQL'
 CREATE TABLE public.drill_marker (
@@ -135,7 +143,7 @@ report = {
     "checks_failed": int(fail),
     "mode": "専用一時クラスタ。システムの PostgreSQL には触れない。",
 }
-path = "data/phase8/pitr-drill.json"
+path = os.environ["PITR_REPORT"]
 with open(path, "w") as handle:
     json.dump(report, handle, ensure_ascii=False, indent=2)
     handle.write("\n")

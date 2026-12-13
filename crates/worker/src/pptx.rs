@@ -220,6 +220,8 @@ pub fn read(
                 revision_id,
                 object_key,
                 &text,
+                text.strip_prefix(&format!("【{title} / スライド {slide_number}】\n"))
+                    .unwrap_or(&text),
                 json!({
                     "kind": "pptx",
                     "slide": slide_number,
@@ -252,6 +254,11 @@ pub fn read(
                     revision_id,
                     object_key,
                     &lines.join("\n"),
+                    &chunk_rows
+                        .iter()
+                        .map(|row| row.join("\t"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                     json!({
                         "kind": "pptx",
                         "slide": slide_number,
@@ -410,6 +417,7 @@ fn drafts_for_chunk(
     revision_id: Uuid,
     object_key: &str,
     text: &str,
+    original: &str,
     locator: serde_json::Value,
     chunk_type: &str,
     ordinal: i32,
@@ -457,8 +465,8 @@ fn drafts_for_chunk(
         revision_id: Some(revision_id),
         chunk_id: Some(chunk_id),
         locator,
-        quote: normalized,
-        quote_hash: engine_rag::quote_hash(text),
+        quote: engine_rag::normalize_nfc(original),
+        quote_hash: engine_rag::quote_hash(original),
         resolution: "RESOLVED".into(),
         confidence: 1.0,
     };
@@ -521,6 +529,11 @@ mod tests {
         assert_eq!(ingest.pages.len(), 1);
         let page = &ingest.pages[0];
         assert_eq!(page.label, "画面項目定義");
+        assert_eq!(
+            page.evidence[0].quote,
+            "住所は全角20文字以内。\n必須項目とする。"
+        );
+        assert!(page.evidence[1].quote.contains("住所\t全角20文字"));
         assert_eq!(
             page.chunks.len(),
             2,

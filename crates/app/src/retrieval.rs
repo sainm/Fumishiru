@@ -41,13 +41,6 @@ impl App {
         req: RetrievalRequest,
     ) -> Result<(RetrievalResponse, SearchResponse), AppError> {
         let started = std::time::Instant::now();
-        let role = self
-            .role_in(auth.user_id, project)
-            .await?
-            .ok_or(AppError::NotFound(ErrorCode::NotFound))?;
-        if !Permission::Search.access_for(role).can_read() {
-            return Err(AppError::Forbidden("knowledge:read がありません".into()));
-        }
         let query = req.query.trim().to_string();
         if query.is_empty() || query.chars().count() > 2000 {
             return Err(AppError::Validation("query は 1〜2000 文字です".into()));
@@ -116,9 +109,10 @@ impl App {
         }
         let graph_filter = to_store_search_filter(&filters, &req.document_ids);
         let search_started = std::time::Instant::now();
+        let mut tx = self.begin_search_snapshot(auth, project).await?;
         let search = self
             .search_scoped(
-                auth,
+                &mut tx,
                 project,
                 SearchRequest {
                     query: query.clone(),
@@ -193,7 +187,7 @@ impl App {
             }
             graph.max_related = max_related;
             let (mut expanded, paths, dropped_limit, dropped_dup) = self
-                .expand_cross_document(project, &chunks, &graph, &graph_filter)
+                .expand_cross_document(&mut tx, project, &chunks, &graph, &graph_filter)
                 .await?;
             let seeds: Vec<(String, f64)> = chunks
                 .iter()
@@ -205,15 +199,18 @@ impl App {
                 .iter()
                 .filter_map(|hit| Uuid::parse_str(&hit.chunk_id).ok())
                 .collect();
-            let mut tx = self.store().begin_scoped(project).await?;
-            let mut rows: HashMap<_, _> = self
+            let mut related = self
                 .store()
                 .chunks_by_ids(&mut tx, project.0, &wanted, &graph_filter)
+                .await?;
+            if self
+                .resolve_quotes(&mut tx, project, &query, &mut related)
                 .await?
-                .into_iter()
-                .map(|row| (row.chunk_id, row))
-                .collect();
-            store::commit(tx).await?;
+            {
+                degraded.push("coverage_partial".to_string());
+            }
+            let mut rows: HashMap<_, _> =
+                related.into_iter().map(|row| (row.chunk_id, row)).collect();
             let before_scope = expanded.len();
             expanded.retain(|hit| {
                 Uuid::parse_str(&hit.chunk_id).is_ok_and(|id| rows.contains_key(&id))
@@ -362,7 +359,6 @@ impl App {
         };
 
         // ── 痕跡（原文は入れない。要約だけ）
-        let mut tx = self.store().begin_scoped(project).await?;
         let run = store::RetrievalRunDraft {
             id: retrieval_id,
             project_id: project.0,
@@ -482,6 +478,7 @@ impl App {
     #[allow(clippy::type_complexity)]
     async fn expand_cross_document(
         &self,
+        tx: &mut store::Tx<'_>,
         project: ProjectId,
         chunks: &[RetrievedChunk],
         graph: &contracts::GraphOptions,
@@ -512,13 +509,11 @@ impl App {
         let mut paths: Vec<RelationPath> = Vec::new();
         let mut dropped_dup = 0i64;
 
-        let mut tx = self.store().begin_scoped(project).await?;
-
         // ── 経路 1: chunk 間の明示関係
         let relations = self
             .store()
             .chunk_relations(
-                &mut tx,
+                tx,
                 store::ChunkRelationQuery {
                     project_id: project.0,
                     chunk_ids: &seeds,
@@ -553,10 +548,7 @@ impl App {
         }
 
         // ── 経路 2: 章レベルの図（chunk → Section 実体 → 近傍 → chunk）
-        let sections = self
-            .store()
-            .chunk_sections(&mut tx, project.0, &seeds)
-            .await?;
+        let sections = self.store().chunk_sections(tx, project.0, &seeds).await?;
         let mut node_ids: Vec<Uuid> = sections.iter().map(|section| section.node_id).collect();
         node_ids.sort();
         node_ids.dedup();
@@ -564,7 +556,7 @@ impl App {
             let keys: Vec<String> = node_ids.iter().map(|id| id.to_string()).collect();
             let entities = self
                 .store()
-                .graph_entities_by_natural_keys(&mut tx, project.0, &["Section".to_string()], &keys)
+                .graph_entities_by_natural_keys(tx, project.0, &["Section".to_string()], &keys)
                 .await?;
             for entity in entities {
                 let Ok(source_node) = Uuid::parse_str(&entity.natural_key) else {
@@ -584,7 +576,7 @@ impl App {
                 let neighbors = self
                     .store()
                     .graph_neighbors(
-                        &mut tx,
+                        tx,
                         project.0,
                         entity.id,
                         &graph.relationship_types,
@@ -606,7 +598,7 @@ impl App {
                     };
                     let rows = self
                         .store()
-                        .chunks_for_nodes(&mut tx, project.0, &[target_node], 3, filter)
+                        .chunks_for_nodes(tx, project.0, &[target_node], 3, filter)
                         .await?;
                     for row in rows {
                         if seeds.contains(&row.chunk_id) {
@@ -632,7 +624,6 @@ impl App {
             }
         }
 
-        store::commit(tx).await?;
         Ok((expanded, paths, 0, dropped_dup))
     }
 }

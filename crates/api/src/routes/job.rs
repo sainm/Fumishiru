@@ -75,7 +75,7 @@ pub(crate) async fn job(
         ("jid" = uuid::Uuid, Path, description = "Job ID"),
         ("Last-Event-ID" = Option<String>, Header, description = "Replay events after this id")
     ),
-    responses((status = 200, description = "Server-sent events"), (status = 404, body = contracts::Problem))
+    responses((status = 200, description = "SSE: queued, progress, done or error; resume with Last-Event-ID", body = String, content_type = "text/event-stream"), (status = 404, body = contracts::Problem))
 )]
 pub(crate) async fn events(
     State(state): State<ApiState>,
@@ -115,6 +115,13 @@ pub(crate) async fn events(
                 Ok(events) => events,
                 Err(_) => break,
             };
+            // 送信の直前に再確認する。失効・期限切れ・DB 障害なら配信を終了する。
+            if !matches!(
+                app_state.app.stream_credential_live(&auth, app_state.session.idle_seconds()).await,
+                Ok(true)
+            ) {
+                break;
+            }
             let count = events.len();
             for event in events {
                 cursor = event.id;

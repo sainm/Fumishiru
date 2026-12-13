@@ -316,6 +316,29 @@ fn drafts_for_chunk(
         }),
         embedding: engine_rag::embed(&chunk.text),
     };
+    // Preserve cell boundaries, including blank columns. Never quote generated
+    // keys, carried-forward headings or separators from the search rendering.
+    let source_rows = chunk
+        .row_texts
+        .iter()
+        .map(|(row, _)| {
+            let text = (chunk.col_start..=chunk.col_end)
+                .map(|col| {
+                    cells
+                        .get(*row, col)
+                        .and_then(|cell| super::values::display_value(&cell.value))
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join("\t");
+            (*row, text)
+        })
+        .collect::<Vec<_>>();
+    let source = source_rows
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     let evidence = EvidenceDraft {
         id: Uuid::new_v5(&project_id, format!("evidence:{chunk_id}").as_bytes()),
         project_id,
@@ -324,13 +347,13 @@ fn drafts_for_chunk(
         revision_id: Some(revision_id),
         chunk_id: Some(chunk_id),
         locator: chunk.locator.clone(),
-        quote: normalized,
-        quote_hash: engine_rag::quote_hash(&chunk.text),
+        quote: engine_rag::normalize_nfc(&source),
+        quote_hash: engine_rag::quote_hash(&source),
         resolution: "RESOLVED".into(),
         confidence: 1.0,
     };
     let mut items = vec![evidence];
-    for (row, row_text) in &chunk.row_texts {
+    for (row, row_text) in &source_rows {
         let row_quote = engine_rag::normalize_nfc(row_text);
         if row_quote.trim().is_empty() {
             continue;
@@ -453,7 +476,21 @@ mod tests {
         assert_eq!(page.chunks[0].chunk_type, "SHEET_REGION");
         assert_eq!(page.chunks[0].locator["kind"], "xlsx");
         assert!(page.chunks[0].text.contains("項目名: 住所"));
-        assert_eq!(page.evidence[0].quote, page.chunks[0].text);
+        assert!(!page.evidence[0].quote.contains("項目名:"));
+        assert!(page.evidence[0].quote.contains("住所"));
+        assert_eq!(page.evidence[0].locator, page.chunks[0].locator);
+        assert_eq!(
+            page.evidence[0].quote_hash,
+            engine_rag::quote_hash(&page.evidence[0].quote)
+        );
+        assert_eq!(
+            page.evidence[0].quote,
+            page.evidence[1..]
+                .iter()
+                .map(|e| e.quote.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
         assert!(!page.chunks[0].tokenized.is_empty());
         assert_eq!(page.chunks[0].embedding.len(), 1024);
     }

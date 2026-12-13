@@ -13,19 +13,13 @@
     "check:ui:phase2-revisions": "node scripts/ui-check-phase2-revisions.mjs",
     "check:ui:phase3": "node scripts/ui-check-phase3.mjs",
     "check:ui:phase3-ops": "node scripts/ui-check-phase3-ops.mjs",
-    "check:ui:phase4": "node scripts/ui-check-phase4.mjs",
-    "check:ui:phase5": "node scripts/ui-check-phase5.mjs",
-    "check:ui:phase6": "node scripts/ui-check-phase6.mjs",
-    "check:ui:phase7": "node scripts/ui-check-phase7.mjs",
-    "check:ui:phase7-inquiry": "node scripts/ui-check-phase7-inquiry.mjs",
-    "check:ui:phase7-mcp": "node scripts/ui-check-phase7-mcp.mjs",
     "check:ui:phase8": "node scripts/ui-check-phase8.mjs",
     "check:ui:cancel": "node scripts/ui-check-cancel.mjs",
-    "check:ui:phase5-inquiry": "node scripts/ui-check-phase5-inquiry.mjs",
-    "check:ui:workflow": "node scripts/ui-check-workflow-editor.mjs",
     "check:ui:ontology": "node scripts/ui-check-ontology.mjs",
     "check:ui:search-evidence": "node scripts/ui-check-search-evidence.mjs",
-    "check:ui:all": "node scripts/check-ui-all.mjs"
+    "check:ui:all": "node scripts/check-ui-all.mjs",
+    "check:ui:knowledge": "node scripts/ui-check-knowledge.mjs",
+    "check:ui:import": "node scripts/ui-check-import.mjs"
   },
   "dependencies": {
     "i18next": "26.7.2",

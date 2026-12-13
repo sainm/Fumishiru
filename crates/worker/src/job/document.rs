@@ -1,7 +1,4 @@
 use app::{App, ParseTarget};
-use contracts::{BulkDuplicate, BulkImportMode, DocType, JobErrorItem, JobStatus};
-use domain::ProjectId;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -30,7 +27,7 @@ pub(super) async fn parse(app: &App, job: &app::JobRow) -> Result<(), app::AppEr
     )
     .await?;
 
-    let bytes = app.read_object(&target.object_key).await?;
+    let bytes = app.verified_parse_object(&target).await?;
     if is_xlsx(&target) {
         return process_xlsx(app, &target, &bytes, start_page, start_chunks).await;
     }
@@ -61,7 +58,7 @@ pub(super) async fn parse(app: &App, job: &app::JobRow) -> Result<(), app::AppEr
             .job_cancel_requested(target.project_id, target.claim)
             .await?
         {
-            let chunk_count = app::parse::chunk_count(app, &target).await?;
+            let chunk_count = chunks_done;
             return app
                 .finish_parse_cancelled(&target, (page - 1) as i64, chunk_count)
                 .await;
@@ -137,253 +134,14 @@ pub(super) async fn parse(app: &App, job: &app::JobRow) -> Result<(), app::AppEr
         }
     }
 
-    let chunk_count = app::parse::chunk_count(app, &target).await?;
+    let chunk_count = chunks_done;
     app.finish_parse_success(&target, page_count, chunk_count)
         .await?;
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-struct ManifestEntry {
-    path: String,
-    doc_type: String,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    business_domain: Option<String>,
-    #[serde(default)]
-    acl_groups: Vec<String>,
-    #[serde(default)]
-    source_revision: Option<String>,
-}
-
 pub(super) async fn process_bulk(app: &App, job: &app::JobRow) -> Result<(), app::AppError> {
-    let project = ProjectId(job.project_id);
-    let manifest_key = job
-        .input
-        .get("manifest_key")
-        .and_then(Value::as_str)
-        .ok_or_else(|| app::AppError::Validation("manifest_key がありません".into()))?;
-    let mode: BulkImportMode = serde_json::from_value(
-        job.input
-            .get("mode")
-            .cloned()
-            .unwrap_or_else(|| json!("FULL")),
-    )
-    .map_err(|_| app::AppError::Validation("mode が不正です".into()))?;
-    let on_duplicate: BulkDuplicate = serde_json::from_value(
-        job.input
-            .get("on_duplicate")
-            .cloned()
-            .unwrap_or_else(|| json!("SKIP")),
-    )
-    .map_err(|_| app::AppError::Validation("on_duplicate が不正です".into()))?;
-
-    let bytes = app.read_object(manifest_key).await?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| app::AppError::Validation("manifest は UTF-8 で保存してください".into()))?;
-    let lines: Vec<(usize, &str)> = text
-        .lines()
-        .enumerate()
-        .map(|(index, line)| (index + 1, line))
-        .filter(|(_, line)| !line.trim().is_empty())
-        .collect();
-    let total = lines.len() as i64;
-
-    let checkpoint = app.load_checkpoint(project, job.claim()).await?;
-    let (start_line, mut done, mut skipped, mut failed) = checkpoint
-        .as_ref()
-        .map(|(_, cursor)| {
-            (
-                cursor.get("line").and_then(Value::as_i64).unwrap_or(0),
-                cursor
-                    .get("files_done")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0),
-                cursor
-                    .get("skipped_duplicate")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0),
-                cursor
-                    .get("files_failed")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0),
-            )
-        })
-        .unwrap_or((0, 0, 0, 0));
-    let data_dir = app
-        .data_dir()
-        .canonicalize()
-        .unwrap_or_else(|_| app.data_dir().to_path_buf());
-    let manifest_dir = manifest_key
-        .rsplit_once('/')
-        .map(|(dir, _)| dir)
-        .unwrap_or("");
-    let mut errors: Vec<JobErrorItem> = Vec::new();
-
-    app.mark_job_progress(project, job.claim(), "BULK", done, total, 0)
-        .await?;
-
-    for (line_number, line) in lines {
-        if (line_number as i64) <= start_line {
-            continue;
-        }
-        if app.job_cancel_requested(project, job.claim()).await? {
-            let progress = json!({
-                "phase": "CANCELLED",
-                "files_done": done,
-                "files_total": total,
-                "cells_done": 0,
-                "cells_total": 0,
-                "chunks_done": 0,
-                "done": done,
-                "total": total,
-                "skipped_duplicate": skipped,
-                "files_failed": failed,
-            });
-            return app
-                .finish_job(project, job.claim(), JobStatus::Cancelled, errors, progress)
-                .await;
-        }
-        match serde_json::from_str::<ManifestEntry>(line) {
-            Ok(entry) => {
-                match import_manifest_entry(
-                    app,
-                    project,
-                    job.id,
-                    &data_dir,
-                    manifest_dir,
-                    &entry,
-                    mode,
-                    on_duplicate,
-                    line_number,
-                )
-                .await
-                {
-                    Ok(app::document::BulkEntryOutcome::SkippedDuplicate) => skipped += 1,
-                    Ok(_) => {}
-                    Err(error) => {
-                        failed += 1;
-                        errors.push(JobErrorItem {
-                            path: Some(entry.path.clone()),
-                            code: error.code().as_str().to_string(),
-                            message: error.to_string(),
-                        });
-                    }
-                }
-            }
-            Err(error) => {
-                failed += 1;
-                errors.push(JobErrorItem {
-                    path: None,
-                    code: "VALIDATION_SCHEMA".into(),
-                    message: format!("line {line_number}: {error}"),
-                });
-            }
-        }
-        done += 1;
-        app.save_checkpoint(
-            project,
-            job.claim(),
-            line_number as i32,
-            &json!({
-                "line": line_number,
-                "files_done": done,
-                "skipped_duplicate": skipped,
-                "files_failed": failed,
-            }),
-        )
-        .await?;
-        if line_number % 20 == 0 {
-            app.mark_job_progress(project, job.claim(), "BULK", done, total, 0)
-                .await?;
-        }
-        if let Ok(ms) = std::env::var("BULK_LINE_DELAY_MS") {
-            if let Ok(ms) = ms.parse::<u64>() {
-                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-            }
-        }
-    }
-
-    let status = if failed > 0 {
-        JobStatus::SucceededWithErrors
-    } else {
-        JobStatus::Succeeded
-    };
-    let progress = json!({
-        "phase": "DONE",
-        "files_done": done,
-        "files_total": total,
-        "cells_done": 0,
-        "cells_total": 0,
-        "chunks_done": 0,
-        "done": done,
-        "total": total,
-        "skipped_duplicate": skipped,
-        "files_failed": failed,
-    });
-    app.finish_job(project, job.claim(), status, errors, progress)
-        .await?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn import_manifest_entry(
-    app: &App,
-    project: ProjectId,
-    parent_job: Uuid,
-    data_dir: &std::path::Path,
-    manifest_dir: &str,
-    entry: &ManifestEntry,
-    mode: BulkImportMode,
-    on_duplicate: BulkDuplicate,
-    line: usize,
-) -> Result<app::document::BulkEntryOutcome, app::AppError> {
-    let candidate = data_dir.join(manifest_dir).join(&entry.path);
-    let canonical = candidate.canonicalize().map_err(|_| {
-        app::AppError::Validation(format!("ファイルが見つかりません: {}", entry.path))
-    })?;
-    if !canonical.starts_with(data_dir) {
-        return Err(app::AppError::Validation(
-            "manifest の path がデータディレクトリ外です".into(),
-        ));
-    }
-    let bytes = tokio::fs::read(&canonical).await?;
-    let filename = canonical
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(&entry.path)
-        .to_string();
-    let title = entry
-        .title
-        .clone()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| {
-            filename
-                .rsplit_once('.')
-                .map(|(stem, _)| stem.to_string())
-                .unwrap_or_else(|| filename.clone())
-        });
-    let doc_type = DocType::parse(&entry.doc_type).ok_or_else(|| {
-        app::AppError::Validation(format!("doc_type が不正です: {}", entry.doc_type))
-    })?;
-    app.bulk_import_entry(
-        project,
-        app::document::BulkEntry {
-            doc_type,
-            title,
-            business_domain: entry.business_domain.clone(),
-            acl_groups: entry.acl_groups.clone(),
-            source_revision: entry.source_revision.clone(),
-            filename,
-            bytes,
-        },
-        mode,
-        on_duplicate,
-        parent_job,
-        line,
-    )
-    .await
+    app.process_bulk_import(job).await
 }
 
 fn is_xlsx(target: &ParseTarget) -> bool {
@@ -502,7 +260,7 @@ async fn save_office_pages(
             .job_cancel_requested(target.project_id, target.claim)
             .await?
         {
-            let chunk_count = app::parse::chunk_count(app, target).await?;
+            let chunk_count = chunks_done;
             return app
                 .finish_parse_cancelled(target, (page.index - 1) as i64, chunk_count)
                 .await;
@@ -529,7 +287,7 @@ async fn save_office_pages(
             "document section indexed"
         );
     }
-    let chunk_count = app::parse::chunk_count(app, target).await?;
+    let chunk_count = chunks_done;
     app.finish_parse_success(target, total, chunk_count).await?;
     Ok(())
 }
@@ -574,7 +332,7 @@ async fn process_xlsx(
             .job_cancel_requested(target.project_id, target.claim)
             .await?
         {
-            let chunk_count = app::parse::chunk_count(app, target).await?;
+            let chunk_count = chunks_done;
             return app
                 .finish_parse_cancelled(target, (page.index - 1) as i64, chunk_count)
                 .await;
@@ -602,7 +360,7 @@ async fn process_xlsx(
         );
     }
 
-    let chunk_count = app::parse::chunk_count(app, target).await?;
+    let chunk_count = chunks_done;
     app.finish_parse_success(target, total, chunk_count).await?;
     Ok(())
 }

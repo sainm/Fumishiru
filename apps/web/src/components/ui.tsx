@@ -41,7 +41,7 @@ export function ErrorNotice({ error, onRetry }: { error: unknown; onRetry?: () =
   const title =
     apiError?.status === 401
       ? t("error.unauthorized")
-      : apiError
+      : apiError || (error instanceof Error && !(error instanceof TypeError))
         ? t("error.title")
         : t("error.network");
   const human =

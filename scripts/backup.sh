@@ -1,150 +1,64 @@
 #!/usr/bin/env bash
-# PostgreSQL 全体 + 原本データのバックアップ。
-#
-# 出力: <BACKUP_ROOT>/<UTC>/db.pgdump, originals.tar.gz, manifest.json
-# Neo4j は PG から再構築できる導出物なので含めない（復旧訓練で再構築を検証する）。
-
+# v2: PG 全体とアプリデータを照合してから、完了した世代だけを公開する。
 set -euo pipefail
-
+umask 077
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DB="${PGDATABASE:-systivra}"
 DATA_DIR="${FUMISHIRU_DATA_DIR:-${SYSTIVRA_DATA_DIR:-$ROOT/data}}"
 BACKUP_ROOT="${BACKUP_ROOT:-$ROOT/backups}"
-TABLES="$ROOT/scripts/backup-tables.txt"
+CHECK="$ROOT/scripts/backup_integrity.py"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-DIR="$BACKUP_ROOT/$STAMP"
-DUMP="$DIR/db.pgdump"
-ORIGINALS="$DIR/originals.tar.gz"
 GIT_REV="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || true)"
 
-mkdir -p "$DIR"
-chmod 700 "$BACKUP_ROOT" "$DIR"
-
-say() { printf '%s\n' "$*"; }
-say "== backup =="
-say "db=$DB dir=$DIR"
-
-pg_dump --format=custom --no-owner --no-privileges --file="$DUMP" "$DB"
-
-say "== table counts =="
-SQL=""
-while IFS= read -r table; do
-  [ -z "$table" ] && continue
-  SQL+="SELECT '$table', count(*) FROM $table UNION ALL "
-done < "$TABLES"
-SQL="${SQL% UNION ALL }"
-psql -d "$DB" -At -F $'\t' -c "$SQL" > "$DIR/counts.tsv"
-say "  $(wc -l < "$DIR/counts.tsv" | tr -d ' ') tables"
-
-if [ -d "$DATA_DIR" ]; then
-  tar -czf "$ORIGINALS" -C "$DATA_DIR" .
-  say "originals: $(du -h "$ORIGINALS" | cut -f1)"
-else
-  say "originals: $DATA_DIR が無いため省略"
-fi
-
-ENCRYPTED=0
-if [ -n "${BACKUP_ENCRYPTION_KEY:-}" ]; then
-  openssl enc -aes-256-cbc -salt -pbkdf2 \
-    -pass env:BACKUP_ENCRYPTION_KEY -in "$DUMP" -out "$DUMP.enc"
-  mv "$DUMP.enc" "$DUMP"
-  if [ -f "$ORIGINALS" ]; then
-    openssl enc -aes-256-cbc -salt -pbkdf2 \
-      -pass env:BACKUP_ENCRYPTION_KEY -in "$ORIGINALS" -out "$ORIGINALS.enc"
-    mv "$ORIGINALS.enc" "$ORIGINALS"
-  fi
-  ENCRYPTED=1
-  say "encrypted: AES-256-CBC (PBKDF2)"
-fi
-
-python3 - "$DIR" "$DB" "$GIT_REV" "$DATA_DIR" "$DUMP" "$ORIGINALS" "$ENCRYPTED" <<'PY'
-import datetime
-import hashlib
-import json
-import os
-import subprocess
+[ -d "$DATA_DIR" ] || { echo "原本ディレクトリがありません: $DATA_DIR" >&2; exit 1; }
+mkdir -p "$BACKUP_ROOT"
+python3 - "$DATA_DIR" "$BACKUP_ROOT" <<'PY'
 import sys
-
-directory, database, git_rev, data_dir, dump, originals, encrypted = sys.argv[1:8]
-
-
-def sha256(path):
-    if not os.path.exists(path):
-        return None
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def psql(sql):
-    proc = subprocess.run(
-        ["psql", "-d", database, "-Atc", sql],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
-counts = {}
-with open(os.path.join(directory, "counts.tsv")) as handle:
-    for line in handle:
-        table, count = line.rstrip("\n").split("\t")
-        counts[table] = int(count)
-
-hashes = {}
-for table in (
-    "core.project",
-    "core.app_user",
-    "corpus.document",
-    "corpus.chunk",
-    "corpus.evidence",
-    "code.fact",
-    "graph_meta.entity",
-    "graph_meta.relationship",
-    "core.external_identity",
-):
-    hashes[table] = psql(
-        f"SELECT md5(string_agg(id::text, ',' ORDER BY id)) FROM {table};"
-    )
-
-manifest = {
-    "captured_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    "database": database,
-    "git_rev": git_rev,
-    "data_dir": data_dir,
-    "encrypted": encrypted == "1",
-    "dump": os.path.basename(dump),
-    "dump_bytes": os.path.getsize(dump),
-    "dump_sha256": sha256(dump),
-    "originals": os.path.basename(originals) if os.path.exists(originals) else None,
-    "originals_bytes": os.path.getsize(originals) if os.path.exists(originals) else None,
-    "originals_sha256": sha256(originals),
-    "last_audit_at": psql("SELECT COALESCE(max(occurred_at)::text, '') FROM core.audit_log;"),
-    "last_job_at": psql(
-        "SELECT COALESCE(max(COALESCE(finished_at, started_at, created_at))::text, '') FROM core.job;"
-    ),
-    "table_counts": counts,
-    "content_hashes": hashes,
-}
-
-with open(os.path.join(directory, "manifest.json"), "w") as handle:
-    json.dump(manifest, handle, ensure_ascii=False, indent=2)
-    handle.write("\n")
-print(json.dumps({"tables": len(counts), "dump_bytes": manifest["dump_bytes"]}))
+from pathlib import Path
+data, root = [Path(x).resolve() for x in sys.argv[1:]]
+if root.is_relative_to(data) or data.is_relative_to(root):
+    sys.exit("原本とバックアップには重複しないディレクトリを指定してください")
 PY
-
-say "manifest: $DIR/manifest.json"
-
-if [ "${BACKUP_RETENTION_DAYS:-0}" -gt 0 ]; then
-  find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d \
-    -mtime +"$BACKUP_RETENTION_DAYS" ! -path "$DIR" -exec rm -rf {} +
-  say "retention: ${BACKUP_RETENTION_DAYS} 日より古いバックアップを削除"
+DIR="$(mktemp -d "$BACKUP_ROOT/.pending.XXXXXXXX")"
+trap 'if [ -n "$DIR" ]; then rm -rf -- "$DIR"; fi' EXIT
+# アーカイブ後に増えた版・欠落・書換えは DB の版ごとの SHA-256 照合で検出する。
+tar -czf "$DIR/originals.tar.gz" -C "$DATA_DIR" .
+python3 "$CHECK" capture "$DIR" --database "$DB"
+flags=()
+if [ -n "${BACKUP_ENCRYPTION_KEY:-}" ]; then
+  for file in "$DIR/db.pgdump" "$DIR/originals.tar.gz"; do
+    openssl enc -aes-256-cbc -salt -pbkdf2 -pass env:BACKUP_ENCRYPTION_KEY -in "$file" -out "$file.enc"
+    mv "$file.enc" "$file"
+  done
+  flags+=(--encrypted)
 fi
-
+python3 "$CHECK" seal "$DIR" --database "$DB" --data "$DATA_DIR" --git-rev "$GIT_REV" ${flags[@]+"${flags[@]}"}
+FINAL="$BACKUP_ROOT/$STAMP"
+python3 - "$DIR" "$FINAL" <<'PY'
+import os, sys
+if os.path.exists(sys.argv[2]):
+    sys.exit("同時刻のバックアップが既にあります")
+os.rename(sys.argv[1], sys.argv[2])
+PY
+DIR=""
+echo "manifest: $FINAL/manifest.json"
 if [ -n "${BACKUP_UPLOAD_CMD:-}" ]; then
-  sh -c "$BACKUP_UPLOAD_CMD \"\$1\"" _ "$DIR"
-  say "offsite: BACKUP_UPLOAD_CMD を実行"
+  # 1 世代 = 1 ディレクトリ。コマンド文字列を評価せず引数を 1 個だけ渡す。
+  "$BACKUP_UPLOAD_CMD" "$FINAL"
+fi
+if [ "${BACKUP_RETENTION_DAYS:-0}" -gt 0 ]; then
+  python3 - "$BACKUP_ROOT" "$BACKUP_RETENTION_DAYS" "$FINAL" <<'PY'
+import json, re, shutil, sys, time
+from pathlib import Path
+root, days, current = sys.argv[1:]
+for path in Path(root).iterdir():
+    if not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", path.name) or path.is_symlink() or path == Path(current):
+        continue
+    try:
+        info = json.loads((path / "manifest.json").read_text())
+    except (OSError, ValueError):
+        continue
+    if info.get("format_version") == 2 and path.stat().st_mtime < time.time() - int(days)*86400:
+        shutil.rmtree(path)
+PY
 fi

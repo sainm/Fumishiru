@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""ジョブ / Agent run のキャンセルを E2E で実測する。
+"""文書解析ジョブ のキャンセルを E2E で実測する。
 
-独立 DB・独立 API(18090)・独立 worker・mock LLM・vite を起動し、終了時に片付ける。
+独立 DB・独立 API(18090)・独立 worker・vite を起動し、終了時に片付ける。
 
   PGHOST=localhost PGUSER=<admin> python3 scripts/job-cancel-eval.py
 """
@@ -20,12 +20,10 @@ import urllib.error
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-DB = "systivra_job_cancel_verify"
+DB = f"systivra_job_cancel_verify_{secrets.token_hex(6)}"
 API_PORT = 18090
-LLM_PORT = 11536
 WEB_PORT = 15176
 API_BASE = f"http://127.0.0.1:{API_PORT}"
-LLM_BASE = f"http://127.0.0.1:{LLM_PORT}"
 WEB_BASE = f"http://localhost:{WEB_PORT}"
 PASSWORD = secrets.token_urlsafe(24)
 SESSION_TEST_SECRET = secrets.token_hex(32)
@@ -87,7 +85,6 @@ def psql(sql: str, database: str = "postgres") -> str:
 
 
 def prepare_db() -> None:
-    psql(f"DROP DATABASE IF EXISTS {DB};")
     psql(f"CREATE DATABASE {DB};")
     for migration in sorted((ROOT / "migrations").glob("0*.sql")):
         result = subprocess.run(
@@ -203,8 +200,8 @@ def wait_running_parse(client: Client, job_id: str) -> dict:
     raise TimeoutError(f"parse job {job_id} did not start processing pages")
 
 
-def start_worker(ai_env: dict, page_delay_ms: int | None) -> subprocess.Popen:
-    env = dict(os.environ, **ai_env)
+def start_worker(page_delay_ms: int | None) -> subprocess.Popen:
+    env = dict(os.environ)
     env.update(
         {
             "DATABASE_URL": f"postgres://systivra_scheduler@localhost:5432/{DB}",
@@ -237,26 +234,11 @@ def stop(process: subprocess.Popen | None) -> None:
 
 
 def main() -> int:
-    api = worker = llm = vite = None
+    api = worker = vite = None
     stamp = int(time.time())
     try:
         prepare_db()
-        ai_env = {
-            "AI_BASE_URL": f"{LLM_BASE}/v1",
-            "AI_MODEL_REASONING": "mock-1",
-            "AI_MODEL_FAST": "mock-1",
-            "AI_PRICE_INPUT_PER_1M": "1",
-            "AI_PRICE_OUTPUT_PER_1M": "1",
-        }
-        llm = subprocess.Popen(
-            [sys.executable, str(ROOT / "scripts" / "mock-llm.py"), str(LLM_PORT)],
-            env=dict(os.environ, MOCK_LLM_SLOW_SEC="6"),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        time.sleep(0.6)
-
-        api_env = dict(os.environ, **ai_env)
+        api_env = dict(os.environ)
         api_env.update(
             {
                 "PORT": str(API_PORT),
@@ -321,8 +303,30 @@ def main() -> int:
             "parse_run": parse_run,
         }
 
+        # 回収済みの待機ジョブは、処理途中の一時データと世代ロックも解放する。
+        # 検証用 DB 内で「最初の試行が 1 ページ保存して再キュー済み」を作る。
+        _, rid_q, job_q = register_parse(client, pid, f"JC-Q-{stamp}")
+        run_q = psql(f"SELECT input->>'parse_run_id' FROM core.job WHERE id = '{job_q}';", DB)
+        psql(
+            f"UPDATE core.job SET attempt = 1 WHERE id = '{job_q}';"
+            f"UPDATE corpus.document_revision SET active_parse_id = '{run_q}' WHERE id = '{rid_q}';"
+            f"UPDATE corpus.parse_run SET status = 'RUNNING' WHERE id = '{run_q}';"
+            "INSERT INTO corpus.parse_stage (project_id, parse_run_id, page, payload) "
+            f"VALUES ('{pid}', '{run_q}', 1, '{{}}'::jsonb);",
+            DB,
+        )
+        assert client.must("POST", f"/jobs/{job_q}:cancel")["status"] == "CANCELLED"
+        released = psql(
+            "SELECT (active_parse_id IS NULL) AND NOT EXISTS ("
+            f"SELECT 1 FROM corpus.parse_stage WHERE parse_run_id = '{run_q}') "
+            f"FROM corpus.document_revision WHERE id = '{rid_q}';",
+            DB,
+        )
+        assert released == "t", released
+        REPORT["queued_generation_released"] = True
+
         # ── 2. RUNNING はページ境界で協調停止 ───────────────
-        worker = start_worker(ai_env, 1200)
+        worker = start_worker(1200)
         time.sleep(3)
         row = psql(f"SELECT status || '|' || attempt FROM core.job WHERE id = '{job_a}';", DB)
         assert row == "CANCELLED|0", row
@@ -353,97 +357,7 @@ def main() -> int:
             "sse_has_cancel_error": True,
         }
 
-        # ── 3. Agent run の取消（run / job / 承認を閉じる） ──
-        client.must(
-            "POST",
-            f"/projects/{pid}/agents",
-            {
-                "code": "impact-analyst",
-                "model_profile": "reasoning",
-                "prompt_ref": "prompt://impact-analyst@1",
-                "prompt_body": "narrative と hypotheses を JSON で返す。必要ならツールを使う。",
-                "capabilities": ["project.list", "coverage.get"],
-                "budgets": {
-                    "max_tool_calls": 4,
-                    "max_tokens": 100000,
-                    "max_wall_time_sec": 120,
-                    "max_cost_usd": 1.0,
-                },
-            },
-        )
-        q1 = client.must(
-            "POST",
-            f"/projects/{pid}/agents/impact-analyst/runs",
-            {"question": f"MOCK_SLOW_HEARTBEAT JC-Q1-{stamp} 状態を要約して"},
-        )
-        run_id, run_job = q1["run_id"], q1["job_id"]
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            run = client.must("GET", f"/projects/{pid}/agent-runs/{run_id}")
-            if run["status"] == "RUNNING":
-                break
-            time.sleep(0.3)
-        assert run["status"] == "RUNNING", run
-        approval_id = "55555555-5555-4555-8555-555555555555"
-        psql(
-            "INSERT INTO ai.approval_request "
-            "(id, project_id, run_id, action, payload_digest, status, requested_by) VALUES "
-            f"('{approval_id}', '{pid}', '{run_id}', 'tool.execute', "
-            f"'\\x00'::bytea, 'PENDING', '33333333-3333-4333-8333-333333333333');",
-            DB,
-        )
-        cancelled_run = client.must("POST", f"/projects/{pid}/agent-runs/{run_id}:cancel")
-        assert cancelled_run["status"] == "CANCELLED", cancelled_run
-        assert cancelled_run["error"]["code"] == "JOB_CANCELLED", cancelled_run
-        run_job_final = wait_job(client, run_job, "CANCELLED", timeout=60)
-        assert run_job_final["errors"][0]["code"] == "JOB_CANCELLED", run_job_final
-        run_after = client.must("GET", f"/projects/{pid}/agent-runs/{run_id}")
-        assert run_after["status"] == "CANCELLED", run_after
-        assert run_after["output"] is None, run_after
-        approval = psql(
-            f"SELECT status || '|' || COALESCE(decided_by, '-') FROM ai.approval_request WHERE id = '{approval_id}';",
-            DB,
-        )
-        assert approval == "REJECTED|SYSTEM", approval
-        again_run = client.must("POST", f"/projects/{pid}/agent-runs/{run_id}:cancel")
-        assert again_run["status"] == "CANCELLED", again_run
-        status, problem = viewer.call("POST", f"/projects/{pid}/agent-runs/{run_id}:cancel")
-        assert status == 403 and problem["code"] == "FORBIDDEN_PROJECT_SCOPE", (status, problem)
-        agent_audits = int(
-            psql("SELECT count(*) FROM core.audit_log WHERE action = 'ai.agent_run.cancel';", DB)
-        )
-        assert agent_audits >= 2, agent_audits
-        REPORT["agent_cancel"] = {
-            "run_status": run_after["status"],
-            "run_error": run_after["error"]["code"],
-            "job_status": run_job_final["status"],
-            "approval": approval,
-            "idempotent_status": again_run["status"],
-            "viewer_http": status,
-            "audit_rows": agent_audits,
-        }
-
-        # ── 4. 終態は 409（run / job とも） ─────────────────
-        q2 = client.must(
-            "POST",
-            f"/projects/{pid}/agents/impact-analyst/runs",
-            {"question": f"JC-Q2-{stamp} 状態を要約して"},
-        )
-        wait_job(client, q2["job_id"], "SUCCEEDED", timeout=120)
-        done_run = client.must("GET", f"/projects/{pid}/agent-runs/{q2['run_id']}")
-        assert done_run["status"] == "SUCCEEDED", done_run
-        status, problem = client.call("POST", f"/projects/{pid}/agent-runs/{q2['run_id']}:cancel")
-        assert status == 409 and problem["code"] == "CONFLICT_JOB_TERMINAL", (status, problem)
-        status_job, problem_job = client.call("POST", f"/jobs/{q2['job_id']}:cancel")
-        assert status_job == 409 and problem_job["code"] == "CONFLICT_JOB_TERMINAL", (status_job, problem_job)
-        REPORT["terminal_409"] = {
-            "run_http": status,
-            "run_code": problem["code"],
-            "job_http": status_job,
-            "job_code": problem_job["code"],
-        }
-
-        # ── 5. stalled 再キューでも復活しない ───────────────
+        # ── 3. stalled 再キューでも復活しない ───────────────
         title_c = f"JC-C-{stamp}"
         _, rid_c, job_c = register_parse(client, pid, title_c)
         wait_running_parse(client, job_c)
@@ -457,11 +371,11 @@ def main() -> int:
         )
         assert mid == "RUNNING|true", mid
         time.sleep(5)
-        worker = start_worker(ai_env, 1200)
+        worker = start_worker(1200)
         revived = wait_job(client, job_c, "CANCELLED", timeout=90)
         assert revived["errors"][0]["code"] == "JOB_CANCELLED", revived
         attempt = int(psql(f"SELECT attempt FROM core.job WHERE id = '{job_c}';", DB))
-        assert attempt >= 2, attempt
+        assert attempt == 1, attempt  # 取消済みの処理は再実行しない
         succeeded_events = int(
             psql(
                 f"SELECT count(*) FROM core.job_event WHERE job_id = '{job_c}' "
@@ -483,9 +397,9 @@ def main() -> int:
             "parse_run": parse_c,
         }
 
-        # ── 6. 解析済みジョブへの取消も 409 ─────────────────
+        # ── 4. 解析済みジョブへの取消も 409 ─────────────────
         stop(worker)
-        worker = start_worker(ai_env, None)
+        worker = start_worker(None)
         title_d = f"JC-D-{stamp}"
         _, _, job_d = register_parse(client, pid, title_d)
         wait_job(client, job_d, "SUCCEEDED", timeout=240)
@@ -493,9 +407,9 @@ def main() -> int:
         assert status == 409 and problem["code"] == "CONFLICT_JOB_TERMINAL", (status, problem)
         REPORT["parse_terminal_409"] = {"http": status, "code": problem["code"]}
 
-        # ── 7. UI（1440 / 607） ─────────────────────────────
+        # ── 5. UI（1440 / 607） ─────────────────────────────
         stop(worker)
-        worker = start_worker(ai_env, 1200)
+        worker = start_worker(1200)
         vite_env = dict(os.environ, VITE_API_PROXY=API_BASE)
         vite = subprocess.Popen(
             [
@@ -512,7 +426,7 @@ def main() -> int:
             os.environ,
             WEB_BASE=WEB_BASE,
             DOC_TITLE=title_c,
-            QUESTION=f"MOCK_SLOW_HEARTBEAT JC-UI-{stamp} 状態を要約して",
+            SEED_PASSWORD=PASSWORD,
         )
         ui_result = subprocess.run(
             ["npm", "run", "check:ui:cancel"],
@@ -531,7 +445,7 @@ def main() -> int:
 
         REPORT["audit_totals"] = {
             action: int(psql(f"SELECT count(*) FROM core.audit_log WHERE action = '{action}';", DB))
-            for action in ("job.cancel", "ai.agent_run.cancel", "document.parse.cancelled")
+            for action in ("job.cancel", "document.parse.cancelled")
         }
         REPORT_DIR.mkdir(parents=True, exist_ok=True)
         out = REPORT_DIR / "report.json"
@@ -540,7 +454,7 @@ def main() -> int:
         print(f"\nwritten: {out}")
         return 0
     finally:
-        for process in (vite, worker, api, llm):
+        for process in (vite, worker, api):
             stop(process)
         try:
             psql(f"DROP DATABASE IF EXISTS {DB};")

@@ -24,7 +24,11 @@ pub enum BulkDuplicate {
 
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 pub struct BulkImportRequest {
+    /// Relative to FUMISHIRU_DATA_DIR, within imports/{project UUID}/.
     pub manifest_url: String,
+    /// Use a new UUID only to intentionally run an unchanged batch again.
+    #[serde(default)]
+    pub retry_id: Option<uuid::Uuid>,
     #[serde(default)]
     pub mode: BulkImportMode,
     #[serde(default)]
@@ -151,4 +155,17 @@ pub struct DocumentListQuery {
     pub limit: Option<i64>,
     pub cursor: Option<String>,
     pub include: Option<String>,
+}
+
+/// One line from an approved JSONL import. File paths never become raw object keys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkManifestEntry {
+    pub path: String,
+    pub doc_type: DocType,
+    pub source_id: Option<String>,
+    pub source_revision: Option<String>,
+    pub title: Option<String>,
+    pub business_domain: Option<String>,
+    #[serde(default)]
+    pub acl_groups: Vec<String>,
 }

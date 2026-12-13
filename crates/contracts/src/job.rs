@@ -66,6 +66,10 @@ pub struct JobProgress {
     pub cells_done: i64,
     pub cells_total: i64,
     pub chunks_done: i64,
+    #[serde(default)]
+    pub files_failed: i64,
+    #[serde(default)]
+    pub skipped_duplicate: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

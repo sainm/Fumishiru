@@ -94,32 +94,32 @@ try {
   // ── 関係型: 明示的な端点つきで追加（マトリクスが点灯する条件）
   await page.locator('input[placeholder="名前"]').nth(1).fill("E2E_REL");
   await page.locator('input[placeholder="表示名"]').nth(1).fill("E2E 関係");
-  await page.locator('input[placeholder^="始点の型"]').fill("Screen");
-  await page.locator('input[placeholder^="終点の型"]').fill("Field");
+  await page.locator('input[placeholder^="始点の型"]').fill("Document");
+  await page.locator('input[placeholder^="終点の型"]').fill("Sheet");
   await page.getByRole("button", { name: "関係型を追加" }).click();
   await relationRows.filter({ hasText: "E2E_REL" }).first().waitFor({ timeout: 10_000 });
 
   // ── マトリクス: 絞り込み → セル押下でフォームに反映
   await page.getByRole("button", { name: "マトリクス" }).click();
-  await page.fill('input[placeholder="型を絞り込む"]', "Screen");
+  await page.fill('input[placeholder="型を絞り込む"]', "Document");
   const heads = await page.locator("table.matrix th.matrix-head").allInnerTexts();
-  assert.deepEqual(heads, ["Screen"], `絞り込み後の見出し: ${heads.join(",")}`);
+  assert.deepEqual(heads, ["Document"], `絞り込み後の見出し: ${heads.join(",")}`);
 
-  // 絞り込みは行と列の両方に効くので、Screen だけにすると Field 列が消える。
+  // 絞り込みは行と列の両方に効くので、Document だけにすると Sheet 列が消える。
   // セルを見るために絞り込みを解除する。
   await page.fill('input[placeholder="型を絞り込む"]', "");
   await page.waitForTimeout(300);
   const allHeads = await page.locator("table.matrix th.matrix-head").allInnerTexts();
-  const fieldIndex = allHeads.indexOf("Field");
-  assert.ok(fieldIndex >= 0, `Field 列が無い: ${allHeads.slice(0, 8).join(",")}`);
+  const sheetIndex = allHeads.indexOf("Sheet");
+  assert.ok(sheetIndex >= 0, `Sheet 列が無い: ${allHeads.slice(0, 8).join(",")}`);
 
-  const screenRow = page.locator("table.matrix tbody tr", { hasText: "Screen" }).first();
-  const litCell = screenRow.locator("td.matrix-cell").nth(fieldIndex);
+  const documentRow = page.locator("table.matrix tbody tr", { hasText: "Document" }).first();
+  const litCell = documentRow.locator("td.matrix-cell").nth(sheetIndex);
   await litCell.waitFor({ timeout: 10_000 });
-  assert.match(await litCell.getAttribute("title"), /Screen → Field: .*E2E_REL/);
+  assert.match(await litCell.getAttribute("title"), /Document → Sheet: .*E2E_REL/);
   await litCell.click();
   const sourceValue = await page.locator('input[placeholder^="始点の型"]').inputValue();
-  assert.equal(sourceValue, "Screen", "セル押下で始点が入る");
+  assert.equal(sourceValue, "Document", "セル押下で始点が入る");
 
   // ── 破棄: 公開版は変わらない
   await page.getByRole("button", { name: "編集を閉じる" }).click();

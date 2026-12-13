@@ -120,7 +120,10 @@ impl Store {
             "INSERT INTO corpus.document_revision
                (id, document_id, source_revision, content_hash, object_key, file_size,
                 mime_type, status, acquired_at, parser, parser_version)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 'CURRENT', $8,
+             VALUES ($1, $2, $3, $4, $5, $6, $7,
+                CASE WHEN EXISTS (SELECT 1 FROM corpus.document
+                    WHERE id = $2 AND current_revision_id IS NOT NULL)
+                    THEN 'PENDING' ELSE 'CURRENT' END, $8,
                 CASE
                   WHEN $7 LIKE '%spreadsheetml%' THEN 'xlsx-native'
                   WHEN $7 LIKE '%wordprocessingml%' THEN 'docx-native'
@@ -167,12 +170,12 @@ impl Store {
                     r.acquired_at, r.parsed_at,
                     COALESCE((SELECT (pr.stats->>'page_count')::bigint
                                 FROM corpus.parse_run pr
-                               WHERE pr.revision_id = r.id
-                               ORDER BY pr.started_at DESC NULLS LAST LIMIT 1), 0) AS page_count,
+                               WHERE pr.revision_id = r.id AND pr.status = 'SUCCEEDED'
+                               ORDER BY pr.finished_at DESC NULLS LAST LIMIT 1), 0) AS page_count,
                     (SELECT count(*) FROM corpus.chunk c
-                      WHERE c.revision_id = r.id AND c.is_current) AS chunk_count,
+                      WHERE c.revision_id = r.id) AS chunk_count,
                     COALESCE((SELECT pr.status FROM corpus.parse_run pr
-                               WHERE pr.revision_id = r.id
+                               WHERE pr.revision_id = r.id AND pr.parse_epoch = r.parse_epoch
                                ORDER BY pr.started_at DESC NULLS LAST LIMIT 1), 'NOT_PARSED') AS parse_status
                FROM corpus.document_revision r
               WHERE r.document_id = $1
@@ -184,20 +187,49 @@ impl Store {
         Ok(rows.iter().map(revision_row).collect())
     }
 
-    pub async fn demote_current_revision(
+    pub async fn supersede_pending_revision(
         &self,
         tx: &mut Tx<'_>,
         document_id: Uuid,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE corpus.document_revision
-                SET status = 'SUPERSEDED'
-              WHERE document_id = $1 AND status = 'CURRENT'",
+                SET status = 'SUPERSEDED', active_parse_id = NULL
+              WHERE document_id = $1 AND status = 'PENDING'",
         )
         .bind(document_id)
         .execute(&mut **tx)
         .await?;
         Ok(())
+    }
+
+    /// The caller holds the document lock and has verified the immutable original.
+    /// An epoch also fences earlier jobs which had not yet acquired active_parse_id.
+    pub async fn reopen_unparsed_revision(
+        &self,
+        tx: &mut Tx<'_>,
+        document: Uuid,
+        revision: Uuid,
+    ) -> Result<bool, StoreError> {
+        let changed = sqlx::query(
+            "UPDATE corpus.document_revision SET status='PENDING',
+             active_parse_id=NULL, parse_epoch=parse_epoch+1
+             WHERE document_id=$1 AND id=$2 AND status='SUPERSEDED' AND parsed_at IS NULL",
+        )
+        .bind(document)
+        .bind(revision)
+        .execute(&mut **tx)
+        .await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
+    pub async fn parse_epoch(&self, tx: &mut Tx<'_>, revision: Uuid) -> Result<i64, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT parse_epoch FROM corpus.document_revision WHERE id=$1")
+                .bind(revision)
+                .fetch_one(&mut **tx)
+                .await?,
+        )
     }
 
     pub async fn activate_revision(
@@ -208,10 +240,12 @@ impl Store {
     ) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE corpus.document_revision
-                SET status = 'SUPERSEDED'
+                SET status = 'SUPERSEDED',
+                    active_parse_id = CASE WHEN id = $2 THEN active_parse_id ELSE NULL END
               WHERE document_id = $1",
         )
         .bind(document_id)
+        .bind(revision_id)
         .execute(&mut **tx)
         .await?;
         sqlx::query(
@@ -307,12 +341,12 @@ impl Store {
                     r.acquired_at, r.parsed_at,
                     COALESCE((SELECT (pr.stats->>'page_count')::bigint
                                 FROM corpus.parse_run pr
-                               WHERE pr.revision_id = r.id
-                               ORDER BY pr.started_at DESC NULLS LAST LIMIT 1), 0) AS page_count,
+                               WHERE pr.revision_id = r.id AND pr.status = 'SUCCEEDED'
+                               ORDER BY pr.finished_at DESC NULLS LAST LIMIT 1), 0) AS page_count,
                     (SELECT count(*) FROM corpus.chunk c
-                      WHERE c.revision_id = r.id AND c.is_current) AS chunk_count,
+                      WHERE c.revision_id = r.id) AS chunk_count,
                     COALESCE((SELECT pr.status FROM corpus.parse_run pr
-                               WHERE pr.revision_id = r.id
+                               WHERE pr.revision_id = r.id AND pr.parse_epoch = r.parse_epoch
                                ORDER BY pr.started_at DESC NULLS LAST LIMIT 1), 'NOT_PARSED') AS parse_status
                FROM corpus.document_revision r
               WHERE r.document_id = $1 AND r.status = 'CURRENT'",
@@ -334,12 +368,12 @@ impl Store {
                     r.acquired_at, r.parsed_at,
                     COALESCE((SELECT (pr.stats->>'page_count')::bigint
                                 FROM corpus.parse_run pr
-                               WHERE pr.revision_id = r.id
-                               ORDER BY pr.started_at DESC NULLS LAST LIMIT 1), 0) AS page_count,
+                               WHERE pr.revision_id = r.id AND pr.status = 'SUCCEEDED'
+                               ORDER BY pr.finished_at DESC NULLS LAST LIMIT 1), 0) AS page_count,
                     (SELECT count(*) FROM corpus.chunk c
-                      WHERE c.revision_id = r.id AND c.is_current) AS chunk_count,
+                      WHERE c.revision_id = r.id) AS chunk_count,
                     COALESCE((SELECT pr.status FROM corpus.parse_run pr
-                               WHERE pr.revision_id = r.id
+                               WHERE pr.revision_id = r.id AND pr.parse_epoch = r.parse_epoch
                                ORDER BY pr.started_at DESC NULLS LAST LIMIT 1), 'NOT_PARSED') AS parse_status
                FROM corpus.document_revision r
               WHERE r.id = $1",
@@ -395,7 +429,9 @@ impl Store {
     ) -> Result<Vec<DocumentListRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT d.id, d.title, d.doc_type, d.business_domain, d.current_revision_id,
-                    COALESCE(latest.page_count, 0) AS page_count,
+                    COALESCE((SELECT (p.stats->>'page_count')::bigint FROM corpus.parse_run p
+                                WHERE p.revision_id=d.current_revision_id AND p.status='SUCCEEDED'
+                                ORDER BY p.finished_at DESC NULLS LAST LIMIT 1),0) AS page_count,
                     COALESCE(counts.chunk_count, 0) AS chunk_count,
                     COALESCE(latest.status, 'NOT_PARSED') AS parse_status,
                     d.created_at AS updated_at
@@ -404,6 +440,7 @@ impl Store {
                  SELECT (pr.stats->>'page_count')::bigint AS page_count, pr.status
                    FROM corpus.parse_run pr
                   WHERE pr.revision_id = d.current_revision_id
+                    AND pr.parse_epoch = (SELECT parse_epoch FROM corpus.document_revision WHERE id = d.current_revision_id)
                   ORDER BY pr.started_at DESC NULLS LAST
                   LIMIT 1
                ) latest ON true
@@ -482,8 +519,8 @@ impl Store {
         parser_version: &str,
     ) -> Result<Uuid, StoreError> {
         let row = sqlx::query(
-            "INSERT INTO corpus.parse_run (revision_id, parser, parser_version, status)
-             VALUES ($1, $2, $3, 'PENDING')
+            "INSERT INTO corpus.parse_run (revision_id, parser, parser_version, status, parse_epoch)
+             SELECT id, $2, $3, 'PENDING', parse_epoch FROM corpus.document_revision WHERE id=$1
              RETURNING id",
         )
         .bind(revision_id)
@@ -555,5 +592,151 @@ fn revision_row(row: &sqlx::postgres::PgRow) -> RevisionRow {
         page_count: row.get("page_count"),
         chunk_count: row.get("chunk_count"),
         parse_status: row.get("parse_status"),
+    }
+}
+
+// 公開のロック順: ジョブ (必要時) → プロジェクトの索引 → 文書。
+// モデル切替と公開を直列化する。異なるプロジェクトは互いに待たない。
+impl Store {
+    pub async fn lock_index_publication(
+        &self,
+        tx: &mut Tx<'_>,
+        project: Uuid,
+    ) -> Result<(), StoreError> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 42107))")
+            .bind(project)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn lock_document(&self, tx: &mut Tx<'_>, document: Uuid) -> Result<bool, StoreError> {
+        let row = sqlx::query(
+            "SELECT id FROM corpus.document WHERE id=$1 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(document)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn own_parse_generation(
+        &self,
+        tx: &mut Tx<'_>,
+        revision: Uuid,
+        run: Uuid,
+    ) -> Result<bool, StoreError> {
+        let updated = sqlx::query(
+            "UPDATE corpus.document_revision r SET active_parse_id=$2
+             WHERE r.id=$1 AND r.status IN ('CURRENT','PENDING')
+               AND EXISTS (SELECT 1 FROM corpus.parse_run p WHERE p.id=$2 AND p.revision_id=r.id
+                           AND p.parse_epoch=r.parse_epoch)
+               AND (active_parse_id IS NULL OR active_parse_id=$2)",
+        )
+        .bind(revision)
+        .bind(run)
+        .execute(&mut **tx)
+        .await?;
+        Ok(updated.rows_affected() == 1)
+    }
+
+    pub async fn is_current_parse_generation(
+        &self,
+        tx: &mut Tx<'_>,
+        revision: Uuid,
+        run: Uuid,
+    ) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM corpus.document_revision
+           WHERE id=$1 AND active_parse_id=$2 AND status IN ('CURRENT','PENDING'))",
+        )
+        .bind(revision)
+        .bind(run)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
+    pub async fn stage_parse_page(
+        &self,
+        tx: &mut Tx<'_>,
+        project: Uuid,
+        run: Uuid,
+        page: i32,
+        payload: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO corpus.parse_stage (project_id,parse_run_id,page,payload)
+                     VALUES ($1,$2,$3,$4)
+                     ON CONFLICT (parse_run_id,page) DO UPDATE SET payload=EXCLUDED.payload",
+        )
+        .bind(project)
+        .bind(run)
+        .bind(page)
+        .bind(payload)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn staged_parse_page(
+        &self,
+        tx: &mut Tx<'_>,
+        run: Uuid,
+        page: i32,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT payload FROM corpus.parse_stage WHERE parse_run_id=$1 AND page=$2",
+        )
+        .bind(run)
+        .bind(page)
+        .fetch_optional(&mut **tx)
+        .await?)
+    }
+
+    pub async fn discard_parse_stage(
+        &self,
+        tx: &mut Tx<'_>,
+        revision: Uuid,
+        run: Uuid,
+    ) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM corpus.parse_stage WHERE parse_run_id=$1")
+            .bind(run)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("UPDATE corpus.document_revision SET active_parse_id=NULL WHERE id=$1 AND active_parse_id=$2")
+            .bind(revision).bind(run).execute(&mut **tx).await?;
+        Ok(())
+    }
+
+    // 同一版の再解析でチャンク・ノード・根拠の消失や別位置への付替えが
+    // 生じる場合は、確認済みのリンクを削除せず、公開を止める。
+    pub async fn preserves_parse_identity(
+        &self,
+        tx: &mut Tx<'_>,
+        revision: Uuid,
+        run: Uuid,
+    ) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "WITH stage AS MATERIALIZED (
+                SELECT payload FROM corpus.parse_stage WHERE parse_run_id=$2
+             ), chunks AS (
+                SELECT (x->>'id')::uuid id, x->'locator' locator, x->>'text' body
+                FROM stage, jsonb_array_elements(payload->'chunks') x
+             ), nodes AS (
+                SELECT (x->>'id')::uuid id FROM stage, jsonb_array_elements(payload->'nodes') x
+             ), evidence AS (
+                SELECT (x->>'id')::uuid id, x->'locator' locator FROM stage, jsonb_array_elements(payload->'evidence') x
+             )
+             SELECT NOT EXISTS (
+                 SELECT 1 FROM corpus.chunk c LEFT JOIN chunks s ON c.id=s.id
+                 WHERE c.revision_id=$1 AND (s.id IS NULL OR c.locator<>s.locator OR c.text<>s.body)
+             ) AND NOT EXISTS (
+                 SELECT 1 FROM corpus.doc_node n LEFT JOIN nodes s ON s.id=n.id
+                 WHERE n.revision_id=$1 AND s.id IS NULL
+             ) AND NOT EXISTS (
+                 SELECT 1 FROM corpus.evidence e LEFT JOIN evidence s ON s.id=e.id
+                 WHERE e.revision_id=$1 AND e.chunk_id IS NOT NULL AND (s.id IS NULL OR e.locator<>s.locator)
+             )")
+            .bind(revision).bind(run).fetch_one(&mut **tx).await?)
     }
 }

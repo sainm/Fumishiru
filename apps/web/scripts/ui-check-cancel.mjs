@@ -6,7 +6,6 @@ const base = process.env.WEB_BASE ?? "http://localhost:15173";
 const password = process.env.SEED_PASSWORD;
 if (!password) throw new Error("Set SEED_PASSWORD for the development test account.");
 const docTitle = process.env.DOC_TITLE;
-const question = process.env.QUESTION ?? `MOCK_SLOW_HEARTBEAT UI-CANCEL-${Date.now()} 状態を要約して`;
 assert.ok(docTitle, "DOC_TITLE is required");
 
 const browser = await chromium.launch({ executablePath: chrome, headless: true });
@@ -52,31 +51,7 @@ try {
   await page.screenshot({ path: "/tmp/fumishiru-cancel-doc-607.png", fullPage: true });
   await page.setViewportSize({ width: 1440, height: 1000 });
 
-  await page.getByRole("link", { name: "AI", exact: true }).click();
-  await page.waitForURL(/\/ai$/);
-  await page.locator(".ai-agent-row", { hasText: "impact-analyst" }).waitFor({ timeout: 30_000 });
-  const runsBefore = await page.locator(".ai-run-row").count();
-  await page.getByLabel("依頼内容").fill(question);
-  await page
-    .locator(".ai-agent-row", { hasText: "impact-analyst" })
-    .getByRole("button", { name: "実行" })
-    .click();
-  await page.waitForFunction(
-    (before) => document.querySelectorAll(".ai-run-row").length > before,
-    runsBefore,
-    { timeout: 30_000 },
-  );
-  const runRow = page.locator(".ai-run-row").first();
-  await runRow.locator("td").nth(1).filter({ hasText: /RUNNING|PENDING|WAITING_APPROVAL/ }).waitFor({ timeout: 30_000 });
-  await runRow.getByRole("button", { name: "取消" }).click();
-  await runRow.locator("td").nth(1).filter({ hasText: "CANCELLED" }).waitFor({ timeout: 30_000 });
-  const runStatus = (await runRow.locator("td").nth(1).innerText()).trim();
-  await page.screenshot({ path: "/tmp/fumishiru-cancel-ai-1440.png", fullPage: true });
-  await page.setViewportSize({ width: 607, height: 900 });
-  await page.waitForTimeout(400);
-  await page.screenshot({ path: "/tmp/fumishiru-cancel-ai-607.png", fullPage: true });
-
-  console.log(JSON.stringify({ docBadge, runStatus, errors }));
+  console.log(JSON.stringify({ docBadge, errors }));
   assert.equal(errors.length, 0, errors.join("\n"));
 } finally {
   await browser.close();

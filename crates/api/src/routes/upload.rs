@@ -18,8 +18,8 @@ pub fn router() -> Router<ApiState> {
     put,
     path = "/api/v1/uploads/{token}",
     params(("token" = String, Path, description = "Signed upload token")),
-    request_body(content = Vec<u8>, content_type = "application/octet-stream"),
-    responses((status = 204), (status = 400, body = contracts::Problem), (status = 401, body = contracts::Problem))
+    request_body(content = inline(crate::openapi::Binary), content_type = "application/octet-stream"),
+    responses((status = 204), (status = 409, body = contracts::Problem), (status = 413, description = "Upload too large"), (status = 400, body = contracts::Problem), (status = 401, body = contracts::Problem))
 )]
 pub(crate) async fn receive(
     State(state): State<ApiState>,

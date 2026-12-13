@@ -12,12 +12,7 @@ interface Props {
     | "documents"
     | "search"
     | "indexes"
-    | "code"
     | "graph"
-    | "impact"
-    | "tests"
-    | "ai"
-    | "inquiry"
     | "security"
     | "users";
   children: ReactNode;
@@ -27,6 +22,8 @@ interface Props {
 export function AppShell({ me, project, active, children, onLoggedOut }: Props) {
   const { t, lang, setLang } = useT();
   const navigate = useNavigate();
+  const showUsers = (project ? [project] : me.memberships)
+    .some(({ role }) => role === "OWNER" || role === "ARCHITECT");
 
   async function signOut() {
     try {
@@ -81,41 +78,6 @@ export function AppShell({ me, project, active, children, onLoggedOut }: Props) 
               >
                 {t("nav.graph")}
               </NavLink>
-              <NavLink
-                to={`/projects/${project.project_id}/code`}
-                className="nav-link"
-                aria-current={active === "code" ? "page" : undefined}
-              >
-                {t("nav.code")}
-              </NavLink>
-              <NavLink
-                to={`/projects/${project.project_id}/impact`}
-                className="nav-link"
-                aria-current={active === "impact" ? "page" : undefined}
-              >
-                {t("nav.impact")}
-              </NavLink>
-              <NavLink
-                to={`/projects/${project.project_id}/tests`}
-                className="nav-link"
-                aria-current={active === "tests" ? "page" : undefined}
-              >
-                {t("nav.tests")}
-              </NavLink>
-              <NavLink
-                to={`/projects/${project.project_id}/ai`}
-                className="nav-link"
-                aria-current={active === "ai" ? "page" : undefined}
-              >
-                {t("nav.ai")}
-              </NavLink>
-              <NavLink
-                to={`/projects/${project.project_id}/inquiry`}
-                className="nav-link"
-                aria-current={active === "inquiry" ? "page" : undefined}
-              >
-                {t("nav.inquiry")}
-              </NavLink>
             </>
           ) : null}
         </nav>
@@ -146,13 +108,15 @@ export function AppShell({ me, project, active, children, onLoggedOut }: Props) 
         >
           {t("nav.security")}
         </NavLink>
-        <NavLink
-          to="/users"
-          className="nav-link"
-          aria-current={active === "users" ? "page" : undefined}
-        >
-          {t("nav.users")}
-        </NavLink>
+        {showUsers && (
+          <NavLink
+            to={project ? `/users?project=${project.project_id}` : "/users"}
+            className="nav-link"
+            aria-current={active === "users" ? "page" : undefined}
+          >
+            {t("nav.users")}
+          </NavLink>
+        )}
         <span className="topbar-user muted">{me.display_name}</span>
         <button className="btn btn-ghost btn-sm topbar-logout" onClick={signOut}>
           {t("nav.logout")}

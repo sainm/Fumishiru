@@ -9,7 +9,7 @@ use crate::pool::{Store, StoreError, Tx};
 pub const EMBEDDING_DIM: usize = 1024;
 pub const PARTITION_COUNT: i32 = 32;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct NodeDraft {
     pub id: Uuid,
     pub revision_id: Uuid,
@@ -21,7 +21,7 @@ pub struct NodeDraft {
     pub meta: Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ChunkDraft {
     pub id: Uuid,
     pub project_id: Uuid,
@@ -37,10 +37,11 @@ pub struct ChunkDraft {
     pub locator: Value,
     pub node_path: Vec<String>,
     pub metadata: Value,
+    #[serde(skip)]
     pub embedding: Vec<f32>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EvidenceDraft {
     pub id: Uuid,
     pub project_id: Uuid,
@@ -91,6 +92,10 @@ pub struct IndexBuildRow {
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub is_active: bool,
+    pub target_chunks: Option<i64>,
+    pub job_id: Option<Uuid>,
+    pub job_status: Option<String>,
+    pub error_message: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -207,33 +212,46 @@ impl Store {
     pub async fn list_embedding_models(
         &self,
         tx: &mut Tx<'_>,
-    ) -> Result<Vec<(String, String, i32)>, StoreError> {
+    ) -> Result<Vec<(Uuid, String, String, i32)>, StoreError> {
         let rows = sqlx::query(
-            "SELECT name, revision, dim FROM corpus.embedding_model
+            "SELECT id, name, revision, dim FROM corpus.embedding_model
               WHERE enabled ORDER BY name, revision",
         )
         .fetch_all(&mut **tx)
         .await?;
         Ok(rows
             .iter()
-            .map(|row| (row.get("name"), row.get("revision"), row.get("dim")))
+            .map(|row| {
+                (
+                    row.get("id"),
+                    row.get("name"),
+                    row.get("revision"),
+                    row.get("dim"),
+                )
+            })
             .collect())
     }
 
-    pub async fn embedding_model_by_name(
+    /// Legacy callers can use a name only if it identifies exactly one model.
+    pub async fn resolve_embedding_model(
         &self,
         tx: &mut Tx<'_>,
         name: &str,
+        model_id: Option<Uuid>,
     ) -> Result<Option<(Uuid, String, String)>, StoreError> {
-        let row = sqlx::query(
+        let rows = sqlx::query(
             "SELECT id, name, revision FROM corpus.embedding_model
-              WHERE name = $1 AND enabled
-              ORDER BY revision DESC LIMIT 1",
+              WHERE name = $1 AND enabled AND ($2::uuid IS NULL OR id = $2)
+              LIMIT 2",
         )
         .bind(name)
-        .fetch_optional(&mut **tx)
+        .bind(model_id)
+        .fetch_all(&mut **tx)
         .await?;
-        Ok(row.map(|row| (row.get("id"), row.get("name"), row.get("revision"))))
+        Ok(match rows.as_slice() {
+            [row] => Some((row.get("id"), row.get("name"), row.get("revision"))),
+            _ => None,
+        })
     }
 
     pub async fn create_index_build(
@@ -243,8 +261,8 @@ impl Store {
         model_id: Uuid,
     ) -> Result<Uuid, StoreError> {
         let row = sqlx::query(
-            "INSERT INTO corpus.index_build (project_id, model_id, status, started_at)
-             VALUES ($1, $2, 'BUILDING', now())
+            "INSERT INTO corpus.index_build (project_id, model_id, status, started_at, target_chunks)
+             VALUES ($1, $2, 'BUILDING', now(), (SELECT count(*) FROM corpus.chunk WHERE project_id = $1 AND is_current))
              RETURNING id",
         )
         .bind(project_id)
@@ -265,6 +283,8 @@ impl Store {
         sqlx::query(
             "UPDATE corpus.index_build
                 SET status = $2, chunk_count = $3, error = $4,
+                    target_chunks = (SELECT count(*) FROM corpus.chunk c
+                                      WHERE c.project_id = index_build.project_id AND c.is_current),
                     finished_at = CASE WHEN $2 IN ('READY','FAILED') THEN now() ELSE finished_at END
               WHERE id = $1",
         )
@@ -284,9 +304,12 @@ impl Store {
     ) -> Result<Vec<IndexBuildRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT b.id, b.project_id, b.model_id, m.name AS model_name, m.revision,
-                    b.status, b.chunk_count, b.started_at, b.finished_at, b.is_active
+                    b.status, b.chunk_count, b.started_at, b.finished_at, b.is_active,
+                    b.target_chunks, j.id AS job_id, j.status AS job_status, b.error->>'message' AS error_message
                FROM corpus.index_build b
                JOIN corpus.embedding_model m ON m.id = b.model_id
+               LEFT JOIN core.job j ON j.project_id = b.project_id AND j.kind = 'INDEX_BUILD'
+                 AND j.idempotency_key = 'index-build:' || b.id::text
               WHERE b.project_id = $1
               ORDER BY b.started_at DESC NULLS LAST, b.id",
         )
@@ -303,9 +326,12 @@ impl Store {
     ) -> Result<Option<IndexBuildRow>, StoreError> {
         let row = sqlx::query(
             "SELECT b.id, b.project_id, b.model_id, m.name AS model_name, m.revision,
-                    b.status, b.chunk_count, b.started_at, b.finished_at, b.is_active
+                    b.status, b.chunk_count, b.started_at, b.finished_at, b.is_active,
+                    b.target_chunks, j.id AS job_id, j.status AS job_status, b.error->>'message' AS error_message
                FROM corpus.index_build b
                JOIN corpus.embedding_model m ON m.id = b.model_id
+               LEFT JOIN core.job j ON j.project_id = b.project_id AND j.kind = 'INDEX_BUILD'
+                 AND j.idempotency_key = 'index-build:' || b.id::text
               WHERE b.id = $1",
         )
         .bind(build_id)
@@ -328,7 +354,11 @@ impl Store {
         .execute(&mut **tx)
         .await?;
         let result = sqlx::query(
-            "UPDATE corpus.index_build SET is_active = true
+            "UPDATE corpus.index_build b SET is_active = true,
+                 target_chunks = (SELECT count(*) FROM corpus.chunk c WHERE c.project_id=b.project_id AND c.is_current),
+                 chunk_count = (SELECT count(*) FROM corpus.chunk c JOIN corpus.embedding_1024 e
+                   ON c.id=e.chunk_id AND c.project_id=e.project_id
+                   WHERE c.project_id=b.project_id AND c.is_current AND e.model_id=b.model_id)
               WHERE id = $2 AND project_id = $1 AND status = 'READY'",
         )
         .bind(project_id)
@@ -498,33 +528,6 @@ impl Store {
                 token_count: row.get("token_count"),
             })
             .collect())
-    }
-
-    pub async fn purge_revision(
-        &self,
-        tx: &mut Tx<'_>,
-        revision_id: Uuid,
-    ) -> Result<(), StoreError> {
-        sqlx::query(
-            "DELETE FROM corpus.embedding_1024
-              WHERE chunk_id IN (SELECT id FROM corpus.chunk WHERE revision_id = $1)",
-        )
-        .bind(revision_id)
-        .execute(&mut **tx)
-        .await?;
-        sqlx::query("DELETE FROM corpus.chunk WHERE revision_id = $1")
-            .bind(revision_id)
-            .execute(&mut **tx)
-            .await?;
-        sqlx::query("DELETE FROM corpus.evidence WHERE revision_id = $1")
-            .bind(revision_id)
-            .execute(&mut **tx)
-            .await?;
-        sqlx::query("DELETE FROM corpus.doc_node WHERE revision_id = $1")
-            .bind(revision_id)
-            .execute(&mut **tx)
-            .await?;
-        Ok(())
     }
 
     pub async fn insert_nodes(
@@ -745,6 +748,63 @@ impl Store {
         Ok(())
     }
 
+    /// Counts come from the same project, revision and document filters as retrieval.
+    /// Do not scan every vector on broad searches: publication and model changes
+    /// guarantee coverage of the current set; historical snapshots need a check.
+    pub async fn search_scope_counts(
+        &self,
+        tx: &mut Tx<'_>,
+        project: Uuid,
+        filter: &SearchFilter,
+    ) -> Result<(i64, i64), StoreError> {
+        Ok(sqlx::query_as(
+            "SELECT count(*), count(r.parsed_at)
+             FROM corpus.document d
+             JOIN corpus.document_revision r ON r.document_id=d.id
+              AND r.id=COALESCE($2::uuid,d.current_revision_id)
+             WHERE d.project_id=$1 AND d.deleted_at IS NULL
+               AND ($2 IS NOT NULL OR r.status='CURRENT')
+               AND (cardinality($3::uuid[])=0 OR d.id=ANY($3))
+               AND (cardinality($4::text[])=0 OR d.doc_type=ANY($4))
+               AND ($5::text IS NULL OR d.business_domain=$5)",
+        )
+        .bind(project)
+        .bind(filter.revision_id)
+        .bind(&filter.document_ids)
+        .bind(&filter.doc_types)
+        .bind(&filter.business_domain)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
+    /// Never combine model spaces. Only allow a fully covered, enabled model
+    /// (baseline or a finished build) for a superseded version.
+    pub async fn complete_revision_model(
+        &self,
+        tx: &mut Tx<'_>,
+        project: Uuid,
+        revision: Uuid,
+        active: Uuid,
+    ) -> Result<Option<(Uuid, String)>, StoreError> {
+        Ok(sqlx::query_as(
+            "WITH target AS MATERIALIZED (
+               SELECT c.id FROM corpus.chunk c JOIN corpus.document_revision r ON r.id=c.revision_id
+               JOIN corpus.document d ON d.id=c.document_id AND d.id=r.document_id
+               WHERE c.project_id=$1 AND c.revision_id=$2 AND d.project_id=$1 AND d.deleted_at IS NULL
+             )
+             SELECT m.id, m.revision FROM target t
+             JOIN corpus.embedding_1024 e ON e.chunk_id=t.id AND e.project_id=$1
+             JOIN corpus.embedding_model m ON m.id=e.model_id
+             WHERE m.enabled AND m.provider='local' AND m.dim=1024 AND m.distance='COSINE'
+               AND (m.id=$3 OR (m.name='local-hash-1024' AND m.revision='1') OR EXISTS (
+                  SELECT 1 FROM corpus.index_build b WHERE b.project_id=$1
+                   AND b.model_id=m.id AND b.status='READY'))
+             GROUP BY m.id, m.revision
+             HAVING count(*)=(SELECT count(*) FROM target)
+             ORDER BY (m.id=$3) DESC, m.id LIMIT 1",
+        ).bind(project).bind(revision).bind(active).fetch_optional(&mut **tx).await?)
+    }
+
     pub async fn search_lexical(
         &self,
         tx: &mut Tx<'_>,
@@ -762,8 +822,8 @@ impl Store {
         q.push(
             "))::float8 AS score,
                  (SELECT ev.id FROM corpus.evidence ev WHERE ev.chunk_id = c.id AND ev.project_id = c.project_id
-                   AND ev.revision_id = c.revision_id
-                   ORDER BY ev.created_at DESC LIMIT 1) AS evidence_id
+                   AND ev.revision_id = c.revision_id AND ev.locator = c.locator
+                   ORDER BY ev.created_at DESC, ev.id LIMIT 1) AS evidence_id
             FROM corpus.chunk c
             JOIN corpus.document d ON d.id = c.document_id
             JOIN corpus.document_revision r ON r.id = c.revision_id
@@ -771,7 +831,7 @@ impl Store {
         );
         q.push_bind(project_id);
         if filter.revision_id.is_none() {
-            q.push(" AND c.is_current");
+            q.push(" AND c.is_current AND d.current_revision_id = c.revision_id AND r.status = 'CURRENT'");
         }
         q.push(" AND c.fts @@ to_tsquery('simple', ");
         q.push_bind(tsquery);
@@ -808,8 +868,8 @@ impl Store {
             q.push(
                 "::vector))::float8 AS score,
                           (SELECT ev.id FROM corpus.evidence ev WHERE ev.chunk_id = c.id AND ev.project_id = c.project_id
-                   AND ev.revision_id = c.revision_id
-                            ORDER BY ev.created_at DESC LIMIT 1) AS evidence_id
+                   AND ev.revision_id = c.revision_id AND ev.locator = c.locator
+                            ORDER BY ev.created_at DESC, ev.id LIMIT 1) AS evidence_id
                      FROM corpus.embedding_1024_p",
             );
             q.push(format!("{partition:02}"));
@@ -824,7 +884,7 @@ impl Store {
             q.push(" AND e.model_id = ");
             q.push_bind(model_id);
             if filter.revision_id.is_none() {
-                q.push(" AND c.is_current");
+                q.push(" AND c.is_current AND d.current_revision_id = c.revision_id AND r.status = 'CURRENT'");
             }
             push_filter(&mut q, filter);
             q.push(" ORDER BY e.vec <=> ");
@@ -941,12 +1001,18 @@ impl Store {
                     d.title AS document_title, r.mime_type,
                     (SELECT (pr.stats->>'page_count')::bigint
                        FROM corpus.parse_run pr
-                      WHERE pr.revision_id = ev.revision_id
-                      ORDER BY pr.started_at DESC NULLS LAST LIMIT 1) AS page_count
+                      WHERE pr.revision_id = ev.revision_id AND pr.status = 'SUCCEEDED'
+                      ORDER BY pr.finished_at DESC NULLS LAST LIMIT 1) AS page_count
                FROM corpus.evidence ev
-               LEFT JOIN corpus.document d ON d.id = ev.document_id
-               LEFT JOIN corpus.document_revision r ON r.id = ev.revision_id
-              WHERE ev.id = $1 AND ev.project_id = $2",
+               JOIN corpus.document d ON d.id = ev.document_id AND d.project_id = ev.project_id
+               JOIN corpus.document_revision r ON r.id = ev.revision_id AND r.document_id=d.id
+               JOIN corpus.chunk c ON c.id=ev.chunk_id AND c.project_id=ev.project_id
+                 AND c.revision_id=r.id AND c.document_id=d.id
+              WHERE ev.id = $1 AND ev.project_id = $2 AND d.deleted_at IS NULL
+                AND r.parsed_at IS NOT NULL AND ev.resolution='RESOLVED'
+                AND (ev.locator=c.locator OR (ev.source_type='XLSX_ROW'
+                  AND ev.locator->'sheet'=c.locator->'sheet'
+                  AND ev.locator->'parent_range'=c.locator->'range'))",
         )
         .bind(evidence_id)
         .bind(project_id)
@@ -1044,7 +1110,7 @@ impl Store {
 }
 
 fn push_filter(q: &mut QueryBuilder<'_, sqlx::Postgres>, filter: &SearchFilter) {
-    q.push(" AND d.deleted_at IS NULL AND d.project_id = c.project_id AND r.document_id = c.document_id");
+    q.push(" AND d.deleted_at IS NULL AND d.project_id = c.project_id AND r.document_id = c.document_id AND r.parsed_at IS NOT NULL");
     if !filter.document_ids.is_empty() {
         q.push(" AND c.document_id = ANY(");
         q.push_bind(filter.document_ids.clone());
@@ -1077,6 +1143,10 @@ fn index_build_row(row: &PgRow) -> IndexBuildRow {
         started_at: row.get("started_at"),
         finished_at: row.get("finished_at"),
         is_active: row.get("is_active"),
+        target_chunks: row.get("target_chunks"),
+        job_id: row.get("job_id"),
+        job_status: row.get("job_status"),
+        error_message: row.get("error_message"),
     }
 }
 
@@ -1504,17 +1574,62 @@ const CHUNK_SECTION_PREDICATE: &str = "n.node_type = 'SECTION' AND (
 
 const GRAPH_CHUNKS_SELECT: &str =
     "SELECT c.id AS chunk_id, c.document_id, d.title AS document_title,
-       d.doc_type, c.revision_id, r.source_revision, c.locator, left(c.text, 800) AS text,
+       d.doc_type, c.revision_id, r.source_revision, c.locator, c.text AS text,
        0.0::float8 AS score,
        (SELECT e.id FROM corpus.evidence e WHERE e.chunk_id = c.id AND e.project_id = c.project_id
-         AND e.revision_id = c.revision_id
+         AND e.revision_id = c.revision_id AND e.locator = c.locator
         ORDER BY e.created_at DESC, e.id LIMIT 1) AS evidence_id
        FROM corpus.chunk c JOIN corpus.document d ON d.id = c.document_id
        JOIN corpus.document_revision r ON r.id = c.revision_id";
 
 fn push_graph_scope(q: &mut QueryBuilder<'_, sqlx::Postgres>, filter: &SearchFilter) {
     if filter.revision_id.is_none() {
-        q.push(" AND c.is_current");
+        q.push(
+            " AND c.is_current AND d.current_revision_id = c.revision_id AND r.status = 'CURRENT'",
+        );
     }
     push_filter(q, filter);
+}
+
+/// Fetch representative quotations and the exact XLSX row sources in one query.
+/// Ranking uses indexed text; context must not cite synthetic headings.
+pub struct HitEvidence {
+    pub chunk_id: Uuid,
+    pub quote_hash: Vec<u8>,
+    pub id: Uuid,
+    pub quote: String,
+    pub locator: Value,
+    pub row: bool,
+}
+
+impl Store {
+    pub async fn hit_evidence(
+        &self,
+        tx: &mut Tx<'_>,
+        project: Uuid,
+        ids: &[Uuid],
+    ) -> Result<Vec<HitEvidence>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query("SELECT e.chunk_id, e.id, e.quote, e.quote_hash, e.locator, e.source_type='XLSX_ROW' AS row_item
+             FROM corpus.evidence e JOIN corpus.chunk c ON c.id=e.chunk_id AND c.project_id=e.project_id
+             AND c.revision_id=e.revision_id AND c.document_id=e.document_id
+             WHERE c.project_id=$1 AND c.id=ANY($2) AND e.resolution='RESOLVED'
+               AND (e.locator=c.locator OR (e.source_type='XLSX_ROW' AND e.locator->'sheet'=c.locator->'sheet'
+                         AND e.locator->'parent_range'=c.locator->'range'))
+             ORDER BY e.chunk_id, e.locator->'row', e.id")
+             .bind(project).bind(ids).fetch_all(&mut **tx).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| HitEvidence {
+                chunk_id: r.get("chunk_id"),
+                quote_hash: r.get("quote_hash"),
+                id: r.get("id"),
+                quote: r.get("quote"),
+                locator: r.get("locator"),
+                row: r.get("row_item"),
+            })
+            .collect())
+    }
 }

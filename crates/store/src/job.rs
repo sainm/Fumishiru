@@ -1,9 +1,15 @@
+pub mod bulk;
+
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::pool::{Store, StoreError, Tx};
+
+// Existing installations can contain jobs from retired modules. Keep their data
+// intact, but do not expose them, dispatch them or requeue their stale attempts.
+const KNOWLEDGE_JOBS: &[&str] = &["DOCUMENT_PARSE", "BULK_IMPORT", "INDEX_BUILD"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelOutcome {
@@ -88,6 +94,9 @@ impl Store {
         tx: &mut Tx<'_>,
         job: &NewJob,
     ) -> Result<EnqueuedJob, StoreError> {
+        if !KNOWLEDGE_JOBS.contains(&job.kind.as_str()) {
+            return Err(sqlx::Error::Protocol("unsupported job kind".into()).into());
+        }
         let inserted = sqlx::query(
             "INSERT INTO core.job (project_id, kind, idempotency_key, input, status)
              VALUES ($1, $2, $3, $4, 'QUEUED')
@@ -121,16 +130,30 @@ impl Store {
             "SELECT id, project_id, kind, status, input, progress, attempt, max_attempts,
                     error, created_at, started_at, finished_at
                FROM core.job
-              WHERE project_id = $1 AND idempotency_key = $2",
+              WHERE project_id = $1 AND idempotency_key = $2 AND kind = $3",
         )
         .bind(job.project_id)
         .bind(&job.idempotency_key)
+        .bind(&job.kind)
         .fetch_one(&mut **tx)
         .await?;
         Ok(EnqueuedJob {
             job: job_row(&row),
             created: false,
         })
+    }
+
+    pub async fn lock_import_key(
+        &self,
+        tx: &mut Tx<'_>,
+        project: Uuid,
+        key: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("ingest:{project}:{key}"))
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
     }
 
     pub async fn find_job_by_idempotency(
@@ -143,10 +166,11 @@ impl Store {
             "SELECT id, project_id, kind, status, input, progress, attempt, max_attempts,
                     error, created_at, started_at, finished_at
                FROM core.job
-              WHERE project_id = $1 AND idempotency_key = $2",
+              WHERE project_id = $1 AND idempotency_key = $2 AND kind = ANY($3::text[])",
         )
         .bind(project_id)
         .bind(idempotency_key)
+        .bind(KNOWLEDGE_JOBS)
         .fetch_optional(&mut **tx)
         .await?;
         Ok(row.as_ref().map(job_row))
@@ -161,9 +185,10 @@ impl Store {
             "SELECT id, project_id, kind, status, input, progress, attempt, max_attempts,
                     error, created_at, started_at, finished_at
                FROM core.job
-              WHERE id = $1",
+              WHERE id = $1 AND kind = ANY($2::text[])",
         )
         .bind(job_id)
+        .bind(KNOWLEDGE_JOBS)
         .fetch_optional(&mut **tx)
         .await?;
         Ok(row.as_ref().map(job_row))
@@ -200,7 +225,7 @@ impl Store {
                                'code', 'WORKER_HEARTBEAT_LOST',
                                'detail', 'worker stopped heartbeating and attempts are exhausted')
                            END
-                 WHERE status = 'RUNNING'
+                 WHERE status = 'RUNNING' AND kind = ANY($2::text[])
                    AND (cancel_requested_at IS NOT NULL OR attempt >= max_attempts)
                    AND COALESCE(heartbeat_at, started_at, created_at)
                        < now() - make_interval(secs => $1)
@@ -221,6 +246,7 @@ impl Store {
              SELECT * FROM terminal",
         )
         .bind(stale_seconds as f64)
+        .bind(KNOWLEDGE_JOBS)
         .fetch_all(&mut **tx)
         .await?;
 
@@ -228,7 +254,7 @@ impl Store {
             "WITH requeued AS (
                 UPDATE core.job
                    SET status = 'QUEUED', locked_by = NULL, heartbeat_at = NULL
-                 WHERE status = 'RUNNING'
+                 WHERE status = 'RUNNING' AND kind = ANY($2::text[])
                    AND attempt < max_attempts
                    AND COALESCE(heartbeat_at, started_at, created_at)
                        < now() - make_interval(secs => $1)
@@ -247,6 +273,7 @@ impl Store {
              SELECT count(*) AS n FROM events",
         )
         .bind(stale_seconds as f64)
+        .bind(KNOWLEDGE_JOBS)
         .fetch_one(&mut **tx)
         .await?
         .get("n");
@@ -268,7 +295,7 @@ impl Store {
                     attempt = attempt + 1
               WHERE id = (
                 SELECT id FROM core.job
-                 WHERE status IN ('PENDING', 'QUEUED')
+                 WHERE status IN ('PENDING', 'QUEUED') AND kind = ANY($2::text[])
                  ORDER BY priority DESC, created_at
                  LIMIT 1
                  FOR UPDATE SKIP LOCKED
@@ -277,6 +304,7 @@ impl Store {
                         error, created_at, started_at, finished_at",
         )
         .bind(worker_id)
+        .bind(KNOWLEDGE_JOBS)
         .fetch_optional(&mut **tx)
         .await?;
 
@@ -304,11 +332,12 @@ impl Store {
         let row = sqlx::query(
             "SELECT cancel_requested_at IS NOT NULL AS cancelled FROM core.job
              WHERE id = $1 AND project_id = core.current_project()
-               AND status = 'RUNNING' AND attempt = $2 AND locked_by IS NOT NULL
+               AND status = 'RUNNING' AND attempt = $2 AND locked_by IS NOT NULL AND kind = ANY($3::text[])
              FOR UPDATE",
         )
         .bind(claim.id)
         .bind(claim.attempt)
+        .bind(KNOWLEDGE_JOBS)
         .fetch_optional(&mut **tx)
         .await?
         .ok_or_else(|| claim.lost())?;
@@ -319,10 +348,11 @@ impl Store {
         let updated = sqlx::query(
             "UPDATE core.job SET heartbeat_at = clock_timestamp()
              WHERE id = $1 AND project_id = core.current_project()
-               AND status = 'RUNNING' AND attempt = $2 AND locked_by IS NOT NULL",
+               AND status = 'RUNNING' AND attempt = $2 AND locked_by IS NOT NULL AND kind = ANY($3::text[])",
         )
         .bind(claim.id)
         .bind(claim.attempt)
+        .bind(KNOWLEDGE_JOBS)
         .execute(&mut **tx)
         .await?;
         if updated.rows_affected() != 1 {

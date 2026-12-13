@@ -29,7 +29,9 @@ fn projector() -> Option<&'static Neo4jProjector> {
             let uri =
                 std::env::var("NEO4J_URI").unwrap_or_else(|_| "bolt://localhost:7687".to_string());
             let user = std::env::var("NEO4J_USER").unwrap_or_else(|_| "neo4j".to_string());
-            let password = std::env::var("NEO4J_PASSWORD").unwrap_or_else(|_| "neo4j".to_string());
+            let password = std::env::var("NEO4J_PASSWORD")
+                .ok()
+                .filter(|v| !v.is_empty())?;
             let database = std::env::var("NEO4J_DATABASE").unwrap_or_else(|_| "neo4j".to_string());
             match Neo4jProjector::new(&uri, &user, &password, &database) {
                 Ok(projector) => Some(projector),
@@ -65,7 +67,6 @@ pub async fn drain(app: &App) -> Result<(), app::AppError> {
         .store()
         .claim_graph_events(&mut tx, worker_id(), claim_limit)
         .await?;
-    app::commit_tx(tx).await?;
     if events.is_empty() {
         return Ok(());
     }
@@ -75,8 +76,12 @@ pub async fn drain(app: &App) -> Result<(), app::AppError> {
     let mut entities = Vec::<(Uuid, EntityProjection)>::new();
     let mut relationships: BTreeMap<String, Vec<(Uuid, RelationshipProjection)>> = BTreeMap::new();
     for event in &events {
+        if !event.apply_now {
+            published.push(event.event_id);
+            continue;
+        }
         match event.event_type.as_str() {
-            "DocumentNodeUpserted" | "EntityUpserted" => match entity_projection(&event.payload) {
+            "DocumentNodeUpserted" => match entity_projection(&event.payload) {
                 Ok(entity) => entities.push((event.event_id, entity)),
                 Err(error) => failed.push((event.event_id, error)),
             },
@@ -112,7 +117,18 @@ pub async fn drain(app: &App) -> Result<(), app::AppError> {
                 .map(|(_, relationship)| relationship.clone())
                 .collect::<Vec<_>>();
             match projector.apply_relationships(rel_type, &projections).await {
-                Ok(()) => published.extend(chunk.iter().map(|(event_id, _)| *event_id)),
+                Ok(confirmed) => {
+                    for (index, (event_id, relationship)) in chunk.iter().enumerate() {
+                        if confirmed.get(index) == Some(&true) {
+                            published.push(*event_id);
+                        } else {
+                            failed.push((
+                                *event_id,
+                                format!("関係の端点が未投影です: {}", relationship.rel_id),
+                            ));
+                        }
+                    }
+                }
                 Err(error) => failed.extend(
                     chunk
                         .iter()
@@ -125,7 +141,6 @@ pub async fn drain(app: &App) -> Result<(), app::AppError> {
         if matches!(
             event.event_type.as_str(),
             "DocumentNodeUpserted"
-                | "EntityUpserted"
                 | "RelationshipUpserted"
                 | "ProjectionTombstone"
                 | "DocumentRevisionSuperseded"
@@ -138,15 +153,15 @@ pub async fn drain(app: &App) -> Result<(), app::AppError> {
         ));
     }
     for event in &events {
+        if !event.apply_now {
+            continue;
+        }
         if event.event_type != "ProjectionTombstone"
             && event.event_type != "DocumentRevisionSuperseded"
         {
             continue;
         }
-        match projector
-            .apply(&event.event_type, &event.payload, event.seq, event.event_id)
-            .await
-        {
+        match projector.apply(&event.event_type, &event.payload).await {
             Ok(()) => published.push(event.event_id),
             Err(error) => failed.push((event.event_id, error.to_string())),
         }
@@ -193,7 +208,6 @@ pub async fn drain(app: &App) -> Result<(), app::AppError> {
         }
     }
 
-    let mut tx = app.store().begin_scoped(scope).await?;
     for event_id in &published {
         app.store().mark_event_published(&mut tx, *event_id).await?;
     }
@@ -206,17 +220,13 @@ pub async fn drain(app: &App) -> Result<(), app::AppError> {
             tracing::error!(%event_id, error, "outbox event moved to dead letter");
         }
     }
-    app::commit_tx(tx).await?;
-
-    // projection_state は RLS のテナント方針で守られるため、
-    // プロジェクトごとにスコープを設定した tx で書く。
+    // claim 時に一つのプロジェクトに限定済み。受領・状態を同じ tx で確定。
     for (project_id, (seq, event_id)) in states {
-        let mut tx = app.store().begin_scoped(ProjectId(project_id)).await?;
         app.store()
             .update_projection_state(&mut tx, project_id, seq, event_id)
             .await?;
-        app::commit_tx(tx).await?;
     }
+    app::commit_tx(tx).await?;
 
     tracing::info!(
         published = published.len(),

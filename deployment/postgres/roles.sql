@@ -3,8 +3,7 @@
 -- **マイグレーションの後に流す。** 先に流すと schema が無く、USAGE を付与できず
 -- 「permission denied for schema core」で全 API が 500 になる。
 -- 冪等なので、マイグレーション追加のたびに再実行してよい。
--- 存在する schema / 表にだけ適用する（corpus / code / graph_meta / test / ai / ops は
--- Phase 2 以降に増えるため）。新しい検索表（035/036）もここで付与する。
+-- 知識庫の稼働ロールだけに必要な権限を付ける。旧機能の表・行は保持する。
 
 \set ON_ERROR_STOP on
 
@@ -39,7 +38,7 @@ DO $$
 DECLARE
   s text;
 BEGIN
-  FOREACH s IN ARRAY ARRAY['core','corpus','code','graph_meta','impact','test','ai','ops'] LOOP
+  FOREACH s IN ARRAY ARRAY['core','corpus','graph_meta','ops'] LOOP
     CONTINUE WHEN to_regnamespace(s) IS NULL;
 
     EXECUTE format('GRANT USAGE ON SCHEMA %I TO systivra_app, systivra_worker, systivra_scheduler', s);
@@ -50,40 +49,33 @@ BEGIN
     EXECUTE format(
       'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO systivra_app', s);
 
-    -- 今後この schema に増える表にも同じ既定を効かせる（付け忘れ防止）。
-    EXECUTE format(
-      'ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO systivra_app', s);
+    IF s = 'core' THEN
+      -- 監査ログの新規パーティションにも付与される既定 DML は使わない。
+      -- core の通常表への付与は、各マイグレーション後に上の一括設定で行う。
+      ALTER DEFAULT PRIVILEGES IN SCHEMA core
+        REVOKE SELECT, INSERT, UPDATE, DELETE ON TABLES FROM systivra_app;
+    ELSE
+      EXECUTE format(
+        'ALTER DEFAULT PRIVILEGES IN SCHEMA %I GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO systivra_app', s);
+    END IF;
   END LOOP;
 END
 $$;
 
--- impact は API が Draft を起票し、worker が結果を書く。
+-- 既存 DB に残る旧機能データは管理者が保全・参照する。
+-- 旧版で付与された稼働ロールの権限もここで取り消す。行やスキーマは削除しない。
 DO $$
+DECLARE
+  s text;
+  retired_roles constant text := 'systivra_app, systivra_worker, systivra_scheduler';
 BEGIN
-  IF to_regnamespace('impact') IS NOT NULL THEN
-    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA impact TO systivra_worker, systivra_scheduler';
-    EXECUTE 'ALTER DEFAULT PRIVILEGES IN SCHEMA impact GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO systivra_worker, systivra_scheduler';
-  END IF;
-END
-$$;
-
--- test も impact と同じく API が起票し、worker が run / execution を更新する。
-DO $$
-BEGIN
-  IF to_regnamespace('test') IS NOT NULL THEN
-    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA test TO systivra_worker, systivra_scheduler';
-    EXECUTE 'ALTER DEFAULT PRIVILEGES IN SCHEMA test GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO systivra_worker, systivra_scheduler';
-  END IF;
-END
-$$;
-
--- ai は API が起票し、worker が run / step / node_run を更新する。
-DO $$
-BEGIN
-  IF to_regnamespace('ai') IS NOT NULL THEN
-    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ai TO systivra_worker, systivra_scheduler';
-    EXECUTE 'ALTER DEFAULT PRIVILEGES IN SCHEMA ai GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO systivra_worker, systivra_scheduler';
-  END IF;
+  FOREACH s IN ARRAY ARRAY['code','impact','test','ai'] LOOP
+    CONTINUE WHEN to_regnamespace(s) IS NULL;
+    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA %I FROM %s', s, retired_roles);
+    EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA %I FROM %s', s, retired_roles);
+    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA %I REVOKE ALL ON TABLES FROM %s', s, retired_roles);
+    EXECUTE format('REVOKE USAGE ON SCHEMA %I FROM %s', s, retired_roles);
+  END LOOP;
 END
 $$;
 
@@ -114,11 +106,18 @@ BEGIN
 END
 $$;
 
--- 監査ログは追記専用。誰にも UPDATE / DELETE を渡さない。
+-- 監査ログは追記専用。親だけでなく既存パーティションにも強制する。
 DO $$
+DECLARE
+  audit_part regclass;
 BEGIN
   IF to_regclass('core.audit_log') IS NOT NULL THEN
-    EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON core.audit_log FROM systivra_app, systivra_worker, systivra_scheduler';
+    REVOKE UPDATE, DELETE, TRUNCATE ON core.audit_log FROM systivra_app, systivra_worker, systivra_scheduler;
+    FOR audit_part IN
+      SELECT relid FROM pg_partition_tree('core.audit_log'::regclass) WHERE level > 0
+    LOOP
+      EXECUTE format('REVOKE ALL ON TABLE %s FROM systivra_app, systivra_worker, systivra_scheduler', audit_part);
+    END LOOP;
   END IF;
 END
 $$;
@@ -141,17 +140,11 @@ BEGIN
     EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA graph_meta TO systivra_worker, systivra_scheduler';
     EXECUTE 'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA graph_meta TO systivra_worker, systivra_scheduler';
     EXECUTE 'ALTER DEFAULT PRIVILEGES IN SCHEMA graph_meta GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO systivra_worker, systivra_scheduler';
-  END IF;
-END
-$$;
+    IF to_regclass('graph_meta.kb_entity') IS NOT NULL THEN
+      REVOKE INSERT, UPDATE, DELETE ON graph_meta.kb_entity, graph_meta.kb_relationship
+        FROM systivra_app, systivra_worker, systivra_scheduler;
+    END IF;
 
--- code の内容表と分析表を worker / scheduler が書く。API はユースケースから
--- repository / analysis_run の投入だけを行い、Fact の唯一の書き手は worker。
-DO $$
-BEGIN
-  IF to_regnamespace('code') IS NOT NULL THEN
-    EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA code TO systivra_worker, systivra_scheduler';
-    EXECUTE 'ALTER DEFAULT PRIVILEGES IN SCHEMA code GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO systivra_worker, systivra_scheduler';
   END IF;
 END
 $$;
@@ -160,15 +153,18 @@ $$;
 DO $$
 BEGIN
   IF to_regprocedure('core.project_of(text, uuid)') IS NOT NULL THEN
+    REVOKE EXECUTE ON FUNCTION core.project_of(text, uuid) FROM PUBLIC;
     GRANT EXECUTE ON FUNCTION core.project_of(text, uuid)
       TO systivra_app, systivra_worker, systivra_scheduler;
   END IF;
   IF to_regprocedure('core.request_job_cancel(uuid)') IS NOT NULL THEN
+    REVOKE EXECUTE ON FUNCTION core.request_job_cancel(uuid) FROM PUBLIC;
     GRANT EXECUTE ON FUNCTION core.request_job_cancel(uuid) TO systivra_app;
   END IF;
   -- 監査ログの月次パーティション維持（期限切れ月の DROP + 先の月の追加）。
   -- 破壊的だが「丸ごと期限切れの月」しか落とさない。worker だけに渡す。
   IF to_regprocedure('core.maintain_audit_partitions(integer, integer)') IS NOT NULL THEN
+    REVOKE EXECUTE ON FUNCTION core.maintain_audit_partitions(integer, integer) FROM PUBLIC;
     GRANT EXECUTE ON FUNCTION core.maintain_audit_partitions(integer, integer)
       TO systivra_scheduler;
   END IF;
@@ -180,7 +176,13 @@ DO $$
 BEGIN
   IF to_regclass('core.audit_log') IS NOT NULL THEN
     GRANT INSERT ON core.audit_log TO systivra_worker, systivra_scheduler;
+    GRANT SELECT ON core.audit_log TO systivra_scheduler;
     GRANT USAGE, SELECT ON SEQUENCE core.audit_log_id_seq TO systivra_worker, systivra_scheduler;
+  END IF;
+
+  IF to_regclass('core.audit_delivery_receipt') IS NOT NULL THEN
+    REVOKE ALL ON core.audit_delivery_receipt FROM systivra_app, systivra_worker, systivra_scheduler;
+    GRANT SELECT, INSERT ON core.audit_delivery_receipt TO systivra_scheduler;
   END IF;
 
   IF to_regclass('core.job_event') IS NOT NULL THEN
@@ -192,8 +194,7 @@ BEGIN
 END
 $$;
 
--- worker は job を起動した人間のロールを引いてから能力を実行する
--- （Agent が人間の権限を超えないための確認）。**読み取りのみ**。
+-- worker の所属参照は読み取り専用。
 DO $$
 BEGIN
   IF to_regclass('core.project_member') IS NOT NULL THEN
@@ -230,13 +231,25 @@ DECLARE
   target text;
 BEGIN
   FOREACH target IN ARRAY ARRAY[
-    'core.job', 'core.project', 'ai.approval_request', 'test.test_execution'
+    'core.job', 'core.project'
   ] LOOP
     CONTINUE WHEN to_regclass(target) IS NULL;
     EXECUTE format('DROP POLICY IF EXISTS scheduler_scope ON %s', target);
     EXECUTE format(
       'CREATE POLICY scheduler_scope ON %s '
       'FOR ALL TO systivra_scheduler USING (true) WITH CHECK (true)', target);
+  END LOOP;
+END
+$$;
+
+-- 既存 DB で旧機能に設定されたプロジェクト横断 RLS 方針を取り消す。
+DO $$
+DECLARE
+  target text;
+BEGIN
+  FOREACH target IN ARRAY ARRAY['ai.approval_request', 'test.test_execution'] LOOP
+    CONTINUE WHEN to_regclass(target) IS NULL;
+    EXECUTE format('DROP POLICY IF EXISTS scheduler_scope ON %s', target);
   END LOOP;
 END
 $$;

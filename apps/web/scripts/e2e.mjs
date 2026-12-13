@@ -57,6 +57,8 @@ try {
   }
 
   await page.setInputFiles('input[type="file"]', fixture);
+  await page.selectOption("#import-doc-type", "DETAILED_DESIGN");
+  await page.locator('[role="dialog"] button[type="submit"]').click();
   await page.getByText("walking_skeleton_100p").first().waitFor({ timeout: 120_000 });
   await page.locator("tbody tr", { hasText: "walking_skeleton_100p" }).getByText("完了").waitFor({
     timeout: 120_000,
@@ -66,11 +68,11 @@ try {
   await page.waitForURL(/\/search$/);
   await page.fill('input[placeholder*="住所"]', "住所チェックの桁数と文字種");
   await page.getByRole("button", { name: "検索" }).click();
-  await page.getByText("住所チェックの桁数と文字種").first().waitFor({ timeout: 30_000 });
+  await page.getByText(/住所チェックの桁数と[文⽂]字種/).first().waitFor({ timeout: 30_000 });
   const firstResult = page.locator("article.result-card").first();
   await firstResult.getByRole("button", { name: "根拠を表示" }).click();
   await page.locator("aside.drawer").getByText("PDF_PAGE_TEXT").waitFor().catch(() => {});
-  await page.locator("aside.drawer").getByText("住所チェックの桁数と文字種").first().waitFor();
+  await page.locator("aside.drawer").getByText(/住所チェックの桁数と[文⽂]字種/).first().waitFor();
   await page.screenshot({ path: "/tmp/fumishiru-search-1440.png", fullPage: true });
 
   await page.locator("aside.drawer").getByRole("link", { name: "原文を開く" }).click();
@@ -88,7 +90,7 @@ try {
   await page.waitForURL(/\/search$/);
   await page.fill('input[placeholder*="住所"]', "住所チェックの桁数と文字種");
   await page.getByRole("button", { name: "検索" }).click();
-  await page.getByText("住所チェックの桁数と文字種").first().waitFor({ timeout: 30_000 });
+  await page.getByText(/住所チェックの桁数と[文⽂]字種/).first().waitFor({ timeout: 30_000 });
   await page.screenshot({ path: "/tmp/fumishiru-search-607.png", fullPage: true });
 
   console.log(JSON.stringify({ highlightCount, errors }, null, 2));

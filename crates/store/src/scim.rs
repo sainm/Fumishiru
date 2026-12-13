@@ -1,7 +1,7 @@
 //! SCIM 2.0 と IdP グループ→ロール同期の SQL。
 //!
 //! `external_group` / `external_group_member` は認証・認可で参照するため
-//! RLS の対象外。単一プロジェクト前提なので、ロールは最初の有効プロジェクトへ付与する。
+//! RLS の対象外。単一プロジェクト前提なので、有効なプロジェクトが一つの場合のみ同期する。
 
 use domain::{ProjectId, Role, UserId};
 use sqlx::Row;
@@ -11,6 +11,7 @@ use crate::pool::{Store, StoreError, Tx};
 
 #[derive(Debug, Clone)]
 pub struct ScimUserRow {
+    pub version: i64,
     pub id: UserId,
     pub login_id: String,
     pub display_name: String,
@@ -20,6 +21,7 @@ pub struct ScimUserRow {
 
 #[derive(Debug, Clone)]
 pub struct ScimGroupRow {
+    pub version: i64,
     pub id: Uuid,
     pub provider: String,
     pub external_id: String,
@@ -40,6 +42,7 @@ pub struct MemberRow {
 
 fn user_row(row: &sqlx::postgres::PgRow) -> ScimUserRow {
     ScimUserRow {
+        version: row.get("scim_version"),
         id: UserId(row.get("id")),
         login_id: row.get("login_id"),
         display_name: row.get("display_name"),
@@ -51,7 +54,7 @@ fn user_row(row: &sqlx::postgres::PgRow) -> ScimUserRow {
 impl Store {
     pub async fn list_scim_users(&self, tx: &mut Tx<'_>) -> Result<Vec<ScimUserRow>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, login_id, display_name, email, is_active
+            "SELECT id, login_id, display_name, email, is_active, scim_version
                FROM core.app_user ORDER BY login_id",
         )
         .fetch_all(&mut **tx)
@@ -65,7 +68,7 @@ impl Store {
         id: UserId,
     ) -> Result<Option<ScimUserRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, login_id, display_name, email, is_active
+            "SELECT id, login_id, display_name, email, is_active, scim_version
                FROM core.app_user WHERE id = $1",
         )
         .bind(id.0)
@@ -81,63 +84,51 @@ impl Store {
         display_name: &str,
         email: Option<&str>,
         active: bool,
-    ) -> Result<ScimUserRow, StoreError> {
+    ) -> Result<Option<ScimUserRow>, StoreError> {
         let row = sqlx::query(
             "INSERT INTO core.app_user (login_id, display_name, email, is_active)
              VALUES ($1, $2, $3, $4)
-             RETURNING id, login_id, display_name, email, is_active",
+             ON CONFLICT (login_id) DO NOTHING
+             RETURNING id, login_id, display_name, email, is_active, scim_version",
         )
         .bind(login_id)
         .bind(display_name)
         .bind(email)
         .bind(active)
-        .fetch_one(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await?;
-        Ok(user_row(&row))
+        Ok(row.as_ref().map(user_row))
     }
 
-    pub async fn set_user_active(
-        &self,
-        tx: &mut Tx<'_>,
-        id: UserId,
-        active: bool,
-    ) -> Result<bool, StoreError> {
-        let result = sqlx::query("UPDATE core.app_user SET is_active = $2 WHERE id = $1")
-            .bind(id.0)
-            .bind(active)
-            .execute(&mut **tx)
-            .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
-    /// SCIM の PUT / PATCH から来るユーザー属性の更新。
-    ///
-    /// `login_id` は認証の識別子なので触らない（変更は 400 で拒否する）。
+    /// 事前に読み取った版に対してのみ更新。停止も同じ経路を通す。
     pub async fn update_scim_user(
         &self,
         tx: &mut Tx<'_>,
-        id: UserId,
+        current: &ScimUserRow,
         display_name: &str,
         email: Option<&str>,
         active: bool,
-    ) -> Result<bool, StoreError> {
-        let result = sqlx::query(
+    ) -> Result<Option<ScimUserRow>, StoreError> {
+        let row = sqlx::query(
             "UPDATE core.app_user
-                SET display_name = $2, email = $3, is_active = $4
-              WHERE id = $1",
+                SET display_name = $2, email = $3, is_active = $4,
+                    scim_version = scim_version + 1
+              WHERE id = $1 AND scim_version = $5
+              RETURNING id, login_id, display_name, email, is_active, scim_version",
         )
-        .bind(id.0)
+        .bind(current.id.0)
         .bind(display_name)
         .bind(email)
         .bind(active)
-        .execute(&mut **tx)
+        .bind(current.version)
+        .fetch_optional(&mut **tx)
         .await?;
-        Ok(result.rows_affected() > 0)
+        Ok(row.as_ref().map(user_row))
     }
 
     pub async fn list_scim_groups(&self, tx: &mut Tx<'_>) -> Result<Vec<ScimGroupRow>, StoreError> {
         let groups = sqlx::query(
-            "SELECT id, provider, external_id, display_name, role
+            "SELECT id, provider, external_id, display_name, role, scim_version
                FROM core.external_group ORDER BY display_name",
         )
         .fetch_all(&mut **tx)
@@ -146,7 +137,7 @@ impl Store {
         for group in groups {
             let id: Uuid = group.get("id");
             let members = sqlx::query(
-                "SELECT u.id, u.login_id, u.display_name, u.email, u.is_active
+                "SELECT u.id, u.login_id, u.display_name, u.email, u.is_active, u.scim_version
                    FROM core.external_group_member m
                    JOIN core.app_user u ON u.id = m.user_id
                   WHERE m.group_id = $1
@@ -159,6 +150,7 @@ impl Store {
                 continue;
             };
             result.push(ScimGroupRow {
+                version: group.get("scim_version"),
                 id,
                 provider: group.get("provider"),
                 external_id: group.get("external_id"),
@@ -170,30 +162,46 @@ impl Store {
         Ok(result)
     }
 
-    pub async fn upsert_scim_group(
+    pub async fn save_scim_group(
         &self,
         tx: &mut Tx<'_>,
-        provider: &str,
+        current: Option<&ScimGroupRow>,
         external_id: &str,
         display_name: &str,
         role: Role,
         members: &[UserId],
-    ) -> Result<Uuid, StoreError> {
-        let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO core.external_group (provider, external_id, display_name, role)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (provider, external_id)
-             DO UPDATE SET display_name = EXCLUDED.display_name,
-                           role = EXCLUDED.role,
-                           updated_at = now()
-             RETURNING id",
-        )
-        .bind(provider)
-        .bind(external_id)
-        .bind(display_name)
-        .bind(role.as_str())
-        .fetch_one(&mut **tx)
-        .await?;
+    ) -> Result<Option<Uuid>, StoreError> {
+        let id: Option<Uuid> =
+            match current {
+                Some(group) => {
+                    sqlx::query_scalar(
+                        "UPDATE core.external_group SET display_name = $3, role = $4,
+                    updated_at = now(), scim_version = scim_version + 1
+                  WHERE id = $1 AND scim_version = $2 AND external_id = $5
+                  RETURNING id",
+                    )
+                    .bind(group.id)
+                    .bind(group.version)
+                    .bind(display_name)
+                    .bind(role.as_str())
+                    .bind(external_id)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                }
+                None => sqlx::query_scalar(
+                    "INSERT INTO core.external_group (provider, external_id, display_name, role)
+                 VALUES ('*', $1, $2, $3)
+                 ON CONFLICT (provider, external_id) DO NOTHING RETURNING id",
+                )
+                .bind(external_id)
+                .bind(display_name)
+                .bind(role.as_str())
+                .fetch_optional(&mut **tx)
+                .await?,
+            };
+        let Some(id) = id else {
+            return Ok(None);
+        };
 
         sqlx::query("DELETE FROM core.external_group_member WHERE group_id = $1")
             .bind(id)
@@ -209,14 +217,20 @@ impl Store {
             .execute(&mut **tx)
             .await?;
         }
-        Ok(id)
+        Ok(Some(id))
     }
 
-    pub async fn delete_scim_group(&self, tx: &mut Tx<'_>, id: Uuid) -> Result<bool, StoreError> {
-        let result = sqlx::query("DELETE FROM core.external_group WHERE id = $1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
+    pub async fn delete_scim_group(
+        &self,
+        tx: &mut Tx<'_>,
+        current: &ScimGroupRow,
+    ) -> Result<bool, StoreError> {
+        let result =
+            sqlx::query("DELETE FROM core.external_group WHERE id = $1 AND scim_version = $2")
+                .bind(current.id)
+                .bind(current.version)
+                .execute(&mut **tx)
+                .await?;
         Ok(result.rows_affected() > 0)
     }
 
@@ -226,14 +240,17 @@ impl Store {
         tx: &mut Tx<'_>,
         provider: &str,
         groups: &[String],
+        user: UserId,
     ) -> Result<Vec<Role>, StoreError> {
         let rows = sqlx::query(
-            "SELECT role FROM core.external_group
-              WHERE display_name = ANY($2)
-                AND (provider = $1 OR provider = '*')",
+            "SELECT g.role FROM core.external_group g
+              WHERE (g.display_name = ANY($2) AND (g.provider = $1 OR g.provider = '*'))
+                 OR EXISTS (SELECT 1 FROM core.external_group_member m
+                             WHERE m.group_id = g.id AND m.user_id = $3)",
         )
         .bind(provider)
         .bind(groups)
+        .bind(user.0)
         .fetch_all(&mut **tx)
         .await?;
         Ok(rows
@@ -244,9 +261,27 @@ impl Store {
 
     pub async fn first_project_id(&self, tx: &mut Tx<'_>) -> Result<Option<ProjectId>, StoreError> {
         let id: Option<Uuid> = sqlx::query_scalar("SELECT core.first_project()")
-            .fetch_optional(&mut **tx)
+            .fetch_one(&mut **tx)
             .await?;
         Ok(id.map(ProjectId))
+    }
+
+    /// グループ同期と手動変更はプロジェクト単位で直列化する。
+    /// 対象行をロックした後に所属・有効な管理者を再確認する。
+    pub async fn lock_role_changes(
+        &self,
+        tx: &mut Tx<'_>,
+        project: ProjectId,
+    ) -> Result<(), StoreError> {
+        sqlx::query("SELECT set_config('app.project_id', $1, true)")
+            .bind(project.0.to_string())
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("SELECT id FROM core.project WHERE id = $1 AND deleted_at IS NULL FOR UPDATE")
+            .bind(project.0)
+            .fetch_one(&mut **tx)
+            .await?;
+        Ok(())
     }
 
     pub async fn upsert_member_role(
@@ -266,7 +301,10 @@ impl Store {
              VALUES ($1, $2, $3, $4)
              ON CONFLICT (project_id, user_id)
              DO UPDATE SET role = EXCLUDED.role,
-                           role_source = EXCLUDED.role_source",
+                           role_source = EXCLUDED.role_source
+             WHERE EXCLUDED.role_source = 'MANUAL'
+                OR (project_member.role_source = 'SCIM' AND project_member.role <> 'OWNER'
+                    AND project_member.role <> EXCLUDED.role)",
         )
         .bind(project.0)
         .bind(user.0)
