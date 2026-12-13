@@ -14,28 +14,18 @@ import {
 } from "../lib/api";
 import { useAsyncAction } from "../lib/useAsyncAction";
 import { formatDate, formatNumber } from "../lib/format";
-import { canManageDocuments } from "../lib/types";
+import { canManageDocuments, DOC_TYPES } from "../lib/types";
 import { DocumentImportDialog, type ImportMetadata, type ImportTarget } from "../components/DocumentImportDialog";
 import type { DocumentSummary, JobResponse, Me, Membership } from "../lib/types";
+import { BrowserBatch, fileIssue, detectMime } from "../components/BrowserBatch";
+import { ExtractionNote } from "../components/Coverage";
 import { JobHistory } from "../components/JobHistory";
 import { AppShell } from "../components/AppShell";
-import { EmptyState, ErrorNotice, JobStrip, StatusBadge } from "../components/ui";
+import { EmptyState, ErrorNotice, JobStrip, StatusBadge, statusText } from "../components/ui";
 
 const TERMINAL = new Set(["SUCCEEDED", "SUCCEEDED_WITH_ERRORS", "FAILED", "CANCELLED", "TIMEOUT"]);
-const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-const XLSM_MIME = "application/vnd.ms-excel.sheet.macroEnabled.12";
-const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-const PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
-
-function detectMime(file: File): string | null {
-  const name = file.name.toLowerCase();
-  if (file.type === "application/pdf" || name.endsWith(".pdf")) return "application/pdf";
-  if (file.type === XLSX_MIME || name.endsWith(".xlsx")) return XLSX_MIME;
-  if (file.type === XLSM_MIME || name.endsWith(".xlsm")) return XLSM_MIME;
-  if (file.type === DOCX_MIME || name.endsWith(".docx")) return DOCX_MIME;
-  if (file.type === PPTX_MIME || name.endsWith(".pptx")) return PPTX_MIME;
-  return null;
-}
+const emptyFilters = { q: "", docType: "", domain: "", status: "" };
+const statuses = ["NOT_PARSED", "PENDING", "RUNNING", "SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED"];
 
 export function DocumentsPage({
   me,
@@ -57,12 +47,14 @@ export function DocumentsPage({
   const fileRef = useRef<HTMLInputElement | null>(null);
   const canWrite = canManageDocuments(membership);
   const [selection, setSelection] = useState<File | null>(null);
-  const [registeredPath, setRegisteredPath] = useState("");
+  const [batch, setBatch] = useState<File[]>([]);
+  const [registered, setRegistered] = useState<{documentId: string; revisionId: string; jobId?: string} | null>(null);
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
-  const [filter, setFilter] = useState("");
-  const [appliedFilter, setAppliedFilter] = useState("");
+  const [filter, setFilter] = useState(emptyFilters);
+  const [appliedFilter, setAppliedFilter] = useState(emptyFilters);
+  const filtered = Object.values(appliedFilter).some(Boolean);
   const { loading, error, run: runLoad } = useAsyncAction();
   const [uploadError, setUploadError] = useState<unknown>(null);
   const [uploadStep, setUploadStep] = useState<string | null>(null);
@@ -74,7 +66,7 @@ export function DocumentsPage({
       await runLoad(async (isCurrent) => {
         if (!append) { setDocuments([]); setHasMore(false); }
         const response = await listDocuments(membership.project_id, {
-          q: appliedFilter || undefined,
+          ...appliedFilter,
           cursor: nextCursor,
         });
         if (!isCurrent()) return;
@@ -115,24 +107,19 @@ export function DocumentsPage({
     if (generation.current === run) throw new Error(t("upload.waitTimeout"));
   }
 
-  function prepare(file: File) {
-    if (!canWrite || uploadStep || selection) return;
+  function prepare(files: File[]) {
+    if (!canWrite || uploadStep || selection || batch.length || !files.length) return;
     setUploadError(null);
     setRetryUpload(null);
-    const mimeType = detectMime(file);
-    if (!mimeType) {
-      setUploadError(new Error(t("upload.unsupported")));
-      return;
+    if (files.length > 100 || (initial && files.length > 1)) {
+      setUploadError(new Error(t(initial ? "upload.oneFile" : "batch.limit")));
+    } else if (files.length > 1) {
+      setBatch(files);
+    } else {
+      const issue = fileIssue(files[0]);
+      if (issue) setUploadError(new Error(t(issue)));
+      else setSelection(files[0]);
     }
-    if (!file.size) {
-      setUploadError(new Error(t("upload.empty")));
-      return;
-    }
-    if (file.size > 100 * 1024 * 1024) {
-      setUploadError(new Error(t("upload.tooLarge")));
-      return;
-    }
-    setSelection(file);
   }
 
   function ingest(metadata: ImportMetadata, targetId: string) {
@@ -141,7 +128,7 @@ export function DocumentsPage({
     const mimeType = detectMime(file);
     if (!mimeType) return;
     setSelection(null);
-    setRegisteredPath("");
+    setRegistered(null);
     setJob(null);
     const run = ++generation.current;
     let objectKey: string | undefined;
@@ -178,7 +165,7 @@ export function DocumentsPage({
             jobId = registered.job_id ?? undefined;
           }
           if (!revisionId) throw new Error(t("upload.failed"));
-          setRegisteredPath("/projects/" + membership.project_id + "/documents/" + documentId + "?revision=" + revisionId);
+          setRegistered({ documentId, revisionId, jobId });
           if (initial) navigate("/projects/" + membership.project_id + "/documents", { replace: true });
         }
         setUploadStep(t("documents.jobWaiting"));
@@ -186,6 +173,7 @@ export function DocumentsPage({
         jobId ??= (await parseDocument(documentId, revisionId, requestKey)).job_id;
         if (generation.current !== run) return;
         setRefresh((value) => value + 1);
+        setRegistered({ documentId, revisionId, jobId });
         await watchJob(jobId, run);
       } catch (cause) {
         if (generation.current !== run) return;
@@ -203,26 +191,27 @@ export function DocumentsPage({
   }
 
   function onFileChange(event: React.ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
+    const files = Array.from(event.target.files ?? []);
     event.target.value = "";
-    if (file) prepare(file);
+    prepare(files);
   }
 
   function onDrop(event: DragEvent) {
     event.preventDefault();
     setDrag(false);
-    if (event.dataTransfer.files.length !== 1) {
-      setUploadError(new Error(t("upload.oneFile")));
-      return;
-    }
-    const file = event.dataTransfer.files[0];
-    if (file) prepare(file);
+    prepare(Array.from(event.dataTransfer.files));
   }
 
   function submitFilter(event: FormEvent) {
     event.preventDefault();
-    if (filter.trim() === appliedFilter) void load(false);
-    else setAppliedFilter(filter.trim());
+    const next = { ...filter, q: filter.q.trim(), domain: filter.domain.trim() };
+    if (JSON.stringify(next) === JSON.stringify(appliedFilter)) void load(false);
+    else setAppliedFilter(next);
+  }
+
+  function resetFilter() {
+    setFilter(emptyFilters);
+    setAppliedFilter(emptyFilters);
   }
 
   return (
@@ -233,7 +222,7 @@ export function DocumentsPage({
           <p className="page-subtitle">{t("documents.subtitle")}</p>
         </div>
         <div className="actions">
-          <span className="chip">{t("common.items", { count: documents.length })}</span>
+          <span className="chip">{t("daily.loaded", { n: documents.length })}</span>
           {canWrite && <>
           <button
             className="btn btn-primary"
@@ -245,6 +234,7 @@ export function DocumentsPage({
           <input
             ref={fileRef}
             type="file"
+            multiple={!initial}
             accept="application/pdf,.pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,.xlsx,application/vnd.ms-excel.sheet.macroEnabled.12,.xlsm,application/vnd.openxmlformats-officedocument.wordprocessingml.document,.docx,application/vnd.openxmlformats-officedocument.presentationml.presentation,.pptx"
             hidden
             onChange={onFileChange}
@@ -253,6 +243,9 @@ export function DocumentsPage({
         </div>
       </div>
 
+      {canWrite && batch.length > 0 && <BrowserBatch projectId={membership.project_id} files={batch}
+        documents={documents} onClose={() => setBatch([])}
+        onChange={() => { setRefresh((value) => value + 1); void load(false); }} />}
       {selection && (
         <DocumentImportDialog
           file={selection}
@@ -293,12 +286,13 @@ export function DocumentsPage({
         <div className="faint dropzone-hint" role="status">
           {uploadStep
             ? uploadStep
-            : t("documents.uploadHint")}
+            : t(initial ? "documents.uploadHint" : "batch.hint")}
         </div>
       </div>}
-      {registeredPath && (
+      {registered && (
         <div className="row section-gap">
-          <Link to={registeredPath}>{t("upload.openRevision")}</Link>
+          <Link to={`/projects/${membership.project_id}/documents/${registered.documentId}?revision=${registered.revisionId}`}
+            state={{receipt: registered}}>{t("upload.openRevision")}</Link>
         </div>
       )}
 
@@ -317,19 +311,34 @@ export function DocumentsPage({
       ) : null}
 
       <div className="panel">
-        <div className="panel-head">
+        <div className="panel-head document-filters">
           <span className="panel-title">{t("documents.title")}</span>
           <form className="filters" onSubmit={submitFilter}>
             <input
               className="input"
               aria-label={t("documents.filter")}
               placeholder={t("documents.filter")}
-              value={filter}
-              onChange={(event) => setFilter(event.target.value)}
+              value={filter.q}
+              onChange={(event) => setFilter({ ...filter, q: event.target.value })}
             />
+            <select className="select" aria-label={t("document.docType")} value={filter.docType} name="doc_type"
+              onChange={(event) => setFilter({ ...filter, docType: event.target.value })}>
+              <option value="">{t("daily.allTypes")}</option>
+              {DOC_TYPES.map((type) => <option value={type} key={type}>{t(("docType." + type) as MessageKey)}</option>)}
+            </select>
+            <select className="select" aria-label={t("documents.colStatus")} value={filter.status} name="status"
+              onChange={(event) => setFilter({ ...filter, status: event.target.value })}>
+              <option value="">{t("daily.allStates")}</option>
+              {statuses.map((status) => <option value={status} key={status}>{statusText(status, t)}</option>)}
+            </select>
+            <input className="input" name="business_domain" type="search"
+              aria-label={t("document.domain")} placeholder={t("daily.domainExact")} value={filter.domain}
+              onChange={(event) => setFilter({ ...filter, domain: event.target.value })} />
             <button className="btn btn-sm" type="submit">
               {t("search.submit")}
             </button>
+            {filtered && documents.length > 0 && <button className="btn btn-sm" type="button"
+              onClick={resetFilter}>{t("ux.resetFilter")}</button>}
           </form>
         </div>
         {loading ? (
@@ -338,9 +347,9 @@ export function DocumentsPage({
             <div className="skeleton skeleton-50" />
             <div className="skeleton skeleton-60" />
           </div>
-        ) : error && documents.length === 0 ? null : documents.length === 0 && appliedFilter ? (
+        ) : error && documents.length === 0 ? null : documents.length === 0 && filtered ? (
           <EmptyState title={t("ux.noMatch")} action={
-            <button className="btn" onClick={() => { setFilter(""); setAppliedFilter(""); }}>{t("ux.resetFilter")}</button>
+            <button className="btn" onClick={resetFilter}>{t("ux.resetFilter")}</button>
           } />
         ) : documents.length === 0 ? (
           <EmptyState
@@ -384,6 +393,7 @@ export function DocumentsPage({
                     <td className="num">{formatNumber(document.chunk_count, lang)}</td>
                     <td>
                       <StatusBadge status={document.parse_status} />
+                      <ExtractionNote source={document} showUnknown={document.parse_status === "SUCCEEDED" || document.chunk_count > 0} />
                     </td>
                     <td className="muted num">{formatDate(document.updated_at, lang)}</td>
                   </tr>

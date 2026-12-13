@@ -79,7 +79,8 @@ class Client:
             headers["Content-Type"] = "application/json"
             body = json.dumps(body).encode()
         url = urllib.parse.urljoin(self.base + "/", path)
-        if urllib.parse.urlsplit(url).netloc != urllib.parse.urlsplit(self.base).netloc:
+        target, origin = urllib.parse.urlsplit(url), urllib.parse.urlsplit(self.base)
+        if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
             raise RuntimeError("Unexpected origin in API link")
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:

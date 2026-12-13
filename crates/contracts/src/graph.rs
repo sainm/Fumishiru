@@ -27,6 +27,9 @@ pub struct GraphEdge {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct GraphEntitySearchResponse {
     pub items: Vec<GraphEntity>,
+    /// 同じ検索条件で次のページを取得する。末尾なら null。
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -82,6 +85,9 @@ pub struct OntologyRelationType {
     pub target_types: Vec<String>,
     pub cardinality: String,
     pub is_transitive: bool,
+    /// 旧クライアントが省略した場合は、既存の定義を保持する。
+    #[serde(default)]
+    pub properties_schema: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -203,6 +209,7 @@ pub struct GraphEntityQuery {
     pub q: Option<String>,
     pub entity_type: Option<String>,
     pub limit: Option<i64>,
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]

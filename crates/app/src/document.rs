@@ -2,10 +2,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use contracts::{
-    BulkDuplicate, BulkImportMode, BulkImportRequest, BulkImportResponse, DocType, DocumentDetail,
-    DocumentListQuery, DocumentListResponse, DocumentSummary, ErrorCode, JobLinks, JobStatus,
-    NextLinks, ParseAcceptedResponse, RegisterDocumentRequest, RegisterDocumentResponse,
-    RegisterRevisionResponse, RevisionListResponse, RevisionSummary,
+    ActivateRevisionRequest, BulkDuplicate, BulkImportMode, BulkImportRequest, BulkImportResponse,
+    DocType, DocumentDetail, DocumentListQuery, DocumentListResponse, DocumentSummary, ErrorCode,
+    JobLinks, JobStatus, NextLinks, ParseAcceptedResponse, PendingRevisionPolicy,
+    RegisterDocumentRequest, RegisterDocumentResponse, RegisterRevisionResponse,
+    RevisionListResponse, RevisionSummary,
 };
 use domain::{DocumentId, JobId, Permission, ProjectId, RevisionId};
 use serde_json::{json, Value};
@@ -161,6 +162,13 @@ impl App {
         parse: bool,
         trace: Option<String>,
     ) -> Result<RegisterDocumentResponse, AppError> {
+        let role = self
+            .role_in(auth.user_id, project)
+            .await?
+            .ok_or_else(Self::not_found_document)?;
+        if !Permission::DocumentIngest.access_for(role).can_write() {
+            return Err(AppError::Forbidden("document:write がありません".into()));
+        }
         if req.title.trim().is_empty() || req.title.chars().count() > 500 {
             return Err(AppError::Validation("title は 1〜500 文字です".into()));
         }
@@ -334,9 +342,10 @@ impl App {
                 page_count: 0,
                 chunk_count: 0,
                 parse_status: "NOT_PARSED".into(),
+                coverage: None,
             }),
             created_at: doc.created_at,
-            updated_at: doc.created_at,
+            updated_at: doc.updated_at,
         };
 
         let response = RegisterDocumentResponse {
@@ -375,6 +384,7 @@ impl App {
             page_count: row.page_count,
             chunk_count: row.chunk_count,
             parse_status: row.parse_status.clone(),
+            coverage: row.coverage.clone(),
         }
     }
 
@@ -634,6 +644,7 @@ impl App {
                 page_count: 0,
                 chunk_count: 0,
                 parse_status: "NOT_PARSED".into(),
+                coverage: None,
             },
             next: NextLinks {
                 parse: format!("/api/v1/documents/{document_id}/revisions/{revision_id}:parse"),
@@ -722,6 +733,7 @@ impl App {
         project: ProjectId,
         document_id: DocumentId,
         revision_id: RevisionId,
+        request: Option<ActivateRevisionRequest>,
         trace: Option<String>,
     ) -> Result<RevisionListResponse, AppError> {
         let role = self
@@ -757,13 +769,31 @@ impl App {
         if revision.parsed_at.is_none() || revision.status == "PENDING" {
             return Err(AppError::Validation("未解析の版は有効化できません".into()));
         }
-        self.verified_revision_bytes(&revision).await?;
-        let previous = self
+        let previous = doc.current_revision_id;
+        let pending = self
             .store()
-            .current_revision_of(&mut tx, document_id.0)
+            .pending_revision_of(&mut tx, document_id.0)
             .await?;
+        let preserve_pending = if let Some(request) = &request {
+            if previous != Some(request.expected_current_revision_id.0)
+                || pending != request.expected_pending_revision_id.map(|id| id.0)
+            {
+                return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
+            }
+            request.pending_policy != PendingRevisionPolicy::Discard
+        } else {
+            true
+        };
+        if previous == Some(revision_id.0) {
+            let rows = self.store().list_revisions(&mut tx, document_id.0).await?;
+            store::commit(tx).await?;
+            return Ok(RevisionListResponse {
+                items: rows.iter().map(Self::revision_summary).collect(),
+            });
+        }
+        self.verified_revision_bytes(&revision).await?;
         self.store()
-            .activate_revision(&mut tx, document_id.0, revision_id.0)
+            .switch_revision(&mut tx, document_id.0, revision_id.0, preserve_pending)
             .await?;
         let (model, _, model_rev) = self
             .store()
@@ -808,6 +838,8 @@ impl App {
                     detail: json!({
                         "from": previous.map(|id| id.to_string()),
                         "to": revision_id.to_string(),
+                        "pending_preserved": preserve_pending,
+                        "pending_revision_id": pending,
                     }),
                     trace_id: trace,
                 },
@@ -878,6 +910,7 @@ impl App {
                     page_count: r.page_count,
                     chunk_count: r.chunk_count,
                     parse_status: r.parse_status,
+                    coverage: r.coverage,
                     updated_at: r.updated_at,
                 })
                 .collect(),
@@ -902,7 +935,7 @@ impl App {
             return Err(AppError::NotFound(ErrorCode::NotFoundDocument));
         }
 
-        let mut tx = self.store().begin_scoped(project).await?;
+        let mut tx = self.store().begin_retrieval_snapshot(project).await?;
         let doc = self
             .store()
             .find_document(&mut tx, document_id.0)
@@ -933,9 +966,10 @@ impl App {
                 page_count: r.page_count,
                 chunk_count: r.chunk_count,
                 parse_status: r.parse_status,
+                coverage: r.coverage,
             }),
             created_at: doc.created_at,
-            updated_at: doc.created_at,
+            updated_at: doc.updated_at,
         })
     }
 
@@ -1302,6 +1336,7 @@ mod immutable_object_tests {
             page_count: 0,
             chunk_count: 0,
             parse_status: "NOT_PARSED".into(),
+            coverage: None,
         };
         assert_eq!(app.verified_revision_bytes(&row).await.unwrap(), b"first");
         row.content_hash = engine_rag::sha256(b"other");

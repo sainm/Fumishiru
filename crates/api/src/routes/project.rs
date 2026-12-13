@@ -93,6 +93,7 @@ pub(crate) async fn update_member_role(
             actor.user_id,
             user,
             request.role,
+            request.preserve_role,
             trace.as_str(),
         )
         .await

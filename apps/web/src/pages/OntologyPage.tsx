@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
 import { OntologyMatrix } from "../components/OntologyMatrix";
@@ -66,6 +66,44 @@ export function OntologyPage({
 
   const etag = draft && "draft_etag" in draft && typeof draft.draft_etag === "string" ? draft.draft_etag : "";
   const conflict = error instanceof ApiError && error.status === 409;
+  const locked = busy || conflict || !etag;
+  const originalType = draft?.entity_types.find((row) => row.name === editingType);
+  const originalRelation = draft?.relation_types.find((row) => row.name === editingRelation);
+  const typeDirty = typeName !== (originalType?.name ?? "")
+    || typeDisplay !== (originalType?.display_name_ja ?? "")
+    || typeParent !== (originalType?.parent_type ?? "");
+  const relationDirty = relationName !== (originalRelation?.name ?? "")
+    || relationDisplay !== (originalRelation?.display_name_ja ?? "")
+    || relationSource !== (originalRelation?.source_types.join(", ") ?? "")
+    || relationTarget !== (originalRelation?.target_types.join(", ") ?? "")
+    || relationCardinality !== (originalRelation?.cardinality ?? "N:M");
+  const dirty = typeDirty || relationDirty;
+  const duplicateType = !editingType && draft?.entity_types.some((row) => row.name === typeName.trim());
+  const duplicateRelation = !editingRelation && draft?.relation_types.some((row) => row.name === relationName.trim());
+  const loadId = useRef(0);
+
+  useEffect(() => {
+    if (!dirty) return;
+    function leaving(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    function navigate(event: MouseEvent) {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.shiftKey
+          || !(event.target instanceof Element) || !event.target.closest("a[href], .topbar-logout")) return;
+      if (!window.confirm(t("ontology.loseInput"))) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    }
+    window.addEventListener("beforeunload", leaving);
+    document.addEventListener("click", navigate, true);
+    return () => {
+      window.removeEventListener("beforeunload", leaving);
+      document.removeEventListener("click", navigate, true);
+    };
+  }, [dirty, t]);
+
   const changes = draft && ontology ? [
     ...changedNames(ontology.entity_types, draft.entity_types),
     ...changedNames(ontology.relation_types, draft.relation_types),
@@ -88,22 +126,23 @@ export function OntologyPage({
   }
 
   async function load() {
+    const id = ++loadId.current;
     try {
-      setOntology(await getOntology(pid));
+      // Refresh the published version and the version selector together,
+      // including after publish and discard. Ignore an older in-flight read.
+      const [published, list] = await Promise.all([getOntology(pid), listOntologyVersions(pid)]);
+      if (id !== loadId.current) return;
+      setOntology(published);
+      setVersions(list.items.filter((item) => item.status !== "DRAFT"));
       setError(null);
     } catch (cause) {
-      setError(cause);
+      if (id === loadId.current) setError(cause);
     }
   }
 
   useEffect(() => {
     void load();
-    // 基底にできる版を読む。DRAFT は除く（編集中の版を基底にはしない）。
-    void listOntologyVersions(pid)
-      .then((response) =>
-        setVersions(response.items.filter((item) => item.status !== "DRAFT")),
-      )
-      .catch(() => setVersions([]));
+    return () => { loadId.current++; };
   }, [pid]);
 
   async function openDraft() {
@@ -122,7 +161,7 @@ export function OntologyPage({
   }
 
   async function addType() {
-    if (!typeName.trim() || !typeDisplay.trim()) return;
+    if (locked || duplicateType || !typeName.trim() || !typeDisplay.trim()) return;
     setBusy(true);
     setError(null);
     try {
@@ -131,15 +170,12 @@ export function OntologyPage({
         name: typeName.trim(),
         display_name_ja: typeDisplay.trim(),
         parent_type: typeParent.trim() ? typeParent.trim() : null,
-        is_abstract: draft?.entity_types.find((row) => row.name === editingType)?.is_abstract ?? false,
-        properties_schema: draft?.entity_types.find((row) => row.name === editingType)?.properties_schema ?? {},
-      });
+        is_abstract: originalType?.is_abstract ?? false,
+        properties_schema: originalType?.properties_schema ?? {},
+      }, editingType === null);
       setDraft(updated);
-      setTypeName("");
-      setTypeDisplay("");
-      setTypeParent("");
-      setEditingType(null);
-      setNotice(t("ontology.addType"));
+      cancelType();
+      setNotice(t(editingType ? "ontology.update" : "ontology.addType"));
     } catch (cause) {
       setError(cause);
     } finally {
@@ -160,6 +196,7 @@ export function OntologyPage({
   }
 
   function editType(type: OntologyResponse["entity_types"][number]) {
+    if (typeDirty && !window.confirm(t("ontology.loseInput"))) return;
     setEditingType(type.name);
     setTypeName(type.name);
     setTypeDisplay(type.display_name_ja);
@@ -167,6 +204,7 @@ export function OntologyPage({
   }
 
   function editRelation(type: OntologyResponse["relation_types"][number]) {
+    if (relationDirty && !window.confirm(t("ontology.loseInput"))) return;
     setEditingRelation(type.name);
     setRelationName(type.name);
     setRelationDisplay(type.display_name_ja);
@@ -176,11 +214,20 @@ export function OntologyPage({
   }
 
   function cancelEdit() {
+    cancelType();
+    cancelRelation();
+    setBaseVersion("");
+  }
+
+  function cancelType() {
     setEditingType(null);
-    setEditingRelation(null);
     setTypeName("");
     setTypeDisplay("");
     setTypeParent("");
+  }
+
+  function cancelRelation() {
+    setEditingRelation(null);
     setRelationName("");
     setRelationDisplay("");
     setRelationSource("");
@@ -189,7 +236,7 @@ export function OntologyPage({
   }
 
   async function addRelation() {
-    if (!relationName.trim() || !relationDisplay.trim()) return;
+    if (locked || duplicateRelation || !relationName.trim() || !relationDisplay.trim()) return;
     // カンマ（と読点）区切り。空なら `*`（任意の型）として送る。
     const split = (value: string) =>
       value
@@ -208,16 +255,12 @@ export function OntologyPage({
           source_types: source.length > 0 ? source : ["*"],
           target_types: target.length > 0 ? target : ["*"],
           cardinality: relationCardinality,
-          is_transitive: draft?.relation_types.find((row) => row.name === editingRelation)?.is_transitive ?? false,
-        }),
+          is_transitive: originalRelation?.is_transitive ?? false,
+          properties_schema: originalRelation?.properties_schema ?? {},
+        }, editingRelation === null),
       );
-      setRelationName("");
-      setRelationDisplay("");
-      setRelationSource("");
-      setRelationTarget("");
-      setRelationCardinality("N:M");
-      setEditingRelation(null);
-      setNotice(t("ontology.addRelation"));
+      cancelRelation();
+      setNotice(t(editingRelation ? "ontology.update" : "ontology.addRelation"));
     } catch (cause) {
       setError(cause);
     } finally {
@@ -238,6 +281,7 @@ export function OntologyPage({
   }
 
   async function publishDraft() {
+    if (locked || dirty || editingType || editingRelation) return;
     setBusy(true);
     setError(null);
     try {
@@ -262,6 +306,7 @@ export function OntologyPage({
       const published = await publishOntology(pid, version.trim());
       setNotice(t("ontology.published", { version: published.version }));
       setVersion("");
+      setBaseVersion("");
       await load();
     } catch (cause) {
       setError(cause);
@@ -309,6 +354,7 @@ export function OntologyPage({
             maxLength={40}
             aria-label={t("ontology.publishVersion")}
             placeholder={t("ontology.publishVersion")}
+            disabled={busy}
             value={version}
             onChange={(event) => setVersion(event.target.value)}
           />
@@ -317,6 +363,7 @@ export function OntologyPage({
           </button>
           <select
             className="input"
+            disabled={busy || !!draft}
             value={baseVersion}
             onChange={(event) => setBaseVersion(event.target.value)}
             title={t("ontology.base")}
@@ -328,7 +375,7 @@ export function OntologyPage({
               </option>
             ))}
           </select>
-          <button className="btn btn-sm" onClick={() => void openDraft()} disabled={busy}>
+          <button className="btn btn-sm" onClick={() => void openDraft()} disabled={busy || !!draft || !ontology}>
             {t("ontology.editDraft")}
           </button>
           {notice ? <span className="chip">{notice}</span> : null}
@@ -347,17 +394,23 @@ export function OntologyPage({
                 </span>
               ) : null}
               <span>{t("ontology.changeSummary")}: {changes.length} · {changes.join(" / ") || "—"}</span>
-              <button className="btn btn-primary btn-sm" onClick={() => void publishDraft()} disabled={busy || conflict || !etag || !!editingType || !!editingRelation}>
+              <button className="btn btn-primary btn-sm" onClick={() => void publishDraft()} disabled={locked || dirty || !!editingType || !!editingRelation}>
                 {t("ontology.publishDraft")}
               </button>
-              <button className="btn btn-ghost btn-sm" disabled={busy || conflict || !etag} onClick={() => void discard()}>
+              <button className="btn btn-ghost btn-sm" disabled={locked} onClick={() => void discard()}>
                 {t("ontology.discard")}
               </button>
-              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => { cancelEdit(); setDraft(null); }}>
+              <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => {
+                if (dirty && !window.confirm(t("ontology.loseInput"))) return;
+                cancelEdit();
+                setDraft(null);
+                setNotice(null);
+              }}>
                 {t("ontology.closeDraft")}
               </button>
             </div>
             <p className="muted m-0">{t("ontology.draftHint")}</p>
+            {dirty && <p role="status" className="page-notice">{t("ontology.unsaved")}</p>}
             <div className="filters">
               <input
                 className="input"
@@ -365,26 +418,30 @@ export function OntologyPage({
                 value={typeName}
                 // 名前はキー。変えると「別の型を作って古いのを消す」になるので、
                 // 編集中は固定する。
-                disabled={editingType !== null}
+                disabled={busy || editingType !== null}
+                aria-invalid={duplicateType || undefined}
                 onChange={(event) => setTypeName(event.target.value)}
               />
               <input
                 className="input"
                 placeholder={t("ontology.displayName")}
+                disabled={busy}
                 value={typeDisplay}
                 onChange={(event) => setTypeDisplay(event.target.value)}
               />
               <input
                 className="input"
                 placeholder={t("ontology.parent")}
+                disabled={busy}
                 value={typeParent}
                 onChange={(event) => setTypeParent(event.target.value)}
               />
-              <button className="btn btn-primary" onClick={() => void addType()} disabled={busy}>
+              <button className="btn btn-primary" onClick={() => void addType()} disabled={locked || duplicateType || !typeName.trim() || !typeDisplay.trim()}>
                 {editingType ? t("ontology.update") : t("ontology.addType")}
               </button>
-              {editingType ? (
-                <button className="btn btn-ghost" onClick={cancelEdit}>
+              {duplicateType && <span role="alert">{t("ontology.duplicate")}</span>}
+              {editingType || typeDirty ? (
+                <button className="btn btn-ghost" disabled={busy} onClick={cancelType}>
                   {t("ontology.cancel")}
                 </button>
               ) : null}
@@ -394,29 +451,34 @@ export function OntologyPage({
                 className="input"
                 placeholder={t("ontology.name")}
                 value={relationName}
-                disabled={editingRelation !== null}
+                disabled={busy || editingRelation !== null}
+                aria-invalid={duplicateRelation || undefined}
                 onChange={(event) => setRelationName(event.target.value)}
               />
               <input
                 className="input"
                 placeholder={t("ontology.displayName")}
+                disabled={busy}
                 value={relationDisplay}
                 onChange={(event) => setRelationDisplay(event.target.value)}
               />
               <input
                 className="input"
                 placeholder={t("ontology.sourceTypes")}
+                disabled={busy}
                 value={relationSource}
                 onChange={(event) => setRelationSource(event.target.value)}
               />
               <input
                 className="input"
                 placeholder={t("ontology.targetTypes")}
+                disabled={busy}
                 value={relationTarget}
                 onChange={(event) => setRelationTarget(event.target.value)}
               />
               <select
                 className="input"
+                disabled={busy}
                 value={relationCardinality}
                 onChange={(event) => setRelationCardinality(event.target.value)}
               >
@@ -425,11 +487,12 @@ export function OntologyPage({
                 <option value="N:1">N:1</option>
                 <option value="1:1">1:1</option>
               </select>
-              <button className="btn" onClick={() => void addRelation()} disabled={busy}>
+              <button className="btn" onClick={() => void addRelation()} disabled={locked || duplicateRelation || !relationName.trim() || !relationDisplay.trim()}>
                 {editingRelation ? t("ontology.update") : t("ontology.addRelation")}
               </button>
-              {editingRelation ? (
-                <button className="btn btn-ghost" onClick={cancelEdit}>
+              {duplicateRelation && <span role="alert">{t("ontology.duplicate")}</span>}
+              {editingRelation || relationDirty ? (
+                <button className="btn btn-ghost" disabled={busy} onClick={cancelRelation}>
                   {t("ontology.cancel")}
                 </button>
               ) : null}
@@ -472,8 +535,10 @@ export function OntologyPage({
                   filter={typeFilter}
                   // 編集中だけ「押したセルを関係型フォームへ」流し込む。
                   onPick={
-                    draft
+                    draft && !locked
                       ? (source, target) => {
+                          if ((relationSource || relationTarget) && (source !== relationSource || target !== relationTarget)
+                            && !window.confirm(t("ontology.replaceEndpoints"))) return;
                           setRelationSource(source);
                           setRelationTarget(target);
                           setNotice(t("ontology.matrixPicked"));
@@ -506,14 +571,14 @@ export function OntologyPage({
                           <button
                             className="btn btn-ghost btn-sm"
                             onClick={() => editType(type)}
-                            disabled={busy || PROJECTED_TYPES.has(type.name)}
+                            disabled={locked || PROJECTED_TYPES.has(type.name)}
                           >
                             {t("ontology.edit")}
                           </button>
                           <button
                             className="btn btn-ghost btn-sm"
                             onClick={() => void removeType(type.name)}
-                            disabled={busy || PROJECTED_TYPES.has(type.name)}
+                            disabled={locked || dirty || !!editingType || !!editingRelation || PROJECTED_TYPES.has(type.name)}
                           >
                             {t("ontology.deleteType")}
                           </button>
@@ -558,14 +623,14 @@ export function OntologyPage({
                           <button
                             className="btn btn-ghost btn-sm"
                             onClick={() => editRelation(type)}
-                            disabled={busy || ["CONTAINS", "REFERENCES"].includes(type.name)}
+                            disabled={locked || ["CONTAINS", "REFERENCES"].includes(type.name)}
                           >
                             {t("ontology.edit")}
                           </button>
                           <button
                             className="btn btn-ghost btn-sm"
                             onClick={() => void removeRelation(type.name)}
-                            disabled={busy || ["CONTAINS", "REFERENCES"].includes(type.name)}
+                            disabled={locked || dirty || !!editingType || !!editingRelation || ["CONTAINS", "REFERENCES"].includes(type.name)}
                           >
                             {t("ontology.deleteType")}
                           </button>

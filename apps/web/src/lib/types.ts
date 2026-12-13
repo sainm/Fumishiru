@@ -88,6 +88,7 @@ export interface PdfLocator {
   anchor_cell?: string;
   region_id?: string;
   rows?: [number, number];
+  row?: number;
   section_path?: string[];
   paragraph?: number;
   table?: number;

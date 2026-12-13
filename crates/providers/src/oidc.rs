@@ -85,8 +85,27 @@ pub struct OidcIdentity {
     pub subject: String,
     /// IdP 側のセッション ID（back-channel logout の `sid`）。
     pub sid: Option<String>,
-    /// `groups` claim。グループ→ロール同期に使う。
-    pub groups: Vec<String>,
+    /// 明示された空配列と、不明・省略された一覧を区別する。
+    pub groups: Option<Vec<String>>,
+}
+
+/// 署名等を検証済みの ID token だけを対象とする。Entra の overage は
+/// 空集合ではない。外部の claim source を自動でたどらない。
+fn complete_groups(claims: &serde_json::Value) -> Option<Vec<String>> {
+    if claims.get("hasgroups").is_some() || claims.pointer("/_claim_names/groups").is_some() {
+        return None;
+    }
+    claims
+        .get("groups")?
+        .as_array()?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|id| !id.trim().is_empty() && id.trim() == *id)
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 fn sync_directory_roles(mode: Option<&str>) -> Result<bool, OidcError> {
@@ -375,17 +394,7 @@ impl OidcClient {
             .and_then(|value| value.get("sid"))
             .and_then(|value| value.as_str())
             .map(str::to_owned);
-        let groups = extra
-            .as_ref()
-            .and_then(|value| value.get("groups"))
-            .and_then(|value| value.as_array())
-            .map(|values| {
-                values
-                    .iter()
-                    .filter_map(|value| value.as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let groups = extra.as_ref().and_then(complete_groups);
 
         Ok(OidcIdentity {
             subject: claims.subject().as_str().to_owned(),
@@ -409,6 +418,22 @@ pub fn pkce_challenge(code_verifier: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn membership_claim_distinguishes_empty_from_incomplete() {
+        use serde_json::json;
+        assert_eq!(complete_groups(&json!({"groups":[]})), Some(vec![]));
+        assert_eq!(
+            complete_groups(&json!({"groups":["team"]})),
+            Some(vec!["team".to_owned()])
+        );
+        assert_eq!(complete_groups(&json!({})), None);
+        assert_eq!(complete_groups(&json!({"hasgroups": true})), None);
+        assert_eq!(
+            complete_groups(&json!({"_claim_names":{"groups":"src1"}})),
+            None
+        );
+    }
 
     #[test]
     fn role_mode_preserves_directory_default_and_requires_explicit_manual() {

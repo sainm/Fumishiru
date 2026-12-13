@@ -195,7 +195,7 @@ impl App {
         let limit = req.top_k * 4;
         let mode = req.mode;
 
-        let (selected_versions, parsed_versions) = self
+        let (selected_versions, parsed_versions, partial_versions, unknown_versions) = self
             .store()
             .search_scope_counts(tx, project.0, &filter)
             .await?;
@@ -211,6 +211,12 @@ impl App {
                     < filter.document_ids.iter().collect::<HashSet<_>>().len() as i64)
         {
             degraded.push("coverage_partial".to_string());
+        }
+        if partial_versions > 0 {
+            degraded.push(format!("extraction_partial:{partial_versions}"));
+        }
+        if unknown_versions > 0 {
+            degraded.push(format!("extraction_unknown:{unknown_versions}"));
         }
         let model = if mode != contracts::SearchMode::Lexical && parsed_versions > 0 {
             let (active_id, _, active_revision) =
@@ -363,6 +369,8 @@ impl App {
                         "model_id": model.as_ref().map(|(id,_)| *id),
                         "scope_versions": selected_versions,
                         "parsed_versions": parsed_versions,
+                        "extraction_partial": partial_versions,
+                        "extraction_unknown": unknown_versions,
                     }),
                     lexical_mode: "BOTH".into(),
                     candidates: json!({
@@ -404,7 +412,7 @@ impl App {
         query: &str,
         hits: &mut Vec<store::SearchHit>,
     ) -> Result<bool, AppError> {
-        let needle = engine_rag::normalize_search(query.trim()).to_lowercase();
+        let terms = engine_rag::QuoteTerms::new(query);
         let ids = hits.iter().map(|h| h.chunk_id).collect::<Vec<_>>();
         let mut positions = std::collections::HashMap::new();
         for (idx, hit) in hits.iter_mut().enumerate() {
@@ -412,6 +420,9 @@ impl App {
             // Ranking text can include artificial headings; never cite it on
             // missing, unresolved or inconsistent evidence.
             hit.quote.clear();
+            if let Some(locator) = hit.locator.as_object_mut() {
+                locator.remove("matched_rows");
+            }
         }
         for source in self.store().hit_evidence(tx, project.0, &ids).await? {
             let Some(&idx) = positions.get(&source.chunk_id) else {
@@ -423,12 +434,9 @@ impl App {
             let hit = &mut hits[idx];
             if Some(source.id) == hit.evidence_id {
                 hit.quote = source.quote;
-            } else if source.row
-                && !needle.is_empty()
-                && engine_rag::normalize_search(&source.quote)
-                    .to_lowercase()
-                    .contains(&needle)
-            {
+            } else if source.row && terms.matches(&source.quote) {
+                // The row itself must prove every term. A match spread across
+                // rows may describe the region, never an individual record.
                 if let Some(locator) = hit.locator.as_object_mut() {
                     if let Some(matches) = locator
                         .entry("matched_rows")

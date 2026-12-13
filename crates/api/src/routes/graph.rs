@@ -19,6 +19,11 @@ use crate::error::ApiError;
 use crate::trace::TraceId;
 use crate::ApiState;
 
+#[derive(serde::Deserialize)]
+pub(crate) struct TypeWriteQuery {
+    create_only: Option<bool>,
+}
+
 fn draft_tag(headers: &axum::http::HeaderMap) -> &str {
     headers
         .get(axum::http::header::IF_MATCH)
@@ -207,7 +212,7 @@ pub(crate) async fn ontology_versions(
 #[utoipa::path(
     put,
     path = "/api/v1/projects/{pid}/graph/ontology/entity-types",
-    params(("If-Match" = String, Header, description = "draft_etag（草稿の操作時は必須）"),("pid" = uuid::Uuid, Path, description = "Project ID")),
+    params(("create_only" = Option<bool>, Query, description = "true: 新規のみ、false: 既存の表示項目のみ編集、省略: 従来の追加・更新"),("If-Match" = String, Header, description = "draft_etag（草稿の操作時は必須）"),("pid" = uuid::Uuid, Path, description = "Project ID")),
     request_body = OntologyEntityType,
     responses(
         (status = 409, body = contracts::Problem),
@@ -222,11 +227,18 @@ pub(crate) async fn upsert_entity_type(
     headers: axum::http::HeaderMap,
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
+    Query(mode): Query<TypeWriteQuery>,
     Json(entity_type): Json<OntologyEntityType>,
 ) -> Result<Json<OntologyResponse>, ApiError> {
     let response = state
         .app
-        .upsert_ontology_entity_type(&auth, scope.project, entity_type, draft_tag(&headers))
+        .upsert_ontology_entity_type(
+            &auth,
+            scope.project,
+            entity_type,
+            draft_tag(&headers),
+            mode.create_only,
+        )
         .await
         .map_err(|error| ApiError::from_app(error, &trace))?;
     Ok(Json(response))
@@ -266,7 +278,7 @@ pub(crate) async fn delete_entity_type(
 #[utoipa::path(
     put,
     path = "/api/v1/projects/{pid}/graph/ontology/relation-types",
-    params(("If-Match" = String, Header, description = "draft_etag（草稿の操作時は必須）"),("pid" = uuid::Uuid, Path, description = "Project ID")),
+    params(("create_only" = Option<bool>, Query, description = "true: 新規のみ、false: 既存の表示項目のみ編集、省略: 従来の追加・更新"),("If-Match" = String, Header, description = "draft_etag（草稿の操作時は必須）"),("pid" = uuid::Uuid, Path, description = "Project ID")),
     request_body = OntologyRelationType,
     responses(
         (status = 409, body = contracts::Problem),
@@ -281,11 +293,18 @@ pub(crate) async fn upsert_relation_type(
     headers: axum::http::HeaderMap,
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
+    Query(mode): Query<TypeWriteQuery>,
     Json(relation): Json<OntologyRelationType>,
 ) -> Result<Json<OntologyResponse>, ApiError> {
     let response = state
         .app
-        .upsert_ontology_relation_type(&auth, scope.project, relation, draft_tag(&headers))
+        .upsert_ontology_relation_type(
+            &auth,
+            scope.project,
+            relation,
+            draft_tag(&headers),
+            mode.create_only,
+        )
         .await
         .map_err(|error| ApiError::from_app(error, &trace))?;
     Ok(Json(response))
@@ -361,6 +380,7 @@ pub(crate) async fn publish_ontology(
         ("pid" = uuid::Uuid, Path, description = "Project ID"),
         ("q" = Option<String>, Query, description = "Name query"),
         ("entity_type" = Option<String>, Query, description = "Entity type"),
+        ("cursor" = Option<String>, Query, description = "前の応答の next_cursor。検索条件は固定"),
         ("limit" = Option<i64>, Query, description = "Page size")
     ),
     responses((status = 200, body = GraphEntitySearchResponse))
@@ -380,6 +400,7 @@ pub(crate) async fn entities(
             query.q.as_deref().unwrap_or(""),
             query.entity_type.as_deref(),
             query.limit.unwrap_or(30),
+            query.cursor.as_deref(),
         )
         .await
         .map_err(|e| ApiError::from_app(e, &trace))?;

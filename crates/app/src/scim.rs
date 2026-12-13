@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::auth::AuthError;
 use crate::{App, AppError};
 use contracts::ErrorCode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn rank(role: Role) -> u8 {
     match role {
@@ -132,6 +132,30 @@ impl App {
         Ok(updated)
     }
 
+    pub async fn delete_scim_user(
+        &self,
+        current: &store::ScimUserRow,
+        trace: &str,
+    ) -> Result<(), AuthError> {
+        let mut tx = self.store().begin_unscoped().await?;
+        let version = self
+            .store()
+            .tombstone_scim_user(&mut tx, current)
+            .await?
+            .ok_or(AuthError::VersionChanged)?;
+        self.directory_audit(
+            &mut tx,
+            None,
+            trace,
+            "scim.user.deleted",
+            ("user", current.id.0),
+            json!({"previous_active": current.is_active, "version":version}),
+        )
+        .await?;
+        store::commit(tx).await?;
+        Ok(())
+    }
+
     pub async fn page_scim_groups(
         &self,
         name: Option<&str>,
@@ -160,7 +184,7 @@ impl App {
     pub async fn save_scim_group(
         &self,
         current: Option<&store::ScimGroupRow>,
-        external_id: &str,
+        identity: (&str, &str),
         display_name: &str,
         role: Role,
         members: &[UserId],
@@ -168,16 +192,29 @@ impl App {
     ) -> Result<store::ScimGroupRow, AuthError> {
         let mut tx = self.store().begin_unscoped().await?;
         let project = self.lock_directory_project(&mut tx).await?;
+        if !self.store().lock_directory_users(&mut tx, members).await? {
+            return Err(AuthError::UnknownMember);
+        }
         let id = self
             .store()
-            .save_scim_group(&mut tx, current, external_id, display_name, role, members)
+            .save_scim_group(&mut tx, current, identity, display_name, role, members)
             .await?
             .ok_or(if current.is_some() {
                 AuthError::VersionChanged
             } else {
                 AuthError::Duplicate
             })?;
-        self.reconcile_scim_group_roles(&mut tx, project, trace)
+        let before: BTreeSet<_> = current
+            .into_iter()
+            .flat_map(|g| g.members.iter().map(|m| m.id))
+            .collect();
+        let after: BTreeSet<_> = members.iter().copied().collect();
+        let affected = if current.is_some_and(|g| g.role != role) {
+            before.union(&after).copied().collect()
+        } else {
+            before.symmetric_difference(&after).copied().collect()
+        };
+        self.reconcile_scim_group_roles(&mut tx, project, trace, &affected)
             .await?;
         let updated = self
             .store()
@@ -202,7 +239,8 @@ impl App {
         if !self.store().delete_scim_group(&mut tx, current).await? {
             return Err(AuthError::VersionChanged);
         }
-        self.reconcile_scim_group_roles(&mut tx, project, trace)
+        let affected = current.members.iter().map(|m| m.id).collect();
+        self.reconcile_scim_group_roles(&mut tx, project, trace, &affected)
             .await?;
         self.directory_audit(
             &mut tx,
@@ -243,6 +281,7 @@ impl App {
         actor: UserId,
         user: UserId,
         role: Role,
+        preserve_role: bool,
         trace_id: &str,
     ) -> Result<(), AppError> {
         let mut tx = self.store().begin_scoped(project).await?;
@@ -260,6 +299,11 @@ impl App {
             .iter()
             .find(|m| m.user_id == user)
             .ok_or(AppError::NotFound(ErrorCode::NotFound))?;
+        if preserve_role && (target.role != role || target.role_source != "SCIM") {
+            return Err(AppError::Validation(
+                "権限の設定が変わりました。一覧を更新してください".into(),
+            ));
+        }
         if !keeps_active_owner(&owners, user, role) {
             return Err(AppError::Validation(
                 "先に別の有効な Owner を指定してください".into(),
@@ -337,15 +381,22 @@ impl App {
         tx: &mut store::Tx<'_>,
         project: ProjectId,
         trace: &str,
+        affected: &BTreeSet<UserId>,
     ) -> Result<(), AuthError> {
+        // 他の所属（例: OIDC ログインで付与された権限）に触れない。
+        if affected.is_empty() {
+            return Ok(());
+        }
         let groups = self.store().list_scim_groups(tx).await?;
-        let members = self.store().scim_sourced_members(tx, project).await?;
+        let mut members = self.store().scim_sourced_members(tx, project).await?;
+        members.retain(|(id, _)| affected.contains(id));
         let previous: BTreeMap<_, _> = members.iter().copied().collect();
         let targets = directory_targets(
             members,
             groups
                 .iter()
-                .flat_map(|g| g.members.iter().map(move |m| (m.id, g.role))),
+                .flat_map(|g| g.members.iter().map(move |m| (m.id, g.role)))
+                .filter(|(id, _)| affected.contains(id)),
         );
         for (user, role) in targets {
             if self

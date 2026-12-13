@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::auth::Authenticated;
 use crate::error::AppError;
+use crate::explorer::{decode_cursor, encode_cursor};
 use crate::App;
 
 impl App {
@@ -68,16 +69,50 @@ impl App {
         query: &str,
         entity_type: Option<&str>,
         limit: i64,
+        cursor: Option<&str>,
     ) -> Result<GraphEntitySearchResponse, AppError> {
         self.require_graph_read(auth, project).await?;
+        let limit = limit.clamp(1, 100);
+        // Use the exact same ordering as PostgreSQL, including UUID ties.
+        // Keep the anchor name even if the preceding page is later removed.
+        let scope = serde_json::json!([project.0, query, entity_type]);
+        let anchor = cursor.map(decode_cursor).transpose()?;
+        let after = anchor
+            .as_ref()
+            .map(|value| {
+                let invalid = || AppError::Validation("検索条件とカーソルが一致しません".into());
+                if value["scope"] != scope {
+                    return Err(invalid());
+                }
+                let name = value["name"].as_str().ok_or_else(invalid)?;
+                let id = value["id"]
+                    .as_str()
+                    .and_then(|id| id.parse::<Uuid>().ok())
+                    .ok_or_else(invalid)?;
+                Ok((name, id))
+            })
+            .transpose()?;
         let mut tx = self.store().begin_scoped(project).await?;
-        let rows = self
+        let mut rows = self
             .store()
-            .graph_search_entities(&mut tx, project.0, query, entity_type, limit.clamp(1, 100))
+            .graph_search_entities(&mut tx, project.0, query, entity_type, limit + 1, after)
             .await?;
         store::commit(tx).await?;
+        let has_more = rows.len() as i64 > limit;
+        rows.truncate(limit as usize);
+        let next_cursor = if has_more {
+            rows.last().map(|row| {
+                encode_cursor(&serde_json::json!({
+                    "scope": scope, "name": row.name, "id": row.id
+                }))
+            })
+        } else {
+            None
+        };
         Ok(GraphEntitySearchResponse {
             items: rows.into_iter().map(entity).collect(),
+            next_cursor,
+            has_more,
         })
     }
 
@@ -391,10 +426,12 @@ impl App {
         &self,
         auth: &Authenticated,
         project: ProjectId,
-        entity_type: contracts::OntologyEntityType,
+        mut entity_type: contracts::OntologyEntityType,
         expected: &str,
+        create_only: Option<bool>,
     ) -> Result<contracts::OntologyResponse, AppError> {
         self.require_ontology_write(auth, project).await?;
+        entity_type.name = entity_type.name.trim().to_owned();
         if matches!(
             entity_type.name.as_str(),
             "Document" | "Sheet" | "Section" | "Region" | "Table"
@@ -412,11 +449,16 @@ impl App {
                 "編集中の版がありません。先に DRAFT を作ってください".into(),
             ));
         };
-        let (entity_json, relation_json) = self.store().ontology_types(&mut tx, version_id).await?;
+        let (entity_json, _) = self.store().ontology_types(&mut tx, version_id).await?;
         let existing: Vec<contracts::OntologyEntityType> = serde_json::from_value(entity_json)
             .map_err(|error| AppError::Validation(error.to_string()))?;
-        let relations: Vec<contracts::OntologyRelationType> = serde_json::from_value(relation_json)
-            .map_err(|error| AppError::Validation(error.to_string()))?;
+        let prior = existing.iter().find(|row| row.name == entity_type.name);
+        validate_type_operation(create_only, prior.is_some())?;
+        if let (Some(false), Some(prior)) = (create_only, prior) {
+            // Web の編集フォームにない属性は DB の値を保持する。
+            entity_type.is_abstract = prior.is_abstract;
+            entity_type.properties_schema = prior.properties_schema.clone();
+        }
         validate_entity_type(&existing, &entity_type)?;
         self.store()
             .upsert_ontology_entity_type(
@@ -433,7 +475,6 @@ impl App {
             .await?;
         let (entity_json, relation_json) = self.store().ontology_types(&mut tx, version_id).await?;
         store::commit(tx).await?;
-        let _ = relations;
         Ok(contracts::OntologyResponse {
             draft_etag: Some(draft_tag(version_id, &entity_json, &relation_json)),
             id: Some(version_id),
@@ -528,10 +569,12 @@ impl App {
         &self,
         auth: &Authenticated,
         project: ProjectId,
-        relation: contracts::OntologyRelationType,
+        mut relation: contracts::OntologyRelationType,
         expected: &str,
+        create_only: Option<bool>,
     ) -> Result<contracts::OntologyResponse, AppError> {
         self.require_ontology_write(auth, project).await?;
+        relation.name = relation.name.trim().to_owned();
         if matches!(relation.name.as_str(), "CONTAINS" | "REFERENCES") {
             return Err(AppError::Validation(
                 "文書構造の標準型は変更できません".into(),
@@ -546,10 +589,21 @@ impl App {
                 "編集中の版がありません。先に DRAFT を作ってください".into(),
             ));
         };
-        let (entity_json, _relation_json) =
-            self.store().ontology_types(&mut tx, version_id).await?;
+        let (entity_json, relation_json) = self.store().ontology_types(&mut tx, version_id).await?;
         let entities: Vec<contracts::OntologyEntityType> = serde_json::from_value(entity_json)
             .map_err(|error| AppError::Validation(error.to_string()))?;
+        let relations: Vec<contracts::OntologyRelationType> = serde_json::from_value(relation_json)
+            .map_err(|error| AppError::Validation(error.to_string()))?;
+        let prior = relations.iter().find(|row| row.name == relation.name);
+        validate_type_operation(create_only, prior.is_some())?;
+        if let (Some(false), Some(prior)) = (create_only, prior) {
+            relation.is_transitive = prior.is_transitive;
+            relation.properties_schema = prior.properties_schema.clone();
+        }
+        // 旧版の PUT は properties_schema を送らない。
+        if relation.properties_schema.is_none() {
+            relation.properties_schema = prior.and_then(|row| row.properties_schema.clone());
+        }
         validate_relation_type(&entities, &relation)?;
         self.store()
             .upsert_ontology_relation_type(
@@ -562,7 +616,9 @@ impl App {
                     target_types: relation.target_types.clone(),
                     cardinality: relation.cardinality.clone(),
                     is_transitive: relation.is_transitive,
-                    properties_schema: serde_json::json!({}),
+                    properties_schema: relation
+                        .properties_schema
+                        .unwrap_or_else(|| serde_json::json!({})),
                 },
             )
             .await?;
@@ -1314,6 +1370,18 @@ fn neo4j_projector() -> Option<engine_graph::Neo4jProjector> {
     engine_graph::Neo4jProjector::new(&uri, &user, &password, &database).ok()
 }
 
+// None preserves the original PUT upsert contract. The form always declares
+// add vs. edit so an accidental duplicate can never replace an existing type.
+fn validate_type_operation(create_only: Option<bool>, exists: bool) -> Result<(), AppError> {
+    match (create_only, exists) {
+        (Some(true), true) => Err(AppError::Validation(
+            "同名の型があります。編集を選んでください".into(),
+        )),
+        (Some(false), false) => Err(AppError::NotFound(ErrorCode::NotFound)),
+        _ => Ok(()),
+    }
+}
+
 /// 型 1 件の妥当性。**壊れた型を公開するとグラフ全体が読めなくなる**ので、
 /// 名前・親の存在・親子の循環・スキーマの形をここで止める。
 fn validate_entity_type(
@@ -1458,6 +1526,15 @@ fn validate_relation_type(
             "name は英数字と _ だけにしてください".into(),
         ));
     }
+    if relation
+        .properties_schema
+        .as_ref()
+        .is_some_and(|schema| !schema.is_object())
+    {
+        return Err(AppError::Validation(
+            "properties_schema はオブジェクトで指定してください".into(),
+        ));
+    }
     let display = relation.display_name_ja.trim();
     if display.is_empty() || display.chars().count() > 80 {
         return Err(AppError::Validation(
@@ -1514,7 +1591,20 @@ mod relation_tests {
             target_types: target.iter().map(|s| s.to_string()).collect(),
             cardinality: "N:M".into(),
             is_transitive: false,
+            properties_schema: None,
         }
+    }
+
+    #[test]
+    fn add_and_edit_are_distinct_and_legacy_put_remains_compatible() {
+        assert!(validate_type_operation(Some(true), true).is_err());
+        assert!(validate_type_operation(Some(true), false).is_ok());
+        assert!(validate_type_operation(Some(false), true).is_ok());
+        assert!(validate_type_operation(Some(false), false).is_err());
+        assert!(validate_type_operation(None, true).is_ok());
+        let mut rel = relation("HAS_FIELD", &["*"], &["*"]);
+        rel.properties_schema = Some(serde_json::json!([]));
+        assert!(validate_relation_type(&[], &rel).is_err());
     }
 
     #[test]

@@ -49,6 +49,12 @@ pub struct ImportLineRow {
     pub child_status: Option<String>,
     pub error: Option<Value>,
     pub retry_job_id: Option<Uuid>,
+    pub effective_job_id: Option<Uuid>,
+    pub effective_status: Option<String>,
+    pub effective_error: Option<Value>,
+    pub attempt_count: i32,
+    pub coverage: Option<Value>,
+    pub retryable: bool,
 }
 
 impl Store {
@@ -79,6 +85,8 @@ impl Store {
              LEFT JOIN corpus.parse_run pr ON pr.revision_id=r.id AND
                 pr.id=CASE WHEN (j.input->>'parse_run_id') ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN (j.input->>'parse_run_id')::uuid END
              LEFT JOIN core.job retry ON retry.project_id=j.project_id AND retry.idempotency_key='retry:'||j.id::text
+                AND retry.kind='DOCUMENT_PARSE' AND retry.input->>'revision_id'=j.input->>'revision_id'
+                AND retry.input->>'document_id'=j.input->>'document_id'
              ORDER BY j.created_at DESC,j.id DESC"
         ).bind(KNOWLEDGE_JOBS).bind(cursor).bind(limit).fetch_all(&mut **tx).await?;
         Ok(rows
@@ -100,14 +108,41 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<ImportLineRow>, StoreError> {
         let rows=sqlx::query(
-            "SELECT l.line,l.status,l.document_id,l.revision_id,l.child_job_id,j.status AS child_status,
+            "WITH RECURSIVE page AS MATERIALIZED (
+                SELECT line,status,project_id,document_id,revision_id,child_job_id,error
+                FROM corpus.import_line WHERE project_id=core.current_project()
+                    AND job_id=$1 AND line>$2 ORDER BY line LIMIT $3
+             ), chain(line,project_id,document_id,revision_id,job_id,first_retry,attempt_count) AS (
+                SELECT l.line,l.project_id,l.document_id,l.revision_id,j.id,NULL::uuid,1
+                FROM page l JOIN core.job j ON j.project_id=l.project_id AND j.id=l.child_job_id
+                    AND j.kind='DOCUMENT_PARSE'
+                UNION ALL
+                SELECT c.line,c.project_id,c.document_id,c.revision_id,j.id,
+                       COALESCE(c.first_retry,j.id),c.attempt_count+1
+                FROM chain c JOIN core.job j ON j.project_id=c.project_id AND j.kind='DOCUMENT_PARSE'
+                    AND j.idempotency_key='retry:'||c.job_id::text
+                    AND j.input->>'document_id'=c.document_id::text
+                    AND j.input->>'revision_id'=c.revision_id::text
+             ) CYCLE job_id SET repeated USING visited,
+             last_attempt AS (
+                SELECT DISTINCT ON (line) line,job_id,first_retry,attempt_count
+                FROM chain WHERE NOT repeated ORDER BY line,attempt_count DESC
+             )
+             SELECT l.line,l.status,l.document_id,l.revision_id,l.child_job_id,j.status AS child_status,
                     COALESCE(l.error,CASE WHEN jsonb_typeof(j.error)='array' THEN j.error->0 ELSE j.error END) AS error,
-                    retry.id AS retry_job_id
-                FROM corpus.import_line l
-                LEFT JOIN core.job j ON j.project_id=l.project_id AND j.id=l.child_job_id AND j.kind='DOCUMENT_PARSE'
-                LEFT JOIN core.job retry ON retry.project_id=l.project_id AND retry.idempotency_key='retry:'||j.id::text
-                WHERE l.project_id=core.current_project() AND l.job_id=$1 AND l.line>$2
-                ORDER BY l.line LIMIT $3"
+                    a.first_retry AS retry_job_id,cur.id AS effective_job_id,cur.status AS effective_status,
+                    CASE WHEN jsonb_typeof(cur.error)='array' THEN cur.error->0 ELSE cur.error END AS effective_error,
+                    COALESCE(a.attempt_count,0) AS attempt_count,cur.progress->'coverage' AS coverage,
+                    COALESCE(r.status IN ('CURRENT','PENDING') AND pr.parse_epoch=r.parse_epoch,false) AS retryable
+             FROM page l
+             LEFT JOIN last_attempt a ON a.line=l.line
+             LEFT JOIN core.job j ON j.project_id=l.project_id AND j.id=l.child_job_id AND j.kind='DOCUMENT_PARSE'
+             LEFT JOIN core.job cur ON cur.project_id=l.project_id AND cur.id=a.job_id
+             LEFT JOIN corpus.document d ON d.id=l.document_id AND d.project_id=l.project_id AND d.deleted_at IS NULL
+             LEFT JOIN corpus.document_revision r ON r.document_id=d.id AND r.id=l.revision_id
+             LEFT JOIN corpus.parse_run pr ON pr.revision_id=r.id AND
+                 pr.id=CASE WHEN (cur.input->>'parse_run_id') ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' THEN (cur.input->>'parse_run_id')::uuid END
+             ORDER BY l.line"
         ).bind(job).bind(after).bind(limit).fetch_all(&mut **tx).await?;
         Ok(rows
             .iter()
@@ -120,6 +155,12 @@ impl Store {
                 child_status: r.get("child_status"),
                 error: r.get("error"),
                 retry_job_id: r.get("retry_job_id"),
+                effective_job_id: r.get("effective_job_id"),
+                effective_status: r.get("effective_status"),
+                effective_error: r.get("effective_error"),
+                attempt_count: r.get("attempt_count"),
+                coverage: r.get("coverage"),
+                retryable: r.get("retryable"),
             })
             .collect())
     }

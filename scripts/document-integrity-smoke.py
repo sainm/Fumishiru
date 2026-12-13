@@ -47,6 +47,9 @@ def workbook():
             <row r="2"><c r="A2" t="str"><v>時刻</v></c><c r="B2" s="1"><v>0.5</v></c></row>
             <row r="3"><c r="A3" t="str"><v>経過</v></c><c r="B3" s="2"><v>1.5</v></c></row>
             <row r="4"><c r="A4" t="str"><v>合計</v></c><c r="B4"><f>SUM(B2:B3)</f></c></row>
+            <row r="5"><c r="A5" t="str"><v>X01</v></c><c r="B5" t="str"><v>高橋</v></c></row>
+            <row r="6"><c r="A6" t="str"><v>X010</v></c><c r="B6" t="str"><v>高橋</v></c></row>
+            <row r="7"><c r="A7" t="str"><v>X02</v></c><c r="B7" t="str"><v>山田</v></c></row>
             </sheetData></worksheet>''')
     return buf.getvalue()
 
@@ -114,9 +117,36 @@ def main():
     receipt = wait(book_job["job_id"])["coverage"]
     assert receipt["uncached_formula_count"] == 1 and receipt["needs_review"], receipt
     assert receipt["warnings"][0]["locator"] == {"sheet": "受付", "cell": "B4"}, receipt
-    chunks = c.call("GET", f"/api/v1/documents/{book['document']['id']}/chunks")["items"]
+    did = book["document"]["id"]
+    listed = next(item for item in c.call("GET", docs)["items"] if item["id"] == did)
+    assert listed["coverage"] == receipt and listed["parse_status"] == "SUCCEEDED", listed
+    detail = c.call("GET", f"/api/v1/documents/{did}")["current_revision"]
+    versions = c.call("GET", f"/api/v1/documents/{did}/revisions")["items"]
+    assert detail["coverage"] == receipt == versions[0]["coverage"], versions
+    chunks = c.call("GET", f"/api/v1/documents/{did}/chunks")["items"]
     text = " ".join(row["text"] for row in chunks)
     assert "12:00:00" in text and "36:00:00" in text and "1899-" not in text, text
+
+    # A range hit is not a row-level citation. Require all terms in the
+    # same physical row, reject identifier prefixes, preserve pinned scope.
+    for query, expected in [("X01", {5}), ("Ｘ０１ 髙橋", {5}), ("X01 山田", set())]:
+        result = c.call("POST", f"/api/v1/projects/{pid}/knowledge/search", {
+            "query": query, "mode": "lexical", "filters": {"revision_id": detail["id"]}})
+        assert "extraction_partial:1" in result["degraded"], result["degraded"]
+        rows = [row for hit in result["results"] for row in hit["locator"].get("matched_rows", [])]
+        assert {row["row"] for row in rows} == expected, (query, rows)
+        for row in rows:
+            item = c.call("GET", f"/api/v1/evidence/{row['evidence_id']}")
+            assert item["revision_id"] == detail["id"] and item["locator"]["row"] == 5, item
+            assert item["locator"]["range"] == "A5:B5" and item["locator"]["sheet"] == "受付"
+
+    blank = register(request(c, docs, helpers["pdf"](" "), "empty.pdf", PDF))
+    blank_job = c.call("POST", blank["next"]["parse"], b"")["job_id"]
+    assert wait(blank_job, "FAILED")["coverage"]["units_without_text"] == 1
+    failed = next(item for item in c.call("GET", f"/api/v1/projects/{pid}/jobs")["items"]
+                  if item["job_id"] == blank_job)
+    assert not failed["can_retry"] and failed["next_action"] == "REPLACE_SOURCE", failed
+    c.call("POST", f"/api/v1/jobs/{blank_job}:retry", {}, status=400)
 
     def batch(name, version, content):
         folder = root / "imports" / str(pid) / name

@@ -126,7 +126,20 @@ impl SheetCells {
     }
 }
 
+pub(super) struct WorkbookValues {
+    pub styles: Styles,
+    pub date1904: bool,
+    pub shared: Vec<String>,
+}
+
 impl Workbook {
+    pub(super) fn value_index(&self) -> Result<WorkbookValues, XlsxError> {
+        Ok(WorkbookValues {
+            styles: self.styles()?,
+            date1904: self.date1904()?,
+            shared: self.shared_strings()?,
+        })
+    }
     pub fn defined_names(&self) -> Result<Vec<DefinedName>, XlsxError> {
         let wb = self.xml("xl/workbook.xml")?;
         let Some(container) = wb.descendants("definedNames").next() else {
@@ -234,11 +247,26 @@ impl Workbook {
     }
 
     pub fn sheet_cells(&self, sheet: &Sheet) -> Result<SheetCells, XlsxError> {
-        let root = self.xml(&sheet.part)?;
-        let styles = self.styles()?;
-        let date1904 = self.date1904()?;
-        let shared = self.shared_strings()?;
+        self.cells_from(
+            sheet,
+            &self.xml(&sheet.part)?,
+            &self.value_index()?,
+            usize::MAX,
+        )
+    }
+
+    pub(super) fn cells_from(
+        &self,
+        sheet: &Sheet,
+        root: &Node,
+        values: &WorkbookValues,
+        remaining: usize,
+    ) -> Result<SheetCells, XlsxError> {
+        let styles = &values.styles;
+        let date1904 = values.date1904;
+        let shared = &values.shared;
         let comments = self.comments(sheet)?;
+        let mut text_bytes = 0usize;
         let mut out = SheetCells::default();
 
         let mut shared_formulas: HashMap<u32, String> = HashMap::new();
@@ -247,6 +275,7 @@ impl Workbook {
         if let Some(data) = root.descendants("sheetData").next() {
             let mut next_row = 0u32;
             for row in data.children.iter().filter(|n| n.name == "row") {
+                self.package.control.check()?;
                 let row_index = row
                     .attr("r")
                     .and_then(|v| v.parse::<u32>().ok())
@@ -256,11 +285,17 @@ impl Workbook {
 
                 let mut next_col = 0u32;
                 for node in row.children.iter().filter(|n| n.name == "c") {
+                    if out.len() >= remaining {
+                        return Err(XlsxError::Limit("ブック50万セル超"));
+                    }
                     let cell_ref = node.attr("r").and_then(a1::parse_cell).unwrap_or_else(|| {
                         let r = CellRef::new(row_index, next_col);
                         next_col += 1;
                         r
                     });
+                    if cell_ref.row >= 1_048_576 || cell_ref.col >= 16_384 {
+                        return Err(XlsxError::Limit("セル位置がExcelの範囲外"));
+                    }
                     next_col = cell_ref.col + 1;
 
                     let style_id = node
@@ -340,6 +375,13 @@ impl Workbook {
                             cell_ref.to_a1()
                         ));
                     }
+                    if let CellValue::String(text) = &value {
+                        text_bytes += text.len();
+                        if text_bytes > 32 * 1024 * 1024 {
+                            return Err(XlsxError::Limit("1シートの文字列が32 MiB超"));
+                        }
+                    }
+
                     if let Some(f) = &mut formula {
                         f.cached = if matches!(value, CellValue::Empty) {
                             None

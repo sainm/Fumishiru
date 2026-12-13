@@ -20,11 +20,30 @@ import type {
   OntologyResponse,
   TraceabilityResponse,
 } from "../lib/types";
-import { PROJECTED_TYPES } from "../lib/types";
+import { PROJECTED_TYPES, asLocator } from "../lib/types";
+import { locationLabel } from "../lib/evidence";
 import { useT } from "../i18n";
 
 const WIDTH = 900;
 const HEIGHT = 520;
+
+type SourceProperties = {
+  document_id?: string;
+  revision_id?: string;
+  node_type?: string;
+  locator?: unknown;
+};
+
+function sourceProperties(node: GraphEntity) {
+  return (node.properties ?? {}) as SourceProperties;
+}
+
+// Names often share a long document title. Keep the identifying suffix on
+// the canvas and the full structural position in the accessible list.
+function shortLabel(name: string) {
+  const chars = Array.from(name);
+  return chars.length <= 16 ? name : "…" + chars.slice(-15).join("");
+}
 
 export function GraphPage({
   me,
@@ -49,6 +68,10 @@ export function GraphPage({
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
+  const [listError, setListError] = useState<unknown>(null);
+  const [moreError, setMoreError] = useState<unknown>(null);
+  const [continuation, setContinuation] = useState<{ q: string; type: string; cursor: string } | null>(null);
+  const [paging, setPaging] = useState(false);
   const [page, setPage] = useState(0);
   const [job, setJob] = useState<string | null>(null);
   const [jobError, setJobError] = useState<unknown>(null);
@@ -83,6 +106,10 @@ export function GraphPage({
   const load = useCallback(async (q = "", type = "") => {
     const id = ++listing.current;
     setLoading(true);
+    setPaging(false);
+    setListError(null);
+    setMoreError(null);
+    setContinuation(null);
     setEntities([]);
     void selectEntity(null);
     try {
@@ -95,9 +122,10 @@ export function GraphPage({
       setStats(graphStats);
       setOntology(published);
       setEntities(results.items);
+      if (results.next_cursor) setContinuation({ q, type, cursor: results.next_cursor });
       if (results.items[0]) void selectEntity(results.items[0]);
     } catch (cause) {
-      if (id === listing.current) setError(cause);
+      if (id === listing.current) setListError(cause);
     } finally {
       if (id === listing.current) setLoading(false);
     }
@@ -106,6 +134,27 @@ export function GraphPage({
   useEffect(() => {
     void load();
   }, [load]);
+
+  async function loadMore() {
+    if (paging || !continuation) return;
+    const id = ++listing.current;
+    const { q, type, cursor } = continuation;
+    setPaging(true);
+    setMoreError(null);
+    try {
+      const result = await searchGraphEntities(pid, { q, entityType: type || undefined, limit: 50, cursor });
+      if (id !== listing.current) return;
+      setEntities((current) => {
+        const seen = new Set(current.map((item) => item.id));
+        return [...current, ...result.items.filter((item) => !seen.has(item.id))];
+      });
+      setContinuation(result.next_cursor ? { q, type, cursor: result.next_cursor } : null);
+    } catch (cause) {
+      if (id === listing.current) setMoreError(cause);
+    } finally {
+      if (id === listing.current) setPaging(false);
+    }
+  }
 
   async function enqueueRebuild() {
     setJobError(null);
@@ -152,9 +201,20 @@ export function GraphPage({
   const pageSize = 6;
   const visible = root ? [root, ...children.slice(page * pageSize, (page + 1) * pageSize)] : [];
   const positions = layout(visible);
-  const properties = selected?.properties as { document_id?: string; revision_id?: string; locator?: {page?: number} } | undefined;
-  const sourceParams = new URLSearchParams({revision: selected?.revision ?? ""});
-  if (properties?.locator?.page) sourceParams.set("page", String(properties.locator.page));
+  const properties = selected ? sourceProperties(selected) : null;
+  const locator = asLocator(properties?.locator);
+  const sourceParams = new URLSearchParams({ revision: selected?.revision ?? "" });
+  const structural = !!selected && selected.entity_type !== "Document" && !locator.page;
+  if (locator.page) sourceParams.set("page", String(locator.page));
+  if (structural) sourceParams.set("node_id", selected.id);
+
+  function nodeLabel(node: GraphEntity) {
+    const pos = asLocator(sourceProperties(node).locator);
+    if (!pos.kind || node.entity_type === "Document") return node.name;
+    const label = locationLabel(pos, t);
+    return label === t("evidence.noLocation") || node.name.includes(label)
+      ? node.name : node.name + " · " + label;
+  }
 
   return (
     <AppShell me={me} project={membership} active="graph" onLoggedOut={onLoggedOut}>
@@ -202,7 +262,8 @@ export function GraphPage({
 
       {jobStatus && <div role="status">{t("graph.rebuild")}: {jobStatus}</div>}
       {jobError ? <ErrorNotice error={jobError} /> : null}
-      {error ? <div className="page-error"><ErrorNotice error={error} onRetry={() => void load(query.trim(), entityType)} /></div> : null}
+      {listError ? <div className="page-error"><ErrorNotice error={listError} onRetry={() => void load(query.trim(), entityType)} /></div> : null}
+      {error ? <div className="page-error"><ErrorNotice error={error} onRetry={() => void selectEntity(selected)} /></div> : null}
 
       <form
         className="panel panel-body filters section-gap"
@@ -239,12 +300,14 @@ export function GraphPage({
           <div className="skeleton skeleton-50" />
           <div className="skeleton skeleton-80" />
         </div>
-      ) : (
+      ) : listError ? null : (
         <div className="graph-layout">
           <aside className="panel">
             <div className="panel-head">
               <span className="panel-title">{t("graph.entities")}</span>
-              <span className="chip num">{entities.length}</span>
+              <span className="chip num" role="status">
+                {t("graph.loaded", { count: entities.length })}{continuation ? "+" : ""}
+              </span>
             </div>
             <div className="panel-body">
               {entities.length === 0 ? (
@@ -258,13 +321,16 @@ export function GraphPage({
                         data-selected={selected?.id === entity.id}
                         onClick={() => void selectEntity(entity)}
                       >
-                        <span>{entity.name}</span>
+                        <span style={{ overflowWrap: "anywhere" }}>{nodeLabel(entity)}</span>
                         <span className="faint">{entity.entity_type}</span>
                       </button>
                     </li>
                   ))}
                 </ul>
               )}
+              {moreError ? <ErrorNotice error={moreError} onRetry={() => void loadMore()} /> : null}
+              {continuation && !moreError && <button className="btn btn-sm" disabled={paging}
+                onClick={() => void loadMore()}>{t(paging ? "common.loading" : "graph.more")}</button>}
             </div>
           </aside>
 
@@ -272,10 +338,10 @@ export function GraphPage({
             <div className="panel">
               <div className="panel-head">
                 <span className="panel-title">{t("graph.subgraph")}</span>
-                <span className="chip num">{graph?.edges.length ?? 0}</span>
+                {graph && <span className="chip num">{graph.edges.length}</span>}
               </div>
               <div className="panel-body">
-                {graph && root ? (
+                {detailLoading ? <span role="status">{t("common.loading")}</span> : error ? null : graph && root ? (
                   <>
                   {children.length > pageSize && <div className="row">
                     <button className="btn btn-sm" disabled={page === 0} onClick={() => setPage(page - 1)}>{t("graph.prev")}</button>
@@ -322,7 +388,7 @@ export function GraphPage({
                           data-selected={selected?.id === node.id}
                           role="button"
                           tabIndex={0}
-                          aria-label={node.name}
+                          aria-label={nodeLabel(node)}
                           aria-pressed={selected?.id === node.id}
                           onKeyDown={(event) => {
                             if (event.key !== "Enter" && event.key !== " ") return;
@@ -331,9 +397,10 @@ export function GraphPage({
                           }}
                           onClick={() => void selectEntity(node)}
                         >
+                          <title>{nodeLabel(node)}</title>
                           <circle cx={point.x} cy={point.y} r={point.root ? 26 : 18} />
                           <text x={point.x} y={point.y + 34} textAnchor="middle">
-                            {Array.from(node.name).slice(0, 16).join("")}
+                            {shortLabel(nodeLabel(node))}
                           </text>
                         </g>
                       );
@@ -341,7 +408,7 @@ export function GraphPage({
                   </svg>
                   <ul className="tree-list">
                     {visible.slice(1).map((node) => <li key={node.id}>
-                      <button className="tree-item" onClick={() => void selectEntity(node)}>{node.name}</button>
+                      <button className="tree-item" style={{overflowWrap: "anywhere"}} onClick={() => void selectEntity(node)}>{nodeLabel(node)}</button>
                     </li>)}
                   </ul>
                   </>
@@ -359,12 +426,14 @@ export function GraphPage({
               <div className="panel-body stack">
                 {detailLoading ? (
                   <div className="skeleton skeleton-60" />
-                ) : selected ? (
+                ) : error ? null : selected ? (
                   <>
-                    <div className="row">
-                      <span className="chip chip-accent">{selected.name}</span>
+                    <div className="row row-wrap">
+                      <strong style={{ overflowWrap: "anywhere" }}>{nodeLabel(selected)}</strong>
                       {properties?.document_id && properties.revision_id === selected.revision && (
-                        <Link className="btn btn-sm" to={`/projects/${pid}/documents/${properties.document_id}?${sourceParams}`}>{t("evidence.openSource")}</Link>
+                        <Link className="btn btn-sm" to={`/projects/${pid}/documents/${properties.document_id}${structural ? "/explorer" : ""}?${sourceParams}`}>
+                          {t(structural ? "graph.openStructure" : "evidence.openSource")}
+                        </Link>
                       )}
                       <span className="chip num">{t("graph.revision")}: {selected.revision.slice(0, 8)}</span>
                       <span className="chip">{selected.resolution}</span>

@@ -1,24 +1,67 @@
 use std::time::Duration;
 
-use app::App;
+use app::{job::JobLane, App};
 use domain::ProjectId;
+use tokio::sync::watch;
 
 pub async fn run(app: &App) -> Result<(), app::AppError> {
-    let stale = std::env::var("WORKER_STALE_SEC")
+    // Backwards-compatible single tick for callers without a worker runtime.
+    recover(app).await?;
+    tick(app, None, &watch::channel(false).1).await
+}
+
+pub async fn run_lane(
+    app: App,
+    lane: JobLane,
+    interval: Duration,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut timer = tokio::time::interval(interval);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => break,
+            _ = timer.tick() => {
+                if let Err(error) = tick(&app, Some(lane), &stop).await {
+                    tracing::error!(?lane, %error, "worker tick failed");
+                }
+            }
+        }
+    }
+}
+
+fn stale_seconds() -> i64 {
+    std::env::var("WORKER_STALE_SEC")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(15_i64)
-        .max(3);
-    let (requeued, failed) = app.requeue_stalled_jobs(stale).await?;
+        .max(3)
+}
+
+/// Recovery cannot depend on either lane returning from a long handler.
+pub async fn recover(app: &App) -> Result<(), app::AppError> {
+    let (requeued, failed) = app.requeue_stalled_jobs(stale_seconds()).await?;
     if requeued > 0 || failed > 0 {
         tracing::warn!(requeued, failed, "stalled jobs recovered");
     }
+    Ok(())
+}
+
+async fn tick(
+    app: &App,
+    lane: Option<JobLane>,
+    stop: &watch::Receiver<bool>,
+) -> Result<(), app::AppError> {
+    let stale = stale_seconds();
     // Give shutdown and maintenance a chance under continuous backlog.
     for _ in 0..8 {
-        let Some(job) = app.claim_next_job().await? else {
+        if *stop.borrow() {
+            break;
+        }
+        let Some(job) = app.claim_job_in_lane(lane).await? else {
             break;
         };
-        tracing::info!(job_id = %job.id, kind = %job.kind, "job claimed");
+        tracing::info!(?lane, job_id = %job.id, kind = %job.kind, "job claimed");
         if app
             .job_cancel_requested(ProjectId(job.project_id), job.claim())
             .await?

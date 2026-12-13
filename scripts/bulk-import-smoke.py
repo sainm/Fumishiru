@@ -107,6 +107,8 @@ def main():
         assert [line["status"] for line in page["items"]] == ["FAILED", "QUEUED"], page
         accepted = page["items"][1]
         assert accepted["child_job_id"] == str(child) and accepted["child_status"] == "SUCCEEDED", page
+        assert accepted["effective_job_id"] == str(child) and accepted["attempt_count"] == 1
+        assert accepted["effective_status"] == "SUCCEEDED" and not accepted["coverage"]["needs_review"]
         tail = c.call("GET", f"/api/v1/jobs/{jid}/lines?after={page['next_after']}")
         assert [line["status"] for line in tail["items"]] == ["SKIPPED"] and not tail.get("next_after")
         actual = c.call("GET", f"/api/v1/documents/{did}")
@@ -182,6 +184,33 @@ def main():
     wait(retried["job_id"])
     owner = next(x for x in c.call("GET", history)["items"] if x["job_id"] == str(failed))
     assert not owner["can_retry"] and owner["retry_job_id"] == retried["job_id"]
+
+    # A synthetic failed import and one failed retry. Only the last retry is
+    # performed by the real API and worker, leaving the original failure visible.
+    parent, original, again = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    scalar(db, f"""
+        INSERT INTO core.job(id,project_id,kind,status,idempotency_key,input,finished_at)
+        VALUES ('{parent}','{pid}','BULK_IMPORT','SUCCEEDED','fixture:{parent}','{{}}',now());
+        INSERT INTO core.job(id,project_id,kind,status,idempotency_key,input,error,finished_at)
+        SELECT '{original}',project_id,kind,'FAILED','fixture:{original}',input,
+               jsonb_build_object('code','WORKER_HEARTBEAT_LOST'),now()
+          FROM core.job WHERE id='{failed}';
+        INSERT INTO core.job(id,project_id,kind,status,idempotency_key,input,error,finished_at)
+        SELECT '{again}',project_id,kind,'FAILED','retry:{original}',input,
+               jsonb_build_object('code','WORKER_HEARTBEAT_LOST'),now()
+          FROM core.job WHERE id='{failed}';
+        INSERT INTO corpus.import_line(project_id,job_id,line,status,document_id,revision_id,child_job_id)
+        VALUES ('{pid}','{parent}',1,'QUEUED','{receipt_doc}','{second["revision"]["id"]}','{original}');""")
+    line_url = f"/api/v1/jobs/{parent}/lines"
+    row = c.call("GET", line_url)["items"][0]
+    assert row["child_job_id"] == str(original) and row["effective_job_id"] == str(again), row
+    assert row["attempt_count"] == 2 and row["can_retry"] and row["next_action"] == "RETRY", row
+    final_job = c.call("POST", f"/api/v1/jobs/{again}:retry", {}, status=202)["job_id"]
+    wait(final_job)
+    row = c.call("GET", line_url)["items"][0]
+    assert row["child_status"] == "FAILED" and row["retry_job_id"] == str(again), row
+    assert row["effective_job_id"] == final_job and row["effective_status"] == "SUCCEEDED", row
+    assert row["attempt_count"] == 3 and not row["can_retry"] and not row["effective_error"], row
 
     # Both inputs are declared before admission. A mismatch on row 2 must not publish row 1.
     row1 = helpers["pdf"]("Fumishiru manual edition v3")

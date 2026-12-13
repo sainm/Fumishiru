@@ -108,6 +108,17 @@ pub struct TreeNodeRow {
     pub child_count: i64,
 }
 
+fn tree_node_row(row: &PgRow) -> TreeNodeRow {
+    TreeNodeRow {
+        id: row.get("id"),
+        node_type: row.get("node_type"),
+        locator: row.get("locator"),
+        ordinal: row.get("ordinal"),
+        text: row.get("text"),
+        child_count: row.get("child_count"),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ChunkListRow {
     pub id: Uuid,
@@ -480,17 +491,28 @@ impl Store {
         .bind(limit)
         .fetch_all(&mut **tx)
         .await?;
-        Ok(rows
-            .iter()
-            .map(|row| TreeNodeRow {
-                id: row.get("id"),
-                node_type: row.get("node_type"),
-                locator: row.get("locator"),
-                ordinal: row.get("ordinal"),
-                text: row.get("text"),
-                child_count: row.get("child_count"),
-            })
-            .collect())
+        Ok(rows.iter().map(tree_node_row).collect())
+    }
+
+    /// Resolve the selected parent in this revision even if it is a leaf or
+    /// past the first page of siblings. Graph entity IDs are source node IDs.
+    pub async fn tree_node(
+        &self,
+        tx: &mut Tx<'_>,
+        revision_id: Uuid,
+        id: Uuid,
+    ) -> Result<Option<TreeNodeRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT n.id, n.node_type, n.locator, n.ordinal, n.text,
+                    (SELECT count(*) FROM corpus.doc_node c
+                      WHERE c.revision_id = n.revision_id AND c.parent_id = n.id) AS child_count
+              FROM corpus.doc_node n WHERE n.revision_id = $1 AND n.id = $2",
+        )
+        .bind(revision_id)
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(row.as_ref().map(tree_node_row))
     }
 
     #[allow(clippy::too_many_arguments)] // Explicit project, document and revision scope is intentional.
@@ -770,10 +792,17 @@ impl Store {
         tx: &mut Tx<'_>,
         revision_id: Uuid,
     ) -> Result<(), StoreError> {
-        sqlx::query("UPDATE corpus.document_revision SET parsed_at = now() WHERE id = $1")
-            .bind(revision_id)
-            .execute(&mut **tx)
-            .await?;
+        sqlx::query(
+            "WITH previous AS (
+                 SELECT id, parsed_at IS NULL AS first_parse FROM corpus.document_revision WHERE id = $1
+             ), marked AS (
+                 UPDATE corpus.document_revision r SET parsed_at = now()
+                   FROM previous p WHERE r.id=p.id
+                RETURNING r.id, r.document_id, p.first_parse
+             )
+             UPDATE corpus.document d SET updated_at = GREATEST(d.updated_at, statement_timestamp())
+               FROM marked m WHERE m.first_parse AND d.id=m.document_id AND d.current_revision_id=m.id"
+        ).bind(revision_id).execute(&mut **tx).await?;
         Ok(())
     }
 
@@ -785,12 +814,23 @@ impl Store {
         tx: &mut Tx<'_>,
         project: Uuid,
         filter: &SearchFilter,
-    ) -> Result<(i64, i64), StoreError> {
+    ) -> Result<(i64, i64, i64, i64), StoreError> {
+        // Count revisions, not hits. Missing or non-boolean measurements do
+        // not certify complete extraction. A failed retry never supersedes
+        // the coverage of the version actually published.
         Ok(sqlx::query_as(
-            "SELECT count(*), count(r.parsed_at)
+            "SELECT count(*), count(r.parsed_at),
+                    count(*) FILTER (WHERE r.parsed_at IS NOT NULL AND p.review = 'true'::jsonb),
+                    count(*) FILTER (WHERE r.parsed_at IS NOT NULL
+                                      AND jsonb_typeof(p.review) IS DISTINCT FROM 'boolean')
              FROM corpus.document d
              JOIN corpus.document_revision r ON r.document_id=d.id
               AND r.id=COALESCE($2::uuid,d.current_revision_id)
+             LEFT JOIN LATERAL (
+               SELECT pr.stats->'coverage'->'needs_review' AS review
+               FROM corpus.parse_run pr WHERE pr.revision_id=r.id AND pr.status='SUCCEEDED'
+               ORDER BY pr.finished_at DESC NULLS LAST, pr.id DESC LIMIT 1
+             ) p ON true
              WHERE d.project_id=$1 AND d.deleted_at IS NULL
                AND ($2 IS NOT NULL OR r.status='CURRENT')
                AND (cardinality($3::uuid[])=0 OR d.id=ANY($3))

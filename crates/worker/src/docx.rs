@@ -22,6 +22,17 @@ struct DocxTable {
     after_paragraphs: usize,
     index: usize,
     rows: Vec<Vec<String>>,
+    parent_cell: Option<serde_json::Value>,
+}
+
+impl DocxTable {
+    fn locator(&self, path: &[String]) -> serde_json::Value {
+        let mut locator = json!({"kind":"docx","section_path":path,"table":self.index+1});
+        if let Some(parent) = &self.parent_cell {
+            locator["parent_cell"] = parent.clone();
+        }
+        locator
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -51,7 +62,7 @@ pub enum DocxError {
 impl DocxError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Broken(_) => "E-PARSE-001",
+            Self::Broken(_) => "E-DOCX-002",
             Self::Empty => "E-DOCX-001",
         }
     }
@@ -159,11 +170,7 @@ pub fn read(
                 revision_id,
                 parent_id: Some(section_node),
                 node_type: "TABLE".into(),
-                locator: json!({
-                    "kind": "docx",
-                    "section_path": section.heading_path,
-                    "table": table.index + 1,
-                }),
+                locator: table.locator(&section.heading_path),
                 ordinal: (table.after_paragraphs + offset) as i32,
                 text: None,
                 meta: json!({"rows": table.rows.len()}),
@@ -266,8 +273,9 @@ fn collect_sections(body: &Node) -> Vec<DocxSection> {
                 current = Some(index);
             }
             "tbl" => {
-                let rows = table_rows(child);
-                if rows.is_empty() {
+                let mut tables = vec![];
+                collect_tables(child, &mut table_index, None, &mut tables);
+                if tables.is_empty() {
                     continue;
                 }
                 let index = current.unwrap_or_else(|| {
@@ -282,12 +290,10 @@ fn collect_sections(body: &Node) -> Vec<DocxSection> {
                     sections.len() - 1
                 });
                 let after_paragraphs = sections[index].paragraphs.len();
-                sections[index].tables.push(DocxTable {
-                    after_paragraphs,
-                    index: table_index,
-                    rows,
-                });
-                table_index += 1;
+                for mut table in tables {
+                    table.after_paragraphs = after_paragraphs;
+                    sections[index].tables.push(table);
+                }
             }
             _ => {}
         }
@@ -299,10 +305,17 @@ fn collect_sections(body: &Node) -> Vec<DocxSection> {
 // Only traverse block containers. Table paragraphs belong to the table, not
 // to the surrounding body. Do not index deleted content or control metadata.
 fn collect_blocks<'a>(parent: &'a Node, out: &mut Vec<&'a Node>) {
+    collect_owned(parent, &["p", "tbl"], out);
+}
+
+// Walk transparent controls only; never cross a table, row or cell boundary.
+fn collect_owned<'a>(parent: &'a Node, names: &[&str], out: &mut Vec<&'a Node>) {
     for child in &parent.children {
         match child.name.as_str() {
-            "p" | "tbl" => out.push(child),
-            "sdt" | "sdtContent" | "customXml" | "ins" | "moveTo" => collect_blocks(child, out),
+            name if names.contains(&name) => out.push(child),
+            "sdt" | "sdtContent" | "customXml" | "ins" | "moveTo" => {
+                collect_owned(child, names, out)
+            }
             _ => {}
         }
     }
@@ -328,7 +341,7 @@ fn collect_runs(node: &Node, out: &mut String) {
             out.push('\n');
             return;
         }
-        "delText" | "instrText" => return,
+        "delText" | "instrText" | "del" | "moveFrom" | "sdtPr" | "tbl" => return,
         _ => {}
     }
     for child in &node.children {
@@ -338,6 +351,15 @@ fn collect_runs(node: &Node, out: &mut String) {
 
 fn heading_level(paragraph: &Node) -> Option<u8> {
     let properties = paragraph.child("pPr");
+    // Direct formatting overrides a heading style. OOXML value 9 is body
+    // text; only levels 0..=8 denote headings.
+    if let Some(value) = properties
+        .and_then(|p| p.child("outlineLvl"))
+        .and_then(|p| p.attr("val"))
+        .and_then(|v| v.parse::<u8>().ok())
+    {
+        return (value < 9).then(|| value + 1);
+    }
     if let Some(style) = properties
         .and_then(|p| p.child("pStyle"))
         .and_then(|p| p.attr("val"))
@@ -357,31 +379,58 @@ fn heading_level(paragraph: &Node) -> Option<u8> {
             return Some(1);
         }
     }
-    properties
-        .and_then(|p| p.child("outlineLvl"))
-        .and_then(|p| p.attr("val"))
-        .and_then(|value| value.parse::<u8>().ok())
-        .map(|value| value.saturating_add(1).min(9))
+    None
 }
 
-fn table_rows(table: &Node) -> Vec<Vec<String>> {
-    table
-        .descendants("tr")
-        .map(|row| {
-            row.children
-                .iter()
-                .filter(|cell| cell.name == "tc")
-                .map(|cell| {
-                    cell.descendants("p")
-                        .map(paragraph_text)
-                        .filter(|text| !text.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-                .collect()
-        })
-        .filter(|row: &Vec<String>| !row.is_empty())
-        .collect()
+// Number tables in document preorder. Nested rows are quoted only by their
+// own table, with a one-based backlink to the enclosing cell. Outer rows keep
+// their empty cells and physical row offsets even when a cell only has a table.
+fn collect_tables(
+    table: &Node,
+    next: &mut usize,
+    parent_cell: Option<serde_json::Value>,
+    out: &mut Vec<DocxTable>,
+) {
+    let mut source_rows = vec![];
+    collect_owned(table, &["tr"], &mut source_rows);
+    if source_rows.is_empty() {
+        return;
+    }
+    let index = *next;
+    *next += 1;
+    let mut rows = vec![];
+    let mut nested = vec![];
+    for (r, row) in source_rows.into_iter().enumerate() {
+        let mut source_cells = vec![];
+        collect_owned(row, &["tc"], &mut source_cells);
+        let mut cells = vec![];
+        for (c, cell) in source_cells.into_iter().enumerate() {
+            let mut blocks = vec![];
+            collect_blocks(cell, &mut blocks);
+            let mut paragraphs = vec![];
+            for block in blocks {
+                if block.name == "tbl" {
+                    nested.push((block, json!({"table":index+1,"row":r+1,"cell":c+1})));
+                } else {
+                    let text = paragraph_text(block);
+                    if !text.is_empty() {
+                        paragraphs.push(text);
+                    }
+                }
+            }
+            cells.push(paragraphs.join(" "));
+        }
+        rows.push(cells);
+    }
+    out.push(DocxTable {
+        index,
+        after_paragraphs: 0,
+        rows,
+        parent_cell,
+    });
+    for (child, parent) in nested {
+        collect_tables(child, next, Some(parent), out);
+    }
 }
 
 fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, String, String)> {
@@ -403,6 +452,12 @@ fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, Stri
         start = table.after_paragraphs;
         for (group, rows) in table.rows.chunks(TABLE_ROWS).enumerate() {
             let start = group * TABLE_ROWS;
+            if rows.iter().flatten().all(String::is_empty) {
+                continue;
+            }
+            let mut locator = table.locator(&section.heading_path);
+            locator["row_start"] = json!(start + 1);
+            locator["row_end"] = json!(start + rows.len());
             let mut lines = vec![format!(
                 "{} / 表{}】",
                 prefix.trim_end_matches('】'),
@@ -416,13 +471,7 @@ fn render_section(section: &DocxSection) -> Vec<(String, serde_json::Value, Stri
             lines.extend(rows.iter().map(|row| row.join(" | ")));
             out.push((
                 lines.join("\n"),
-                json!({
-                    "kind": "docx",
-                    "section_path": section.heading_path,
-                    "table": table.index + 1,
-                    "row_start": start + 1,
-                    "row_end": start + rows.len(),
-                }),
+                locator,
                 "TABLE".to_string(),
                 rows.iter()
                     .map(|row| row.join("\t"))
@@ -604,6 +653,40 @@ mod tests {
         assert_eq!(pieces[1].3, "記録");
         assert_eq!(pieces[2].3, "終了条件");
         assert_eq!(pieces[2].1["paragraph"], 3);
+    }
+
+    #[test]
+    fn nested_and_controlled_tables_quote_each_source_once() {
+        let mut xml = String::from(
+            r#"<body><p><pPr><outlineLvl val="8"/></pPr><r><t>章</t></r></p>
+          <p><pPr><pStyle val="Heading1"/><outlineLvl val="9"/></pPr><r><t>本文</t></r></p>
+          <tbl><sdt><sdtContent><tr><tc><p><r><t>先頭</t></r></p></tc>
+          <sdt><sdtPr><t>非表示</t></sdtPr><sdtContent><tc><p><r><t>中央</t></r></p>
+          <tbl><tr><tc><p><r><t>内表</t></r></p></tc></tr></tbl></tc></sdtContent></sdt>
+          <tc><p><r><t>末尾</t></r></p></tc></tr></sdtContent></sdt>"#,
+        );
+        for i in 2..=21 {
+            xml.push_str(&format!("<tr><tc><p><r><t>明細{i}</t></r></p></tc></tr>"));
+        }
+        xml.push_str("</tbl></body>");
+        let root = crate::office::parse_tree(xml.as_bytes()).unwrap();
+        let sections = collect_sections(root.descendants("body").next().unwrap());
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].level, 9);
+        let pieces = render_section(&sections[0]);
+        assert_eq!(pieces.len(), 4);
+        assert_eq!(pieces[0].3, "本文");
+        assert_eq!(pieces[1].3.lines().next(), Some("先頭\t中央\t末尾"));
+        assert_eq!(pieces[1].1["row_end"], 20);
+        assert_eq!(pieces[2].3, "明細21");
+        assert_eq!(pieces[2].1["row_start"], 21);
+        assert_eq!(pieces[3].1["table"], 2);
+        assert_eq!(
+            pieces[3].1["parent_cell"],
+            json!({"table":1,"row":1,"cell":2})
+        );
+        assert_eq!(pieces[3].3, "内表");
+        assert_eq!(pieces.iter().filter(|p| p.3.contains("内表")).count(), 1);
     }
 
     #[test]

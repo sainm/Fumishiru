@@ -4,9 +4,10 @@ use uuid::Uuid;
 use app::{ChunkDraft, EvidenceDraft, NodeDraft};
 
 use super::a1::CellRef;
-use super::ooxml::{open, FigureKind, Sheet, Visibility, XlsxError};
-use super::region::{plan_sheet, Region, XlsxChunk};
-use super::values::SheetCells;
+use super::ooxml::{FigureKind, Sheet, Visibility, Workbook, XlsxError};
+use super::region::{checked_plan_sheet, Region, XlsxChunk};
+use super::values::{SheetCells, WorkbookValues};
+use crate::office::Control;
 
 const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_CELLS: usize = 500_000;
@@ -38,6 +39,10 @@ pub enum IngestError {
     Broken(String),
     #[error("取り込めるシートがありません")]
     Empty,
+    #[error("ブックの抽出時間が5分を超えました")]
+    Timeout,
+    #[error("取込が中止されました")]
+    Cancelled,
 }
 
 impl IngestError {
@@ -47,6 +52,8 @@ impl IngestError {
             Self::TooLarge(_) => "E-XLSX-003",
             Self::Broken(_) => "E-XLSX-001",
             Self::Empty => "E-XLSX-005",
+            Self::Timeout => "E-XLSX-006",
+            Self::Cancelled => "CANCELLED",
         }
     }
 
@@ -59,6 +66,9 @@ impl From<XlsxError> for IngestError {
     fn from(value: XlsxError) -> Self {
         match value {
             XlsxError::Zip(message) => Self::Broken(message),
+            XlsxError::Limit(message) => Self::TooLarge(message.into()),
+            XlsxError::Timeout => Self::Timeout,
+            XlsxError::Cancelled => Self::Cancelled,
             other => Self::Broken(other.to_string()),
         }
     }
@@ -74,69 +84,162 @@ pub fn read(
     bytes: &[u8],
     include_hidden: bool,
 ) -> Result<XlsxIngest, IngestError> {
-    if file_size > MAX_FILE_BYTES {
-        return Err(IngestError::TooLarge(format!(
-            "{} bytes > {MAX_FILE_BYTES}",
-            file_size
-        )));
-    }
-    if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
-        return Err(IngestError::Encrypted);
-    }
-
-    let workbook = open(bytes)?;
-    let sheets = workbook.sheets()?;
-    if sheets.is_empty() {
-        return Err(IngestError::Empty);
-    }
-    if sheets.len() > MAX_SHEETS {
-        return Err(IngestError::TooLarge(format!(
-            "{} sheets > {MAX_SHEETS}",
-            sheets.len()
-        )));
-    }
-
-    let hidden_sheets = sheets
-        .iter()
-        .filter(|s| !include_hidden && s.visibility != Visibility::Visible)
-        .map(|s| s.name.clone())
-        .collect();
-    let imported: Vec<Sheet> = sheets
-        .into_iter()
-        .filter(|s| include_hidden || s.visibility == Visibility::Visible)
-        .collect();
-    if imported.is_empty() {
-        return Err(IngestError::Empty);
-    }
-
-    let document_node_id_value = document_node_id(revision_id);
+    // Compatibility helper for callers that explicitly need all output.
+    // The production worker consumes WorkbookReader one sheet at a time.
+    let mut reader = WorkbookReader::open(
+        file_size,
+        bytes.to_vec(),
+        include_hidden,
+        Control::default(),
+    )?;
     let mut ingest = XlsxIngest {
-        hidden_sheets,
+        hidden_sheets: reader.hidden_sheets.clone(),
         ..Default::default()
     };
-    let mut ordinal = 0i32;
-    let mut total_cells = 0usize;
-    let styles = workbook.styles()?;
+    for _ in 0..reader.total() {
+        let (mut page, warnings) =
+            reader.next_page(project_id, document_id, revision_id, object_key)?;
+        for chunk in &mut page.chunks {
+            chunk.embedding = engine_rag::embed(&chunk.text);
+        }
+        ingest.pages.push(page);
+        ingest.warnings.extend(warnings);
+    }
+    Ok(ingest)
+}
 
-    let mut parsed = Vec::with_capacity(imported.len());
-    for sheet in &imported {
-        let cells = workbook.sheet_cells(sheet)?;
-        let merged = workbook.merged_regions(sheet)?;
-        let figures = workbook.figures(sheet)?;
-        total_cells += cells.len();
-        if total_cells > MAX_CELLS {
+pub(crate) struct WorkbookReader {
+    workbook: Workbook,
+    imported: Vec<Sheet>,
+    values: Option<WorkbookValues>,
+    index: usize,
+    ordinal: i32,
+    total_cells: usize,
+    pub(crate) hidden_sheets: Vec<String>,
+    pub(crate) sheet_plan: serde_json::Value,
+}
+
+impl WorkbookReader {
+    pub(crate) fn open(
+        file_size: u64,
+        bytes: Vec<u8>,
+        include_hidden: bool,
+        control: Control,
+    ) -> Result<Self, IngestError> {
+        if bytes.len() as u64 > MAX_FILE_BYTES || file_size > MAX_FILE_BYTES {
             return Err(IngestError::TooLarge(format!(
-                "{total_cells} cells > {MAX_CELLS}"
+                "{} bytes > {MAX_FILE_BYTES}",
+                file_size
             )));
         }
-        ingest.warnings.extend(cells.warnings().iter().cloned());
-        let plan = plan_sheet(sheet, &cells, &merged, &styles, ordinal);
-        ordinal += plan.chunks.len() as i32;
-        parsed.push((sheet.clone(), cells, plan, figures));
+        if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
+            return Err(IngestError::Encrypted);
+        }
+
+        let workbook = Workbook {
+            package: crate::office::open_owned(bytes, control)?,
+        };
+        let sheets = workbook.sheets()?;
+        if sheets.is_empty() {
+            return Err(IngestError::Empty);
+        }
+        if sheets.len() > MAX_SHEETS {
+            return Err(IngestError::TooLarge(format!(
+                "{} sheets > {MAX_SHEETS}",
+                sheets.len()
+            )));
+        }
+
+        let hidden_sheets: Vec<String> = sheets
+            .iter()
+            .filter(|s| !include_hidden && s.visibility != Visibility::Visible)
+            .map(|s| s.name.clone())
+            .collect();
+        let sheet_plan = serde_json::json!({
+            "include_hidden":include_hidden,
+            "ordered_sheets":sheets.iter().map(|sheet|serde_json::json!({
+                "name":sheet.name,"part":sheet.part,"visibility":format!("{:?}",sheet.visibility),
+                "included":include_hidden || sheet.visibility==Visibility::Visible
+            })).collect::<Vec<_>>()
+        });
+        let imported: Vec<Sheet> = sheets
+            .into_iter()
+            .filter(|s| include_hidden || s.visibility == Visibility::Visible)
+            .collect();
+        if imported.is_empty() {
+            return Err(IngestError::Empty);
+        }
+
+        Ok(Self {
+            workbook,
+            imported,
+            values: None,
+            index: 0,
+            ordinal: 0,
+            total_cells: 0,
+            hidden_sheets,
+            sheet_plan,
+        })
     }
 
-    for (sheet_index, (sheet, cells, plan, figures)) in parsed.into_iter().enumerate() {
+    pub(crate) fn total(&self) -> usize {
+        self.imported.len()
+    }
+
+    pub(crate) fn next_page(
+        &mut self,
+        project_id: Uuid,
+        document_id: Uuid,
+        revision_id: Uuid,
+        object_key: &str,
+    ) -> Result<(XlsxPage, Vec<String>), IngestError> {
+        let sheet_index = self.index;
         let index = (sheet_index + 1) as i32;
+        let sheet = self
+            .imported
+            .get(sheet_index)
+            .ok_or(IngestError::Empty)?
+            .clone();
+        let workbook = &self.workbook;
+        let control = &workbook.package.control;
+        control.check()?;
+        if self.values.is_none() {
+            self.values = Some(workbook.value_index()?);
+        }
+        let values = self.values.as_ref().ok_or(IngestError::Empty)?;
+        let root = workbook.xml(&sheet.part)?;
+        let cells = workbook.cells_from(&sheet, &root, values, MAX_CELLS - self.total_cells)?;
+        let merged = workbook.merged_from(&root)?;
+        let figures = workbook.figures_from(&sheet, &root)?;
+        drop(root);
+        self.total_cells += cells.len();
+        if self.total_cells > MAX_CELLS
+            || merged
+                .iter()
+                .map(|m| u64::from(m.cell_count()))
+                .sum::<u64>()
+                > MAX_CELLS as u64
+            || merged.iter().any(|m| {
+                u64::from(m.anchor.row) + u64::from(m.rows) > 1_048_576
+                    || u64::from(m.anchor.col) + u64::from(m.cols) > 16_384
+            })
+        {
+            return Err(IngestError::TooLarge(
+                "セル数または結合範囲が上限を超えています".into(),
+            ));
+        }
+        control.check()?;
+        let plan = checked_plan_sheet(
+            &sheet,
+            &cells,
+            &merged,
+            &values.styles,
+            self.ordinal,
+            control,
+        )?;
+        control.check()?;
+        self.ordinal += plan.chunks.len() as i32;
+        let document_node_id_value = document_node_id(revision_id);
         let sheet_node = sheet_node_id(revision_id, &sheet);
         let mut nodes = Vec::new();
         if sheet_index == 0 {
@@ -201,22 +304,25 @@ pub fn read(
         let mut chunks = Vec::with_capacity(plan.chunks.len());
         let mut evidence = Vec::with_capacity(plan.chunks.len());
         for chunk in &plan.chunks {
+            control.check()?;
             let (draft, items) =
                 drafts_for_chunk(project_id, document_id, revision_id, &sheet, &cells, chunk);
             chunks.push(draft);
             evidence.extend(items);
         }
 
-        ingest.pages.push(XlsxPage {
-            index,
-            sheet: sheet.name.clone(),
-            nodes,
-            chunks,
-            evidence,
-        });
+        self.index += 1;
+        Ok((
+            XlsxPage {
+                index,
+                sheet: sheet.name,
+                nodes,
+                chunks,
+                evidence,
+            },
+            cells.warnings().to_owned(),
+        ))
     }
-
-    Ok(ingest)
 }
 
 fn document_node_id(revision_id: Uuid) -> Uuid {
@@ -298,7 +404,7 @@ fn drafts_for_chunk(
         .as_bytes(),
     );
     let tokenized = engine_rag::tokenized_text(&chunk.text);
-    let token_count = engine_rag::tokenize(&chunk.text).len() as i32;
+    let token_count = chunk.token_count;
     let temporal_sources: Vec<_> =
         chunk
             .row_texts
@@ -333,7 +439,9 @@ fn drafts_for_chunk(
             "cells": cells.len(),
             "temporal_sources": temporal_sources,
         }),
-        embedding: engine_rag::embed(&chunk.text),
+        // Staging doesn't need a throwaway vector; publication embeds using
+        // the project's currently selected model.
+        embedding: vec![],
     };
     // Preserve cell boundaries, including blank columns. Never quote generated
     // keys, carried-forward headings or separators from the search rendering.
@@ -462,6 +570,110 @@ mod tests {
 
     fn ids() -> (Uuid, Uuid, Uuid) {
         (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3))
+    }
+
+    fn ordered_workbook(count: usize) -> Vec<u8> {
+        let base = fixture(false);
+        let mut zip = zip::ZipArchive::new(Cursor::new(base)).unwrap();
+        let read_part = |archive: &mut zip::ZipArchive<Cursor<Vec<u8>>>, name: &str| {
+            use std::io::Read;
+            let mut data = vec![];
+            archive
+                .by_name(name)
+                .unwrap()
+                .read_to_end(&mut data)
+                .unwrap();
+            data
+        };
+        let source = read_part(&mut zip, "xl/worksheets/sheet1.xml");
+        let shared = read_part(&mut zip, "xl/sharedStrings.xml");
+        let mut buf = Cursor::new(Vec::new());
+        let mut output = zip::ZipWriter::new(&mut buf);
+        let mut sheets = String::new();
+        let mut rels = String::new();
+        let opts = SimpleFileOptions::default();
+        for index in 1..=count {
+            let state = if index == 2 { r#" state="hidden""# } else { "" };
+            sheets.push_str(&format!(
+                r#"<sheet name="表{index}" sheetId="{index}"{state} r:id="s{index}"/>"#
+            ));
+            rels.push_str(&format!(r#"<Relationship Id="s{index}" Type="worksheet" Target="worksheets/sheet{index}.xml"/>"#));
+            output
+                .start_file(format!("xl/worksheets/sheet{index}.xml"), opts)
+                .unwrap();
+            output.write_all(&source).unwrap();
+        }
+        output.start_file("xl/workbook.xml", opts).unwrap();
+        write!(output,r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{sheets}</sheets></workbook>"#).unwrap();
+        output
+            .start_file("xl/_rels/workbook.xml.rels", opts)
+            .unwrap();
+        write!(output, "<Relationships>{rels}</Relationships>").unwrap();
+        output.start_file("xl/sharedStrings.xml", opts).unwrap();
+        output.write_all(&shared).unwrap();
+        output.finish().unwrap();
+        buf.into_inner()
+    }
+
+    #[test]
+    fn ordered_workbook_resume_plan_and_cooperative_stop() {
+        use std::time::{Duration, Instant};
+        let source = ordered_workbook(50);
+        let size = source.len() as u64;
+        let signal = Control {
+            deadline: Some(Instant::now() + Duration::from_secs(300)),
+            ..Default::default()
+        };
+        let mut reader = WorkbookReader::open(size, source.clone(), true, signal.clone()).unwrap();
+        let mut filtered =
+            WorkbookReader::open(size, source.clone(), false, signal.clone()).unwrap();
+        assert_eq!(reader.total(), 50);
+        assert_eq!(filtered.total(), 49);
+        assert_ne!(reader.sheet_plan, filtered.sheet_plan);
+        assert_eq!(reader.sheet_plan["ordered_sheets"][1]["included"], true);
+        assert_eq!(filtered.sheet_plan["ordered_sheets"][1]["included"], false);
+        let (project, document, revision) = ids();
+        for n in 1..=50 {
+            let (page, _) = reader
+                .next_page(project, document, revision, "many.xlsx")
+                .unwrap();
+            assert_eq!(page.index, n);
+            assert_eq!(page.sheet, format!("表{n}"));
+            assert_eq!(page.chunks[0].ordinal, n - 1);
+            assert!(page.chunks[0].embedding.is_empty());
+            assert!(page.evidence[0].quote.contains("住所"));
+        }
+        assert_eq!(
+            filtered
+                .next_page(project, document, revision, "many.xlsx")
+                .unwrap()
+                .0
+                .sheet,
+            "表1"
+        );
+        assert_eq!(
+            filtered
+                .next_page(project, document, revision, "many.xlsx")
+                .unwrap()
+                .0
+                .sheet,
+            "表3"
+        );
+        signal
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(matches!(
+            filtered.next_page(project, document, revision, "many.xlsx"),
+            Err(IngestError::Cancelled)
+        ));
+        let expired = Control {
+            deadline: Some(Instant::now()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            WorkbookReader::open(size, source, false, expired),
+            Err(IngestError::Timeout)
+        ));
     }
 
     #[test]

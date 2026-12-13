@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use app::App;
+use app::{job::JobLane, App};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -22,6 +22,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     tracing::info!("fumishiru-worker starting");
+    // No work stealing: a large batch may be unbounded in wall-clock time.
+    // One reserved slot per lane; each handler retains its own lease heartbeat.
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let mut lanes = tokio::task::JoinSet::new();
+    for lane in [JobLane::Interactive, JobLane::Background] {
+        lanes.spawn(worker::run_lane(
+            app.clone(),
+            lane,
+            interval,
+            stopping.clone(),
+        ));
+    }
     let mut ticker = tokio::time::interval(interval);
     let mut last_session_cleanup = std::time::Instant::now();
     let neo4j_disabled = std::env::var("NEO4J_DISABLED").ok().as_deref() == Some("1");
@@ -57,6 +69,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         tokio::select! {
             _ = ticker.tick() => {
+                if let Err(error) = worker::recover(&app).await {
+                    tracing::error!(%error, "stalled job recovery failed");
+                }
                 if last_session_cleanup.elapsed() >= Duration::from_secs(3600) {
                     match app.cleanup_sessions(7).await {
                         Ok(deleted) => tracing::info!(deleted, "expired sessions cleaned"),
@@ -78,9 +93,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     last_audit_maintenance = std::time::Instant::now();
                 }
-                if let Err(error) = worker::run(&app).await {
-                    tracing::error!(error = %error, "worker tick failed");
-                }
+            }
+            result = lanes.join_next() => {
+                // Never keep reporting readiness when a reserved lane is dead.
+                return Err(format!("worker lane stopped unexpectedly: {result:?}").into());
             }
             _ = shutdown_signal() => {
                 tracing::info!("worker shutting down");
@@ -89,6 +105,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    stop.send_replace(true);
+    while let Some(result) = lanes.join_next().await {
+        result?;
+    }
     for task in [projector, drift, health].into_iter().flatten() {
         task.abort();
         let _ = task.await;

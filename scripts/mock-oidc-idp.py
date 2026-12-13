@@ -87,7 +87,8 @@ def id_token(nonce: str) -> str:
             "nonce": "wrong-nonce" if BAD_NONCE else nonce,
             "email": EMAIL,
             "email_verified": True,
-            "groups": ["systivra-admins"],
+            **({"hasgroups": True} if os.getenv("MOCK_IDP_GROUP_OVERAGE") == "1"
+               else {"groups": [os.getenv("MOCK_IDP_GROUP_ID", "systivra-admins")]}),
             "preferred_username": "sso-eval",
         }
     )

@@ -102,6 +102,7 @@ try {
   await page.waitForURL(base + target);
   await page.locator(".evidence-location").waitFor();
   assert.equal(page.url(), base + target);
+  await page.locator(".source-actions summary").click();
   await page.locator(".page-head button", { hasText: "再解析" }).click();
   await page.locator(".page-error button", { hasText: "この版の解析を再試行" }).click();
   await page.locator(".job-strip .badge-ok").waitFor();
@@ -125,7 +126,7 @@ try {
     }
   }
   await page.selectOption(".topbar-lang", "ja");
-  await page.locator(".filters input").fill("未登録");
+  await page.locator(".filters input:not([name])").fill("未登録");
   await page.locator(".filters button").click();
   await page.getByText("条件に一致する文書はありません。").waitFor();
   await page.getByText("絞り込みを解除").click();

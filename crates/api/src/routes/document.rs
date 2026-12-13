@@ -6,7 +6,8 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::Utc;
 use contracts::{
-    AuditListResponse, BulkImportRequest, BulkImportResponse, DocumentChunkListResponse,
+    ActivateRevisionRequest, AuditListResponse, BrowserImportRequest, BrowserImportResponse,
+    BrowserImportResult, BulkImportRequest, BulkImportResponse, DocumentChunkListResponse,
     DocumentChunkQuery, DocumentDetail, DocumentListQuery, DocumentListResponse, ErrorCode,
     RegisterDocumentRequest, RegisterRevisionResponse, RevisionListResponse, TreeQuery,
     TreeResponse, UploadUrlRequest, UploadUrlResponse,
@@ -34,6 +35,10 @@ pub fn project_router() -> Router<ApiState> {
         .route(
             "/api/v1/projects/{pid}/documents:bulk-import",
             post(bulk_import),
+        )
+        .route(
+            "/api/v1/projects/{pid}/documents:browser-import",
+            post(browser_import),
         )
         .route("/api/v1/projects/{pid}/audit-logs", get(audit_logs))
 }
@@ -228,14 +233,112 @@ pub(crate) async fn revision_content(
 
 #[utoipa::path(
     post,
+    path = "/api/v1/projects/{pid}/documents:browser-import",
+    params(("pid" = uuid::Uuid, Path, description = "Project ID")),
+    request_body = BrowserImportRequest,
+    responses((status = 200, body = BrowserImportResponse),
+              (status = 400, body = contracts::Problem), (status = 403, body = contracts::Problem))
+)]
+pub(crate) async fn browser_import(
+    State(state): State<ApiState>,
+    scope: ProjectScope,
+    Extension(trace): Extension<TraceId>,
+    Extension(auth): Extension<Authenticated>,
+    Json(request): Json<BrowserImportRequest>,
+) -> Result<Json<BrowserImportResponse>, ApiError> {
+    require_write(scope.role, &trace)?;
+    let mut clients = std::collections::HashSet::new();
+    if request.items.is_empty()
+        || request.items.len() > 5
+        || request
+            .items
+            .iter()
+            .any(|row| !clients.insert(row.client_id))
+    {
+        return Err(ApiError::new(ErrorCode::ValidationSchema, &trace)
+            .detail("取込は 1〜5 件で行い、client_id を重複させないでください"));
+    }
+    let mut editions = std::collections::HashSet::new();
+    if request.items.iter().any(|row| {
+        row.target_document_id
+            .is_some_and(|document| !editions.insert(document))
+    }) {
+        return Err(ApiError::new(ErrorCode::ValidationSchema, &trace)
+            .detail("同じ文書を一回の取込で二度改版することはできません"));
+    }
+    let mut items = Vec::with_capacity(request.items.len());
+    for row in request.items {
+        let activity = Some(trace.0.clone());
+        // Independent results intentionally use the same immutable uploads,
+        // per-original receipts and parse jobs as individual registration.
+        let accepted = if let Some(target) = row.target_document_id {
+            state
+                .app
+                .register_revision(
+                    &auth,
+                    scope.project,
+                    target,
+                    row.registration,
+                    true,
+                    activity,
+                )
+                .await
+                .map(|result| (target, Some(result.revision.id), result.job_id))
+        } else {
+            state
+                .app
+                .register_document(&auth, scope.project, row.registration, true, activity)
+                .await
+                .map(|result| {
+                    (
+                        result.document.id,
+                        result.document.current_revision.map(|rev| rev.id),
+                        result.job_id,
+                    )
+                })
+        };
+        let mut item = BrowserImportResult {
+            client_id: row.client_id,
+            document_id: None,
+            revision_id: None,
+            job_id: None,
+            error: None,
+        };
+        match accepted {
+            Ok((document_id, revision_id, job_id)) => {
+                item.document_id = Some(document_id);
+                item.revision_id = revision_id;
+                item.job_id = job_id;
+            }
+            Err(cause) => {
+                let code = cause.code();
+                let error = if code.status() >= 500 {
+                    tracing::warn!(trace_id = %trace.0, client_id = %row.client_id, ?code,
+                        "browser intake row could not be processed");
+                    ApiError::new(code, &trace)
+                } else {
+                    ApiError::from_app(cause, &trace)
+                };
+                item.error = Some(error.into_problem());
+            }
+        }
+        items.push(item);
+    }
+    Ok(Json(BrowserImportResponse { items }))
+}
+
+#[utoipa::path(
+    post,
     path = "/api/v1/projects/{pid}/documents/{did}/revisions/{rid_activate}",
     params(
         ("pid" = uuid::Uuid, Path, description = "Project ID"),
         ("did" = uuid::Uuid, Path, description = "Document ID"),
         ("rid_activate" = String, Path, description = "Revision ID + ':activate'")
     ),
+    request_body = Option<ActivateRevisionRequest>,
     responses(
         (status = 200, body = RevisionListResponse),
+        (status = 409, body = contracts::Problem),
         (status = 403, body = contracts::Problem),
         (status = 404, body = contracts::Problem)
     )
@@ -246,6 +349,7 @@ pub(crate) async fn activate_revision(
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
     Path((_pid, did, rid_activate)): Path<(String, String, String)>,
+    request: Option<Json<ActivateRevisionRequest>>,
 ) -> Result<Json<RevisionListResponse>, ApiError> {
     require_write(scope.role, &trace)?;
     let document = parse_document(&did, &trace)?;
@@ -262,6 +366,7 @@ pub(crate) async fn activate_revision(
             scope.project,
             document,
             revision,
+            request.map(|Json(request)| request),
             Some(trace.0.clone()),
         )
         .await

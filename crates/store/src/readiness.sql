@@ -12,6 +12,7 @@ SELECT current_user::text, COALESCE(
     AND has_table_privilege('corpus.import_line', 'SELECT')
     AND has_table_privilege('corpus.import_source', 'SELECT')
     AND has_table_privilege('corpus.import_revision_alias', 'SELECT')
+    AND has_column_privilege('corpus.document', 'updated_at', 'UPDATE')
     AND has_column_privilege('corpus.index_build', 'target_chunks', 'SELECT')
     AND has_column_privilege('corpus.document_revision', 'parse_epoch', 'SELECT')
     AND has_column_privilege('corpus.parse_run', 'parse_epoch', 'SELECT')
@@ -25,6 +26,10 @@ SELECT current_user::text, COALESCE(
     AND CASE current_user
         WHEN 'systivra_app' THEN
             has_column_privilege('core.app_user', 'scim_version', 'UPDATE')
+            AND has_column_privilege('core.app_user', 'scim_deleted_at', 'SELECT')
+            AND has_column_privilege('core.app_user', 'scim_deleted_at', 'UPDATE')
+            AND has_table_privilege('core.external_identity', 'DELETE')
+            AND has_table_privilege('core.external_group_member', 'DELETE')
             AND has_column_privilege('core.external_group', 'scim_version', 'UPDATE')
             AND has_table_privilege('core.session', 'INSERT')
             AND has_table_privilege('corpus.ingest_receipt', 'SELECT')

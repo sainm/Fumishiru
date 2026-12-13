@@ -50,10 +50,7 @@ impl ApiError {
         }
         api_error
     }
-}
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
+    pub(crate) fn into_problem(self) -> Problem {
         let mut p = Problem::new(self.code, self.trace_id);
         if let Some(d) = self.detail {
             p = p.with_detail(d);
@@ -62,13 +59,19 @@ impl IntoResponse for ApiError {
             p = p.with_errors(self.errors);
         }
 
+        p
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
         let status =
             StatusCode::from_u16(self.code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
 
         (
             status,
             [(header::CONTENT_TYPE, Problem::CONTENT_TYPE)],
-            axum::Json(p),
+            axum::Json(self.into_problem()),
         )
             .into_response()
     }

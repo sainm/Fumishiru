@@ -127,6 +127,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libargon2-1
           python3 scripts/knowledge-release-smoke.py --base http://localhost:3000 --seed-compose
+          FUMISHIRU_DISPOSABLE_COMPOSE=1 python3 scripts/knowledge-edition-acceptance.py --compose --base http://localhost:3000
           FUMISHIRU_DISPOSABLE_COMPOSE=1 python3 scripts/bulk-import-smoke.py --compose --base http://localhost:3000
       - name: Restore encrypted 036 and current fixtures into isolated PG16, Neo4j, API and worker
         run: |
@@ -141,16 +142,24 @@ jobs:
             apt-get install -y --no-install-recommends python3 openssl git
             cd /source
             runuser -u postgres -- env PATH="/usr/lib/postgresql/16/bin:/usr/bin:/bin" \
-              FUMISHIRU_DRILL_DIR=/tmp/fixtures PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_backup_integrity.py -v
+              FUMISHIRU_DRILL_DIR=/tmp/fixtures FUMISHIRU_DRILL_WORKER=/usr/local/bin/drill-worker PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_backup_integrity.py -v
           ')"
           trap 'docker rm -fv "$generator" >/dev/null; rm -rf -- "$fixture_root"' EXIT
+          docker cp "$(docker compose ps -q worker):/usr/local/bin/fumishiru-worker" "$fixture_root/drill-worker"
+          docker cp "$fixture_root/drill-worker" "$generator:/usr/local/bin/drill-worker"
           docker start -a "$generator"
           test "$(docker inspect -f '{{.State.ExitCode}}' "$generator")" = 0
           docker cp "$generator:/tmp/fixtures/." "$fixture_root/"
+          failed=0
           for version in 036 current; do
-            BACKUP_ENCRYPTION_KEY="$FUMISHIRU_DRILL_KEY" ./scripts/restore-drill.sh "$fixture_root/$version"
-            cp data/phase8/restore-drill.json "$RUNNER_TEMP/restore-$version.json"
+            if BACKUP_ENCRYPTION_KEY="$FUMISHIRU_DRILL_KEY" ./scripts/restore-drill.sh "$fixture_root/$version"; then
+              cp data/phase8/restore-drill.json "$RUNNER_TEMP/restore-$version.json"
+            else
+              echo "::error::Restore failed: $version"
+              failed=1
+            fi
           done
+          exit "$failed"
       - name: deployment logs
         if: failure()
         run: docker compose logs --no-color
@@ -196,6 +205,7 @@ jobs:
           npm run check:ui:search-evidence
           npm run check:ui:knowledge
           npm run check:ui:ux
+          npm run check:ui:graph-review
           node scripts/ui-check-iam.mjs
           node scripts/check-pdf-match.mjs
 

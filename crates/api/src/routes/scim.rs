@@ -3,7 +3,7 @@
 //! Bearer は `SCIM_BEARER_TOKEN`。未設定なら 404（機能を隠す）。
 //! IdP からのユーザー作成・無効化、グループとロールの同期に使う。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -187,81 +187,111 @@ fn scim_group(group: &app::ScimGroupRow) -> Value {
     value
 }
 
+fn member_ids(value: &Value) -> Result<BTreeSet<UserId>, &'static str> {
+    value
+        .as_array()
+        .ok_or("members must be an array")?
+        .iter()
+        .map(|item| {
+            item.get("value")
+                .and_then(Value::as_str)
+                .and_then(user_id)
+                .ok_or("member value must be a user id")
+        })
+        .collect()
+}
+
+/// RFC 7644 の members[value eq "…"] のみ。条件を解釈できない場合に全件削除しない。
+fn member_selector(path: &str) -> Option<UserId> {
+    let (attr, predicate) = path.strip_suffix(']')?.split_once('[')?;
+    let (field, rest) = predicate.trim().split_once(char::is_whitespace)?;
+    let (op, literal) = rest.trim_start().split_once(char::is_whitespace)?;
+    if !attr.trim().eq_ignore_ascii_case("members")
+        || !field.eq_ignore_ascii_case("value")
+        || !op.eq_ignore_ascii_case("eq")
+    {
+        return None;
+    }
+    user_id(&serde_json::from_str::<String>(literal.trim()).ok()?)
+}
+
+fn apply_group_attribute(
+    current: &mut Value,
+    members: &mut BTreeSet<UserId>,
+    op: &str,
+    path: &str,
+    value: Option<&Value>,
+) -> Result<(), String> {
+    if path.eq_ignore_ascii_case("members") {
+        match (op, value) {
+            ("remove", None) => members.clear(),
+            ("remove", Some(v)) => {
+                for id in member_ids(v)? {
+                    members.remove(&id);
+                }
+            }
+            ("add", Some(v)) => members.extend(member_ids(v)?),
+            ("replace", Some(v)) => *members = member_ids(v)?,
+            _ => return Err("members value is required".into()),
+        }
+    } else if op == "remove" {
+        let id = member_selector(path).ok_or("unsupported member selector")?;
+        members.remove(&id);
+    } else if path.eq_ignore_ascii_case("displayName") {
+        current["displayName"] = value.cloned().ok_or("displayName value is required")?;
+    } else if path.eq_ignore_ascii_case(ROLE_EXTENSION)
+        || path.eq_ignore_ascii_case(&format!("{ROLE_EXTENSION}.role"))
+        || path.eq_ignore_ascii_case(&format!("{ROLE_EXTENSION}:role"))
+    {
+        let role = value
+            .and_then(|v| v.as_str().or_else(|| v.get("role")?.as_str()))
+            .ok_or("role value is required")?;
+        current[ROLE_EXTENSION]["role"] = json!(role);
+    } else {
+        return Err("unsupported or immutable group attribute".into());
+    }
+    Ok(())
+}
+
 fn apply_group_patch(current: &mut Value, body: &Value) -> Result<(), String> {
     let operations = body
         .get("Operations")
         .and_then(Value::as_array)
-        .ok_or_else(|| "Operations is required".to_owned())?;
+        .filter(|ops| !ops.is_empty())
+        .ok_or("Operations is required")?;
+    let mut members = member_ids(&current["members"])?;
     for operation in operations {
         let op = operation
             .get("op")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
-        let path = operation.get("path").and_then(Value::as_str).unwrap_or("");
-        let value = operation.get("value");
-        if path.is_empty() {
-            let Some(object) = value.and_then(Value::as_object) else {
-                return Err("patch value must be an object".into());
-            };
-            for (key, item) in object {
-                if key == "members" {
-                    current["members"] = item.clone();
-                } else if key == "displayName" {
-                    current["displayName"] = item.clone();
-                } else if key == "externalId" || key == "id" {
-                    return Err(format!("{key} is immutable"));
-                } else if key == ROLE_EXTENSION {
-                    if let Some(role) = item.get("role") {
-                        current[ROLE_EXTENSION]["role"] = role.clone();
-                    }
-                }
-            }
-            continue;
+        if !matches!(op.as_str(), "add" | "replace" | "remove") {
+            return Err("unsupported group operation".into());
         }
-        if path.eq_ignore_ascii_case("displayName") && matches!(op.as_str(), "replace" | "add") {
-            current["displayName"] = value.cloned().ok_or("displayName value is required")?;
-        } else if path.eq_ignore_ascii_case("members") {
-            let incoming: Vec<Value> = value
-                .and_then(Value::as_array)
-                .cloned()
-                .ok_or("members value is required")?;
-            let mut members = current["members"].as_array().cloned().unwrap_or_default();
-            match op.as_str() {
-                "add" => {
-                    for member in incoming {
-                        if !members
-                            .iter()
-                            .any(|existing| existing.get("value") == member.get("value"))
-                        {
-                            members.push(member);
-                        }
-                    }
+        let value = operation.get("value");
+        match operation.get("path") {
+            None if op != "remove" => {
+                let object = value
+                    .and_then(Value::as_object)
+                    .filter(|obj| !obj.is_empty())
+                    .ok_or("patch value must be an object")?;
+                for (key, item) in object {
+                    apply_group_attribute(current, &mut members, &op, key, Some(item))?;
                 }
-                "remove" => {
-                    for member in &incoming {
-                        let id = member.get("value").and_then(Value::as_str);
-                        members
-                            .retain(|existing| existing.get("value").and_then(Value::as_str) != id);
-                    }
-                }
-                "replace" => members = incoming,
-                _ => return Err("unsupported members operation".into()),
             }
-            current["members"] = Value::Array(members);
-        } else if path.eq_ignore_ascii_case(ROLE_EXTENSION)
-            || path.eq_ignore_ascii_case(&format!("{ROLE_EXTENSION}.role"))
-        {
-            let role = match value {
-                Some(Value::String(role)) => json!(role),
-                Some(other) => other.get("role").cloned().ok_or("role value is required")?,
-                None => return Err("role value is required".into()),
-            };
-            current[ROLE_EXTENSION]["role"] = role;
-        } else {
-            return Err(format!("unsupported patch path: {path}"));
+            Some(Value::String(path)) => {
+                apply_group_attribute(current, &mut members, &op, path.trim(), value)?;
+            }
+            _ => return Err("patch path is required".into()),
         }
     }
+    current["members"] = Value::Array(
+        members
+            .into_iter()
+            .map(|id| json!({"value":id.to_string()}))
+            .collect(),
+    );
     Ok(())
 }
 
@@ -585,6 +615,7 @@ fn directory_error(trace: &TraceId, error: app::AuthError) -> Response {
             scim_error(trace, 409, "directory requires one active project")
         }
         app::AuthError::Duplicate => scim_error(trace, 409, "resource already exists"),
+        app::AuthError::UnknownMember => scim_error(trace, 400, "member not found"),
         app::AuthError::Store(e) => {
             tracing::error!(error = %e, "directory operation failed");
             scim_error(trace, 500, "directory operation failed")
@@ -748,17 +779,7 @@ pub(crate) async fn delete_user(
     if !if_match_ok(&headers, &resource_tag(&scim_user(&current))) {
         return scim_error(&trace, 412, "If-Match does not match");
     }
-    match state
-        .app
-        .update_scim_user(
-            &current,
-            &current.display_name,
-            current.email.as_deref(),
-            false,
-            trace.as_str(),
-        )
-        .await
-    {
+    match state.app.delete_scim_user(&current, trace.as_str()).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => directory_error(&trace, e),
     }
@@ -796,29 +817,28 @@ fn group_payload(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| scim_error(trace, 400, "displayName is required"))?;
-    let external_id = body
-        .get("externalId")
-        .and_then(Value::as_str)
-        .unwrap_or(display_name)
-        .to_owned();
+    let external_id = match body.get("externalId") {
+        None => display_name.to_owned(),
+        Some(value) => value
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| scim_error(trace, 400, "externalId is required"))?
+            .to_owned(),
+    };
     let role_value = body
         .get(ROLE_EXTENSION)
         .and_then(|extension| extension.get("role"))
         .and_then(Value::as_str)
         .unwrap_or("VIEWER");
     let role = Role::parse(role_value).ok_or_else(|| scim_error(trace, 400, "unknown role"))?;
-    let mut members = Vec::new();
-    if let Some(values) = body.get("members").and_then(Value::as_array) {
-        for value in values {
-            let Some(raw) = value.get("value").and_then(Value::as_str) else {
-                return Err(scim_error(trace, 400, "member value is required"));
-            };
-            let Some(id) = user_id(raw) else {
-                return Err(scim_error(trace, 400, "member value is not a user id"));
-            };
-            members.push(id);
-        }
-    }
+    let members = body
+        .get("members")
+        .map(member_ids)
+        .transpose()
+        .map_err(|msg| scim_error(trace, 400, msg))?
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     Ok((external_id, display_name.to_owned(), role, members))
 }
 
@@ -849,11 +869,23 @@ async fn save_group(
         }
         external_id.clone_from(&existing.external_id);
     }
+    // 新規作成時に明示された外部 ID のみ、検証先 issuer にひも付ける。
+    // 既存のグループや表示名だけの登録を暗黙に OIDC の権限へ転用しない。
+    let provider = current
+        .map(|row| row.provider.as_str())
+        .or_else(|| {
+            body.get("externalId")?;
+            state
+                .oidc
+                .as_ref()
+                .map(|oidc| oidc.config().issuer.as_str())
+        })
+        .unwrap_or("*");
     match state
         .app
         .save_scim_group(
             current,
-            &external_id,
+            (provider, &external_id),
             &display_name,
             role,
             &members,

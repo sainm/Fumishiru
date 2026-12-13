@@ -136,6 +136,8 @@ pub struct JobHistoryEntry {
     pub document_title: Option<String>,
     pub can_cancel: bool,
     pub can_retry: bool,
+    /// RETRY / REPLACE_SOURCE / SPLIT_SOURCE / REINDEX / CHECK_SETTINGS / SUPERSEDED.
+    pub next_action: Option<String>,
     pub retry_job_id: Option<uuid::Uuid>,
 }
 
@@ -155,7 +157,16 @@ pub struct ImportLine {
     pub child_job_id: Option<uuid::Uuid>,
     pub child_status: Option<String>,
     pub error: Option<JobErrorItem>,
+    /// First retry, retained for backwards-compatible audit links.
     pub retry_job_id: Option<uuid::Uuid>,
+    /// Current result of the last linked parse, not a mutation of registration status.
+    pub effective_job_id: Option<uuid::Uuid>,
+    pub effective_status: Option<String>,
+    pub effective_error: Option<JobErrorItem>,
+    pub attempt_count: i32,
+    pub coverage: Option<serde_json::Value>,
+    pub can_retry: bool,
+    pub next_action: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

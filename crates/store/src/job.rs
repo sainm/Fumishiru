@@ -17,6 +17,13 @@ const KNOWLEDGE_JOBS: &[&str] = &[
     "GRAPH_REBUILD",
 ];
 
+/// Direct document requests must not queue behind a bulk import or its children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobLane {
+    Interactive,
+    Background,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelOutcome {
     Immediate,
@@ -292,6 +299,15 @@ impl Store {
         tx: &mut Tx<'_>,
         worker_id: &str,
     ) -> Result<Option<JobRow>, StoreError> {
+        self.claim_job_in_lane(tx, worker_id, None).await
+    }
+
+    pub async fn claim_job_in_lane(
+        &self,
+        tx: &mut Tx<'_>,
+        worker_id: &str,
+        lane: Option<JobLane>,
+    ) -> Result<Option<JobRow>, StoreError> {
         let row = sqlx::query(
             "UPDATE core.job
                 SET status = 'RUNNING',
@@ -302,7 +318,9 @@ impl Store {
               WHERE id = (
                 SELECT id FROM core.job
                  WHERE status IN ('PENDING', 'QUEUED') AND kind = ANY($2::text[])
-                 ORDER BY priority DESC, created_at
+                   AND ($3::boolean IS NULL OR
+                        $3 = (kind='DOCUMENT_PARSE' AND NOT (input ? 'parent_job')))
+                 ORDER BY priority DESC, created_at, id
                  LIMIT 1
                  FOR UPDATE SKIP LOCKED
               )
@@ -311,6 +329,7 @@ impl Store {
         )
         .bind(worker_id)
         .bind(KNOWLEDGE_JOBS)
+        .bind(lane.map(|lane| lane == JobLane::Interactive))
         .fetch_optional(&mut **tx)
         .await?;
 

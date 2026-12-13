@@ -135,9 +135,41 @@ try {
   assert.equal(sourceValue, "Document", "セル押下で始点が入る");
 
   // ── 破棄: 公開版は変わらない
+  assert.ok(await page.getByRole("button", { name: "この版を公開" }).isDisabled());
+  await page.getByRole("button", { name: "取消", exact: true }).click();
   await page.getByRole("button", { name: "編集を閉じる" }).click();
-  const latest = await (await context.request.get(draftUrl)).json();
+  let latest = await (await context.request.get(draftUrl)).json();
   assert.equal(latest.id,initial.id);
+  // 自由定義の非表示項目。スキーマだけの変更も ETag を更新する。
+  const schema = { type: "object", properties: { trace: { type: "string" } } };
+  for (const [key, name, flag] of [
+    ["entity_types", "E2E_TYPE", "is_abstract"], ["relation_types", "E2E_REL", "is_transitive"],
+  ]) {
+    const endpoint = draftUrl.replace(/draft$/, key.replace("_", "-"));
+    const put = async (suffix, data, status = 200) => {
+      const res = await context.request.put(endpoint + suffix, {
+        headers: { "If-Match": latest.draft_etag }, data,
+      });
+      assert.equal(res.status(), status);
+      if (status !== 200) return;
+      const saved = await res.json();
+      assert.notEqual(saved.draft_etag, latest.draft_etag);
+      latest = saved;
+    };
+    const current = () => latest[key].find((item) => item.name === name);
+    await put("", { ...current(), [flag]: true });
+    await put("", { ...current(), properties_schema: schema });
+    const edit = { ...current(), display_name_ja: "表示の変更", [flag]: false, properties_schema: {} };
+    await put("?create_only=true", edit, 400);
+    await put("?create_only=false", edit);
+    assert.equal(current().display_name_ja, "表示の変更");
+    assert.equal(current()[flag], true);
+    assert.deepEqual(current().properties_schema, schema);
+    if (key === "relation_types") {
+      await put("", { ...current(), properties_schema: undefined, display_name_ja: "旧版からの変更" });
+      assert.deepEqual(current().properties_schema, schema);
+    }
+  }
   // 同じ草稿を開いた二人が同時に変更。後続の保存は競合になり、先着した変更だけが残る。
   const writes = await Promise.all(["E2E_LEFT", "E2E_RIGHT"].map((name) =>
     context.request.put(draftUrl.replace(/draft$/, "entity-types"), {

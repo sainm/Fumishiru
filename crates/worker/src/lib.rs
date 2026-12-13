@@ -10,3 +10,4 @@ mod scheduler;
 pub mod xlsx;
 
 pub use job::run;
+pub use scheduler::{recover, run_lane};

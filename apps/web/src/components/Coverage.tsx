@@ -23,8 +23,17 @@ export function coverageOf(job: JobResponse) {
 }
 
 export function CoverageNote({ job }: { job: JobResponse }) {
+  return <ExtractionNote source={{coverage: coverageOf(job)}} />;
+}
+
+export function ExtractionNote({ source, showUnknown = false }: {
+  source: object; showUnknown?: boolean;
+}) {
   const { t } = useT();
-  const coverage = coverageOf(job);
+  const coverage = (source as {coverage?: Coverage | null}).coverage;
+  if (showUnknown && coverage?.needs_review == null) {
+    return <span className="muted extraction-unknown">{t("daily.unknown")}</span>;
+  }
   if (!coverage?.needs_review) return null;
   return <details className="coverage-note">
     <summary>{t("ux.review")} · {t("ux.coverage", {
@@ -33,9 +42,9 @@ export function CoverageNote({ job }: { job: JobResponse }) {
     })}</summary>
     <p>{t("ux.checkOriginal")}</p>
     {coverage.warnings_truncated && <p>{t("ux.sample", {
-      shown: coverage.warnings.length, total: coverage.warnings_total,
+      shown: coverage.warnings?.length ?? 0, total: coverage.warnings_total,
     })}</p>}
-    <ul>{coverage.warnings.map(({ code, locator }, index) => (
+    <ul>{coverage.warnings?.map(({ code, locator }, index) => (
       <li key={index}>
         {Object.hasOwn(labels, code) ? t(labels[code]) : code} · {[
           locator.page && t("search.page") + " " + locator.page,

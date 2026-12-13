@@ -63,6 +63,10 @@ export function SearchPage({
   const initialQuery = searchParams.get("q") ?? "";
   const initialType = (searchParams.get("type") as DocType | null) ?? "";
   const revisionFilter = searchParams.get("revision") ?? "";
+  const scopedDocument = searchParams.get("document") ?? "";
+  const revisionLocation = revisionFilter && scopedDocument
+    ? `/projects/${pid}/documents/${encodeURIComponent(scopedDocument)}?${new URLSearchParams({ revision: revisionFilter })}`
+    : "";
   const [query, setQuery] = useState(initialQuery);
   const [docType, setDocType] = useState<DocType | "">(initialType);
   const [inspect, setInspect] = useState(searchParams.get("inspect") === "1");
@@ -76,6 +80,13 @@ export function SearchPage({
   const notices = degraded.filter((reason) =>
     !["bbox_unavailable", "embedding_local_fallback", "rerank_local_heuristic"].includes(reason) &&
     !reason.startsWith("graph_duplicate_skipped:") && !reason.startsWith("below_similarity_threshold:"));
+  const noticeLabel = (reason: string) => {
+    const [key, count] = reason.split(":");
+    if (key === "extraction_partial") return t("search.extractionPartial", { count: Number(count) });
+    if (key === "extraction_unknown") return t("search.extractionUnknown", { count: Number(count) });
+    if (key === "historical_model") return t("search.historicalModel");
+    return Object.hasOwn(DEGRADED_LABELS, reason) ? t(DEGRADED_LABELS[reason]) : t("search.limited");
+  };
   const limited = notices.some((reason) => !reason.startsWith("historical_model:"));
   // Older servers did not attest text matches. Never label them as verified.
   const directCount = response?.chunks.filter((row) =>
@@ -166,6 +177,7 @@ export function SearchPage({
     next.set("q", query.trim());
     if (docType) next.set("type", docType);
     if (revisionFilter) next.set("revision", revisionFilter);
+    if (revisionFilter && scopedDocument) next.set("document", scopedDocument);
     if (inspect) next.set("inspect", "1");
     if (rerank) next.set("rerank", "1");
 
@@ -289,6 +301,9 @@ export function SearchPage({
               {t("search.revisionScoped")}: {revisionFilter.slice(0, 8)}
             </span>
           ) : null}
+          {revisionLocation && <Link className="btn btn-secondary" to={revisionLocation}>
+            {t("search.scopedEditionDetails")}
+          </Link>}
           <input
             className="input search-query"
             aria-label={t("search.title")}
@@ -340,9 +355,7 @@ export function SearchPage({
 
       {notices.length > 0 && (
         <div className="page-notice" role="status">
-          {[...new Set(notices.map((reason) => reason.startsWith("historical_model:")
-            ? t("search.historicalModel")
-            : Object.hasOwn(DEGRADED_LABELS, reason) ? t(DEGRADED_LABELS[reason]) : t("search.limited")))].join(" ")}
+          {[...new Set(notices.map(noticeLabel))].join(" ")}
         </div>
       )}
       {inspect && response ? (

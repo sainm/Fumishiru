@@ -286,9 +286,12 @@ def matches(result: dict, expected: dict) -> bool:
         if locator.get("kind") != "xlsx" or locator.get("sheet") != expected.get("sheet"):
             return False
         if "row" in expected:
-            rows = locator.get("rows") or [0, 0]
-            if not (rows[0] <= expected["row"] <= rows[1]):
-                return False
+            # A containing region is not proof of a matching row.
+            return any(
+                row.get("row") == expected["row"] and row.get("sheet") == expected["sheet"]
+                and row.get("range") and row.get("evidence_id")
+                for row in locator.get("matched_rows", [])
+            )
         return True
     if kind == "docx":
         if locator.get("kind") != "docx":

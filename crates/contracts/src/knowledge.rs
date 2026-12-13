@@ -232,6 +232,8 @@ pub struct TreeNode {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TreeResponse {
+    /// parent 指定時だけ、同じ版で照合した節を返す。子を持たない節も識別できる。
+    pub parent_node: Option<TreeNode>,
     pub nodes: Vec<TreeNode>,
     pub next_cursor: Option<String>,
     pub truncated: bool,

@@ -74,8 +74,10 @@ async fn stale_parse_claim_cannot_write_and_cancel_is_atomic() {
     store::commit(tx).await.unwrap();
     let first = app.claim_next_job().await.unwrap().unwrap();
     assert_eq!(first.id, job.id);
-    let first_target = ParseTarget::from_job(&first).unwrap();
-    app.begin_parse(&first_target, false).await.unwrap();
+    let mut first_target = ParseTarget::from_job(&first).unwrap();
+    app.begin_parse(&mut first_target, &json!({"parser":"fixture"}))
+        .await
+        .unwrap();
     assert_eq!(app.requeue_stalled_jobs(-1).await.unwrap(), (1, 0));
     let second = app.claim_next_job().await.unwrap().unwrap();
     assert_eq!(second.id, first.id);
@@ -104,11 +106,16 @@ async fn stale_parse_claim_cannot_write_and_cancel_is_atomic() {
         )
         .await,
     );
-    assert_lost(app.begin_parse(&first_target, false).await);
+    assert_lost(
+        app.begin_parse(&mut first_target, &json!({"parser":"fixture"}))
+            .await,
+    );
     assert_lost(app.finish_parse_success(&first_target, 9, 9).await);
 
-    let target = ParseTarget::from_job(&second).unwrap();
-    app.begin_parse(&target, false).await.unwrap();
+    let mut target = ParseTarget::from_job(&second).unwrap();
+    app.begin_parse(&mut target, &json!({"parser":"fixture"}))
+        .await
+        .unwrap();
     let page = ParsePage {
         page: 1,
         nodes: &[],
@@ -119,9 +126,29 @@ async fn stale_parse_claim_cannot_write_and_cancel_is_atomic() {
     };
     assert_lost(app.save_parse_page(&first_target, &page).await);
     app.save_parse_page(&target, &page).await.unwrap();
+    let (seq, cursor) = app
+        .load_checkpoint(project, second.claim())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(seq, 1);
+    assert_eq!(cursor["page"], 1);
+    assert_eq!(cursor["chunks_done"], 0);
+    assert_eq!(cursor["files_total"], 1);
+    assert_eq!(cursor["plan_hash"].as_str().unwrap().len(), 64);
+    let mut reloaded = ParseTarget::from_job(&second).unwrap();
     assert_eq!(
-        app.load_checkpoint(project, second.claim()).await.unwrap(),
-        Some((1, json!({"page": 1, "chunks_done": 0})))
+        app.begin_parse(&mut reloaded, &json!({"parser":"changed"}))
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(app.save_parse_page(&reloaded, &page).await.is_err());
+    assert_eq!(
+        app.begin_parse(&mut reloaded, &json!({"parser":"fixture"}))
+            .await
+            .unwrap(),
+        Some((1, 0))
     );
     let mut tx = api_store.begin_scoped(project).await.unwrap();
     assert_eq!(
@@ -197,9 +224,12 @@ async fn stale_parse_claim_cannot_write_and_cancel_is_atomic() {
                 worker = app.claim_next_job().await.unwrap().unwrap();
             }
         }
-        app.begin_parse(&ParseTarget::from_job(&worker).unwrap(), false)
-            .await
-            .unwrap();
+        app.begin_parse(
+            &mut ParseTarget::from_job(&worker).unwrap(),
+            &json!({"parser":"fixture"}),
+        )
+        .await
+        .unwrap();
         if cancellation {
             let mut tx = api_store.begin_scoped(project).await.unwrap();
             assert_eq!(

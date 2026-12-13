@@ -35,7 +35,7 @@ pub enum PptxError {
 impl PptxError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Broken(_) => "E-PARSE-001",
+            Self::Broken(_) => "E-PPTX-002",
             Self::Empty => "E-PPTX-001",
         }
     }

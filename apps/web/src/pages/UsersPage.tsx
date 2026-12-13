@@ -38,6 +38,8 @@ function ProjectMembers({
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [pending, setPending] = useState<{ member: MemberSummary; role: string } | null>(null);
+  const sourceOnly = pending && pending.member.role === pending.role;
+  const directoryCount = members.filter((m) => m.role_source === "SCIM").length;
   const roleLabel = (role: string) => t(`role.${role}` as MessageKey);
   const activeOwners = members.filter((m) => m.is_active && m.role === "OWNER").length;
   const isLast = (m: MemberSummary) => m.is_active && m.role === "OWNER" && activeOwners === 1;
@@ -73,9 +75,10 @@ function ProjectMembers({
     setBusy(member.user_id);
     setNotice(null);
     try {
-      await updateMemberRole(project.project_id, member.user_id, role);
-      setNotice(t("users.updated", { name: member.display_name, role: roleLabel(role) }));
-      if (member.user_id === userId && onMembershipChange) {
+      const preserveRole = member.role === role;
+      await updateMemberRole(project.project_id, member.user_id, role, preserveRole);
+      setNotice(t(preserveRole ? "users.sourceUpdated" : "users.updated", { name: member.display_name, role: roleLabel(role) }));
+      if (!preserveRole && member.user_id === userId && onMembershipChange) {
         onMembershipChange();
         return;
       }
@@ -112,13 +115,20 @@ function ProjectMembers({
         </div>
       </div>
 
+      {!loading && !error && members.length > 0 && (
+        <p className="faint" role="status">
+          {directoryCount > 0
+            ? t("users.manualPending", { count: directoryCount })
+            : t("users.manualReady")}
+        </p>
+      )}
       {pending && (
-        <Modal title={t("users.confirm")} onClose={() => setPending(null)}>
+        <Modal title={t(sourceOnly ? "users.toManual" : "users.confirm")} onClose={() => setPending(null)}>
           <p>{project.project_name} · {pending.member.display_name} ({pending.member.login_id})</p>
-          <p><strong>{roleLabel(pending.member.role)} → {roleLabel(pending.role)}</strong></p>
+          <p><strong>{sourceOnly ? t("users.preserve", { role: roleLabel(pending.role) }) : roleLabel(pending.member.role) + " → " + roleLabel(pending.role)}</strong></p>
           {pending.member.role_source === "SCIM" && <p>{t("users.manualWarning")}</p>}
-          {pending.role === "OWNER" && <p>{t("users.ownerWarning")}</p>}
-          {pending.member.user_id === userId && <p>{t("users.selfWarning")}</p>}
+          {!sourceOnly && pending.role === "OWNER" && <p>{t("users.ownerWarning")}</p>}
+          {!sourceOnly && pending.member.user_id === userId && <p>{t("users.selfWarning")}</p>}
           <button className="btn btn-primary" onClick={() => changeRole(pending.member, pending.role)}>
             {t("users.apply")}
           </button>
@@ -153,13 +163,25 @@ function ProjectMembers({
                     <td>{member.display_name}</td>
                     <td className="faint">{member.email ?? "—"}</td>
                     <td>{member.is_active ? t("users.active") : t("users.inactive")}</td>
-                    <td>{member.role_source === "SCIM" ? t("users.directory") : member.role_source === "MANUAL" ? t("users.manual") : "—"}</td>
+                    <td>
+                      {member.role_source === "SCIM" ? (
+                        <>
+                          <span>{t("users.directory")}</span>
+                          {canEdit && (
+                            <div><button className="btn btn-sm" disabled={!!busy || !!error}
+                              onClick={() => setPending({ member, role: member.role })}>
+                              {t("users.toManual")}
+                            </button></div>
+                          )}
+                        </>
+                      ) : member.role_source === "MANUAL" ? t("users.manual") : "—"}
+                    </td>
                     <td>
                       <select
                         className="select"
                         value={member.role}
                         aria-label={member.display_name + " " + t("users.role")}
-                        disabled={!canEdit || !!busy || isLast(member) || !member.is_active}
+                        disabled={!canEdit || !!busy || !!error || isLast(member) || !member.is_active}
                         onChange={(event) => setPending({ member, role: event.target.value })}
                       >
                         {ROLES.map((role) => (

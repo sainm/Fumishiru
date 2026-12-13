@@ -47,7 +47,10 @@ try {
   const searchHref = await page.locator(".revision-row a", { hasText: "この版で検索" }).first().getAttribute("href");
   assert.ok(searchHref && searchHref.includes("revision="), searchHref || "");
 
+  const oldEdition = await page.locator(".revision-row", { hasText: "SUPERSEDED" }).first().locator("td").first().innerText();
   await page.getByRole("button", { name: "この版を最新に" }).first().click();
+  await page.locator('[role="dialog"] button.btn-primary').click();
+  await page.locator(".revision-row", { hasText: "CURRENT" }).getByText(oldEdition, {exact:true}).first().waitFor();
   await page.waitForFunction(
     () => {
       const rows = [...document.querySelectorAll(".revision-row")];

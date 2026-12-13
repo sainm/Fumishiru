@@ -33,7 +33,7 @@ export FUMISHIRU_DATA_DIR=/srv/fumishiru/data BACKUP_ROOT=/srv/backup/fumishiru
 ```
 
 実行条件: PostgreSQL 16 サーバーと同じ 16 系の `pg_dump` / `psql`、Python 3.12 以上、
-tar、OpenSSL。専用のバックアップユーザーを使い、全プロジェクトの読み取りを確認する。
+OpenSSL。専用のバックアップユーザーを使い、全プロジェクトの読み取りを確認する。
 `FUMISHIRU_DATA_DIR` は API / worker が実際に使う原本領域を指定する。Compose の
 `appdata` はホストの `./data` とは別物である。原本と `BACKUP_ROOT` を重ねない。
 PG18 の既存データを PG16 のサーバーで直接起動しない。
@@ -53,14 +53,22 @@ object_key / サイズ / SHA-256 と照合する。更新と競合して欠落�
 書き込みを止めて再実行する。途中世代は公開しない。旧形式は自動保持整理から除外する。
 未完了の一括取込は、同じ DB スナップショットが参照する確定済み一覧 JSON と
 登録前の原本もすべてアーカイブから読み直し、プロジェクト・ダイジェストを検証する。
-`bulk input not frozen` は受付処理中のため、入力の固定が終わるまで待ち、再取得する。
+ダンプと同じ時点の参照一覧で原本を選択する。作業中の受付フォルダーや登録されていない
+アップロード、設定ファイルは対象外であり、必要なら運用側で別に保存する。
+`bulk input not frozen` の場合のみ、古い読取トランザクションを閉じてから新たな時点で再取得する。
+既定の待機は 30、60、120 秒。`BACKUP_PREFLIGHT_RETRIES`（追加 0～10 回）と
+`BACKUP_PREFLIGHT_DELAY_SEC`（初回 1～300 秒、以後は倍増、上限 300 秒）で変更する。
+上限到達時は異常終了する。明細の不備・原本の欠落・ハッシュ不一致は待たずに停止する。
+新規世代では、さらに `resume` でジョブ本体・チェックポイント・索引構築と、存在する場合は
+取込明細の件数と全行のハッシュを保存し、復元後に照合する。この項目がない旧 v2 世代は
+従来の照合範囲のままであり、中断した取込の再開を証明しない。
 バックアップ失敗時は前回の正常世代を保全する。旧方式の再開できないジョブは移行手順に従う。
 SHA-256 は破損検知用であり、manifest の真正性を保証しない。信頼できる保管先を使用する。
 
 031 以降の旧版は、作成済みの表だけを版別に照合する。例: 033 には検索実行表と
 チャンク関係表はまだない。片方だけの検索実行表、台帳に記録された DDL の欠落、
 既知の版の飛び越しは成功扱いにしない。`verified_through` は代表オブジェクトを確認した範囲であり、
-欠けている適用台帳の自動補完には使わない。
+欠けている適用台帳の自動補完には使わない。050 はディレクトリ削除時刻、051 は文書更新時刻の列まで検査する。
 
 Neo4j は PG からの導出物なので含めない。復旧時に `graph/rebuild` で作り直す。
 
@@ -92,6 +100,22 @@ DB 単体の PITR が成功しても、原本や設定が欠ける時点はサ�
   セッションをまたいで漏れ、RLS が無意味になる）。
 
 ## 2. 復旧訓練
+
+CI では 036・現行の暗号化済み世代をそれぞれ復元する。一方が失敗しても他方を検査し、
+いずれかが失敗すれば不合格とする。署名付きアップロード URL は相対パスを使用し、
+Docker が割り当てた一時ポートと同じオリジンでのみ受け付ける。
+
+中断再開の試験には同じビルドの worker を使う。以下は隔離した一時 PG16 のみを作成する。
+実データの復元時に、保留した既存ジョブを試験目的で動かしてはならない。
+
+```sh
+FUMISHIRU_DRILL_WORKER="$PWD/target/debug/fumishiru-worker" python3 scripts/test_backup_integrity.py -v
+```
+
+現行版の試験では日本語 DOCX 2 件と不備 1 件を固定し、1 行目とチェックポイントの確定後に
+worker を強制終了する。暗号化・別 DB への復元後、受付フォルダーなしで同じジョブを再開し、
+1 行目の文書 ID・版 ID・子ジョブ ID の不変、2 件の解析完了、不備の保持、二重登録なしを検査する。
+環境変数を省略した試験はダンプ・原本の整合性検査であり、worker 再開の検証にはならない。
 
 Docker、curl、Python 3.12 以上、OpenSSL と信頼できる v2 世代を使用する。
 暗号化時は `BACKUP_ENCRYPTION_KEY` を秘密管理から渡す。本番アカウントや SSO は使わない。
@@ -204,6 +228,10 @@ OIDC_ROLE_MODE=directory
 - 一部だけ設定すると API は起動に失敗する（無効のまま動く事故を防ぐ）。
 - **権限の設定元を決める**：既定の `directory` は有効なプロジェクト 1 件でのみ、既存の同期所属をグループにより再評価する。ログイン自体は新規所属を作らない。SCIM の明示的なグループ割当と手動付与を区別する。
 - **複数プロジェクトで手動付与する場合**：所属を棚卸しし、手動管理する既存の所属と Owner を確認する。グループ同期を停止し、`OIDC_ROLE_MODE=manual` を設定して API を再起動する。紐付け済みで有効な所属が 1 件以上あり、すべて MANUAL の場合に限りログイン可能。OIDC の groups で付与しない。未所属・混在時は `role_configuration` を確認し、管理者が所属を見直す。同期失敗から手動モードへの自動切替はない。この変数は OIDC ログインの設定であり、別途有効にした SCIM のアカウント停止は引き続き全体に適用される。
+- **Entra ID などのグループ連携**：署名検証後の `groups` 配列を、完全一致する `OIDC_ISSUER` とグループの不変 ID（Entra ID の場合はオブジェクト ID）の組で解決する。表示名には依存しない。SCIM グループ作成時、OIDC 設定があり `externalId` を明示した場合にのみ当該 issuer と対応付ける。表示名だけの登録、OIDC 未設定時の登録、旧版の `provider='*'` は明示的な SCIM メンバーだけが対象。全 issuer 共通の権限とは見なさない。
+- **切替前の確認**：既存の OIDC 連携グループは管理者が `core.external_group` の `id,provider,external_id,role` と IdP の発行元・不変 ID を照合する。旧マッピングのうち対応を確認したものだけ、同期とログインを止めた保守時間に管理者が同一行の `provider` と `external_id` を更新し、`scim_version` を 1 増やす。ID の重複や不明な対応は解消してから再開する。自動変換は行わない。未移行のままでは OIDC だけで付与されたロールを維持できない。表示名変更後のログインも確認する。
+- **一覧不明時**：`directory` で `groups` が欠落、不正、または過剰所属通知（`hasgroups`・`_claim_names.groups`）がある場合は `groups_incomplete` で認証を止め、権限の再計算やセッション発行を行わない。外部 URL から追加取得しない。空配列は「所属なし」として扱う。IdP の発行設定を確認し、必要なら対象グループをアプリ単位に限定する。手動所属だけを使う `manual` ではグループ情報を要求しない。
+- **手動管理への移行**：各プロジェクトで有効な Owner が `/users` の「権限の設定元」と同期件数を確認する。「ロールを維持して手動管理へ」を選択し、本人・プロジェクト・権限を確認して確定する。最後の Owner も降格不要。API の `preserve_role=true` は現在のロールが確認時と一致し、設定元が SCIM の場合だけ受け付ける。不一致なら再読込する。対象者のすべてのプロジェクトで確認し、緊急用の管理者を確保してからモードを変更する。一つの画面で他プロジェクトの完了までは判定しない。
 - 未知の `sub` は自動登録しない。紐付けは管理 SQL:
 
 ```sql
@@ -264,6 +292,9 @@ UPDATE core.session SET revoked_at = now() WHERE revoked_at IS NULL;
 |---|---|
 | `auth.password.login` | パスワードログインの SUCCESS / FAILED。login_id は SHA-256 |
 | `auth.sso.login` | OIDC の SUCCESS / FAILED。subject は SHA-256、reason 付き |
+| `auth.logout`・`auth.session.revoked`・`auth.session.others_revoked` | 本人が現在・指定・他の端末を失効。実際の失効件数と照合用ハッシュ |
+| `auth.sso.logout`・`auth.sso.frontchannel_logout` | IdP による失効。生の sid は監査に記録しない |
+| `project.member.role_changed` | 対象プロジェクトと変更前後の権限・設定元。同一ロールでの手動化を含む |
 
 ```sql
 SELECT occurred_at, action, result, detail->>'reason'
@@ -272,8 +303,12 @@ SELECT occurred_at, action, result, detail->>'reason'
  ORDER BY id DESC LIMIT 50;
 ```
 
-失敗の `project_id` は NULL（プロジェクト確定前）。既存の監査照会は
-プロジェクト単位のため、ログイン監査は DB / 運用ツールで参照する。
+ログインの成功・失敗とセッション失効はアカウント操作のため `project_id` は NULL。
+先頭の所属へ割り当てず、DB / 運用ツールで参照する。プロジェクト操作は対象の ID に記録する。
+成功監査とセッションは同時確定し、発行時の `session_sha256` と失効時の
+`revoked_sha256` を照合する（UUID の 16 バイト列を SHA-256 化）。監査書き込みだけが
+失敗した場合はセーブポイントへ戻して失効を優先する。`session revocation audit unavailable`
+を運用ログで検知し、trace_id・実行者・失効件数と DB を照合する。自動再送ではない。
 監査は追記専用。SIEM 転送は `scripts/audit-forward.py`（NDJSON）を
 `deployment/systemd/fumishiru-audit-forward.timer` などで定期実行する。
 送信には HTTPS と `AUDIT_WEBHOOK_SECRET`（本文の HMAC-SHA256）が必要。
@@ -329,7 +364,7 @@ DB に残る未確認の履歴も送信対象となる。配信確認がある D
 
 **一覧の契約**：Users は `userName eq "名前"`、Groups は `displayName eq "名前"` をサポートする。値は JSON 文字列、照合は DB の lower による。未対応の条件は 400（invalidFilter）。`startIndex` は 1 起点、`count` は既定・上限 200、0 は総数のみ。表示名またはログイン ID、次に ID 順で、1 要求内では総数・ページ・所属を同一スナップショットで返す。複数要求間の更新を固定するものではない。
 
-**監査**：`scim.user.created/updated`、`scim.group.created/updated/deleted` と、実際に権限が変わった場合の `scim.member.role_changed` / `oidc.member.role_changed` は変更と同じトランザクションで確定する。対象 ID・実行元・trace_id、変更の種別に応じて有効状態・権限の前後や人数を記録し、メールアドレス・トークン・リクエスト本文は含めない。権限元はメンバー一覧で確認し、手動変更後はディレクトリの上書き対象外となる。失敗時は trace_id で API ログと照合する。全 SCIM 失敗の監査台帳ではない。
+**監査**：`scim.user.created/updated/deleted`、`scim.group.created/updated/deleted` と、実際に権限が変わった場合の `scim.member.role_changed` / `oidc.member.role_changed` は変更と同じトランザクションで確定する。対象 ID・実行元・trace_id、変更の種別に応じて有効状態・権限の前後や人数を記録し、メールアドレス・トークン・リクエスト本文は含めない。権限元はメンバー一覧で確認し、手動変更後はディレクトリの上書き対象外となる。失敗時は trace_id で API ログと照合する。全 SCIM 失敗の監査台帳ではない。
 
 **044 への更新**：ディレクトリ同期を停止し、`044_directory_guard.sql` 適用後に
 新 API へ切り替える。Users / Groups とも旧 ETag は引き継がない。GET で最新版を
@@ -345,8 +380,15 @@ DB に残る未確認の履歴も送信対象となる。配信確認がある D
 グループ更新（作成・削除を含む）を 409 で止め、OIDC のロール同期も停止する。
 グループごとの複数プロジェクト割り当ては未対応。アカウント停止は全体に適用する。
 
-`active=false` またはユーザー DELETE で、アカウント停止と同時にセッションと
-個人アクセストークン（PAT）を失効させる。再有効化しても失効は取り消さない。
+**050 への更新**：旧 API の同期を停止し、通常のマイグレーションで
+`050_directory_tombstone.sql` を適用してから新 API と Web を起動する。
+旧版で停止した利用者を削除済みと推測しない。旧版の DELETE も停止として残るため棚卸しする。
+
+- `active=false` は一時停止。所属やユーザー ID を保持し、再有効化できる。セッションと個人アクセストークン（PAT）は失効し、再有効化しても復活しない。
+- ユーザー DELETE はディレクトリからの削除。資格情報の失効、パスワードハッシュ・外部 ID 連携の解除、ログイン名の解放、氏名・メールの除去、グループ所属の解除、該当グループの版更新、監査を同時確定する。旧 ID の照会は 404、検索・所属一覧から除外。監査用の旧 UUID と過去の所属行は残すが、権限として利用できない。再登録時は新 UUID になり、連携と所属を新規に設定する。監査・バックアップを含む個人情報の完全消去機能ではない。
+- グループの PATCH は `members` の追加（path 省略可・重複排除）、`members[value eq "UUID"]` での個別解除、一覧指定での解除、値なしの `remove` + `path=members` による全解除、`replace` による全置換を区別する。複数操作は指定順。該当する所属の差分と権限を同時確定し、無関係な利用者を再計算しない。
+
+
 PAT は空の `scopes` のみ従来のユーザー権限で利用できる。限定スコープは
 未対応なので、指定済み PAT の利用は拒否する。限定利用が必要な場合、空の
 スコープに置き換えず、必要なロールだけを持つアカウントを用意する。
@@ -369,7 +411,7 @@ OWNER の異動は事前に別の有効な OWNER を確保してから明示的�
 
 ### IAM の再確認（検証専用）
 
-- `cargo build -p api --bin fumishiru-api` の後、PG16（vector・pg_trgm を導入済み）の bin を PATH に追加し、一般ユーザーで `python3 scripts/check-iam-local.py` を実行する。別のビルド先は `IAM_API_BIN` に指定する。OpenSSL が必要。既存 DB ではなく都度作成する一時クラスタとローカル模擬 IdP で、201 件のページング、ロール監査、手動 2 プロジェクト、ログアウトを検証する。実際の企業 IdP 接続試験は別途行う。
+- `cargo build -p api --bin fumishiru-api` の後、PG16（vector・pg_trgm を導入済み）の bin を PATH に追加し、一般ユーザーで `python3 scripts/check-iam-local.py` を実行する。別のビルド先は `IAM_API_BIN` に指定する。OpenSSL が必要。既存 DB ではなく都度作成する一時クラスタとローカル模擬 IdP で、201 件のページング、グループ増減・再送、停止と再雇用、グループ改称・所属不明、最後の Owner の手動化、2 プロジェクトでのログイン、端末別の失効と監査の帰属を検証する。実際の企業 IdP 接続試験は別途行う。
 - Web 起動後に `apps/web` で `WEB_BASE=http://127.0.0.1:15173 CHROME_BIN=/path/to/chrome node scripts/ui-check-iam.mjs` を実行する。API はブラウザー内で置き換え、一覧の再試行、手動変更の事前確認と取消、他端末の失効を確認する。
 
 ### PITR

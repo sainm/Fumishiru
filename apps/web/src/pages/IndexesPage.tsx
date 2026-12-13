@@ -40,7 +40,7 @@ export function IndexesPage({
     try {
       const [response, modelList] = await Promise.all([
         listIndexBuilds(pid),
-        listEmbeddingModels(pid),
+        owner ? listEmbeddingModels(pid) : Promise.resolve({items: []}),
       ]);
       if (request !== sequence.current) return;
       setBuilds(response.items);
@@ -53,17 +53,17 @@ export function IndexesPage({
     } finally {
       if (request === sequence.current) setLoading(false);
     }
-  }, [pid]);
+  }, [pid, owner]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
   useEffect(() => {
-    if (busy || !builds.some((build) => build.status === "BUILDING")) return;
-    const timer = window.setInterval(() => void load(), 2000);
-    return () => window.clearInterval(timer);
-  }, [busy, builds, load]);
+    if (busy || error || !builds.some((build) => build.status === "BUILDING")) return;
+    const timer = window.setTimeout(() => void load(), 2000);
+    return () => window.clearTimeout(timer);
+  }, [busy, builds, load, error]);
 
   async function cancel(jobId: string) {
     setBusy(true);
@@ -120,6 +120,7 @@ export function IndexesPage({
       </div>
 
       <p className="muted">{t("indexes.localHash")}</p>
+      {!owner && <p className="page-notice">{t("daily.indexReader")}</p>}
       {owner && <div className="panel panel-body stack" style={{ marginBottom: 16 }}>
         <div className="filters">
           <label className="label" htmlFor="index-model">
@@ -146,7 +147,7 @@ export function IndexesPage({
           </button>
         </div>
         {notice ? <span className="chip chip-accent">{notice}</span> : null}
-        {!loading && !model?.model_id ? (
+        {!loading && !error && !model?.model_id ? (
           <span className="chip chip-warn">{t("indexes.noModels")}</span>
         ) : null}
       </div>}
@@ -165,8 +166,8 @@ export function IndexesPage({
             <div className="skeleton" style={{ width: "40%" }} />
             <div className="skeleton" style={{ width: "70%" }} />
           </div>
-        ) : builds.length === 0 ? (
-          <EmptyState title={t("indexes.empty")} hint={t("indexes.emptyHint")} />
+        ) : error && !builds.length ? null : builds.length === 0 ? (
+          <EmptyState title={t("indexes.empty")} hint={owner && model ? t("indexes.emptyHint") : undefined} />
         ) : (
           <div className="table-wrap">
             <table className="data">
@@ -196,9 +197,11 @@ export function IndexesPage({
                     <td>
                       {build.job_id ? (
                         <div className="stack-sm">
-                          <a href={`/api/v1/jobs/${build.job_id}`} target="_blank" rel="noreferrer">
-                            {build.job_id}
-                          </a>
+                          <span className="num">{build.job_id.slice(0, 8)}</span>
+                          {owner && <details>
+                            <summary>{t("daily.diagnostics")}</summary>
+                            <a href={`/api/v1/jobs/${build.job_id}`} target="_blank" rel="noreferrer">{build.job_id}</a>
+                          </details>}
                           {build.job_status && <StatusBadge status={build.job_status} />}
                           {build.job_status !== "CANCELLED" && build.error_message && (
                             <span className="muted">{build.error_message}</span>

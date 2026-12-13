@@ -93,7 +93,7 @@ impl Store {
         let row = sqlx::query(
             "SELECT id, login_id, display_name, password_hash, is_active
                FROM core.app_user
-              WHERE login_id = $1",
+              WHERE login_id = $1 AND scim_deleted_at IS NULL",
         )
         .bind(login_id)
         .fetch_optional(&mut **tx)
@@ -117,7 +117,7 @@ impl Store {
         let row = sqlx::query(
             "SELECT id, login_id, display_name, password_hash, is_active
                FROM core.app_user
-              WHERE id = $1",
+              WHERE id = $1 AND scim_deleted_at IS NULL",
         )
         .bind(id.0)
         .fetch_optional(&mut **tx)
@@ -207,16 +207,23 @@ impl Store {
         Ok(())
     }
 
-    /// 現在のセッションを失効させる。冪等。
-    pub async fn revoke_session(&self, tx: &mut Tx<'_>, id: Uuid) -> Result<(), StoreError> {
-        sqlx::query(
-            "UPDATE core.session
-                SET revoked_at = now()
-              WHERE id = $1 AND revoked_at IS NULL",
-        )
-        .bind(id)
-        .execute(&mut **tx)
-        .await?;
+    /// 通常は失効と監査を同時確定。監査の書き込みだけが失敗した場合は
+    /// セーブポイントまで戻して失効を優先し、運用ログに相関 ID を残す。
+    pub async fn audit_revocation(
+        &self,
+        tx: &mut Tx<'_>,
+        draft: &crate::AuditDraft,
+    ) -> Result<(), StoreError> {
+        use sqlx::Acquire;
+        let mut nested = tx.begin().await?;
+        if self.append_audit(&mut nested, draft).await.is_err() {
+            nested.rollback().await?;
+            tracing::error!(action = %draft.action, actor_id = %draft.actor_id,
+                trace_id = ?draft.trace_id, revoked = ?draft.detail["revoked"],
+                "session revocation audit unavailable; reconcile by trace_id");
+        } else {
+            nested.commit().await?;
+        }
         Ok(())
     }
 
@@ -315,21 +322,21 @@ impl Store {
         user: UserId,
         keep: Uuid,
         idle_seconds: Option<i64>,
-    ) -> Result<u64, StoreError> {
-        let result = sqlx::query(
+    ) -> Result<Vec<Uuid>, StoreError> {
+        let result = sqlx::query_scalar(
             "UPDATE core.session
                 SET revoked_at = now()
               WHERE user_id = $1
                 AND id <> $2 AND expires_at > now()
                 AND revoked_at IS NULL
-                AND ($3::bigint IS NULL OR last_seen_at > now() - $3 * interval '1 second')",
+                AND ($3::bigint IS NULL OR last_seen_at > now() - $3 * interval '1 second') RETURNING id",
         )
         .bind(user.0)
         .bind(keep)
         .bind(idle_seconds)
-        .execute(&mut **tx)
+        .fetch_all(&mut **tx)
         .await?;
-        Ok(result.rows_affected())
+        Ok(result)
     }
 
     /// IdP 主導ログアウト。subject または IdP の sid に一致するセッションを失効させる。
@@ -339,21 +346,21 @@ impl Store {
         provider: &str,
         subject: Option<&str>,
         idp_sid: Option<&str>,
-    ) -> Result<u64, StoreError> {
-        let result = sqlx::query(
+    ) -> Result<Vec<Uuid>, StoreError> {
+        let result = sqlx::query_scalar(
             "UPDATE core.session
                 SET revoked_at = now()
               WHERE provider = $1
                 AND revoked_at IS NULL
                 AND (($2::text IS NOT NULL AND subject = $2)
-                     OR ($3::text IS NOT NULL AND idp_sid = $3))",
+                     OR ($3::text IS NOT NULL AND idp_sid = $3)) RETURNING id",
         )
         .bind(provider)
         .bind(subject)
         .bind(idp_sid)
-        .execute(&mut **tx)
+        .fetch_all(&mut **tx)
         .await?;
-        Ok(result.rows_affected())
+        Ok(result)
     }
 
     /// 期限切れ・失効済みのセッションを掃除する。
@@ -404,21 +411,25 @@ impl Store {
         }))
     }
 
-    /// SSO ログイン成功時刻を残す。紐付けが消えていた場合は何もしない。
+    /// 発行時にも紐付けが同じ本人であることを確認する。解除・変更時は
+    /// ログイン成功時刻も作成中のセッションも確定しない。
     pub async fn touch_external_identity(
         &self,
         tx: &mut Tx<'_>,
         provider: &str,
         subject: &str,
+        user: UserId,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE core.external_identity
                 SET last_login_at = now()
-              WHERE provider = $1 AND subject = $2",
+              WHERE provider = $1 AND subject = $2 AND user_id = $3
+              RETURNING id",
         )
         .bind(provider)
         .bind(subject)
-        .execute(&mut **tx)
+        .bind(user.0)
+        .fetch_one(&mut **tx)
         .await?;
         Ok(())
     }
@@ -497,6 +508,7 @@ impl Store {
                FROM core.project_member m
                JOIN core.project p ON p.id = m.project_id
               WHERE m.user_id = $1
+                AND EXISTS (SELECT 1 FROM core.app_user u WHERE u.id = m.user_id AND u.scim_deleted_at IS NULL)
                 AND p.deleted_at IS NULL
               ORDER BY p.code",
         )
@@ -532,7 +544,8 @@ impl Store {
         let row = sqlx::query(
             "SELECT role
                FROM core.project_member
-              WHERE project_id = $1 AND user_id = $2",
+              WHERE project_id = $1 AND user_id = $2
+                AND EXISTS (SELECT 1 FROM core.app_user WHERE id = $2 AND is_active)",
         )
         .bind(project.0)
         .bind(user.0)

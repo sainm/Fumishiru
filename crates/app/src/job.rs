@@ -1,4 +1,4 @@
-pub use store::job::JobClaim;
+pub use store::job::{JobClaim, JobLane};
 
 use contracts::{
     ErrorCode, JobErrorItem, JobEventPayload, JobLinks, JobProgress, JobResponse, JobStatus,
@@ -166,8 +166,18 @@ impl App {
     }
 
     pub async fn claim_next_job(&self) -> Result<Option<store::JobRow>, AppError> {
+        self.claim_job_in_lane(None).await
+    }
+
+    pub async fn claim_job_in_lane(
+        &self,
+        lane: Option<JobLane>,
+    ) -> Result<Option<store::JobRow>, AppError> {
         let mut tx = self.store().begin_unscoped().await?;
-        let job = self.store().claim_job(&mut tx, "fumishiru-worker").await?;
+        let job = self
+            .store()
+            .claim_job_in_lane(&mut tx, "fumishiru-worker", lane)
+            .await?;
         store::commit(tx).await?;
         Ok(job)
     }
@@ -501,6 +511,38 @@ fn errors_from_value(value: Option<&Value>) -> Vec<JobErrorItem> {
     serde_json::from_value::<Vec<JobErrorItem>>(value.clone()).unwrap_or_default()
 }
 
+/// One policy for the history, bulk row and retry API. The old generic
+/// E-PARSE-001 included temporary infrastructure failures as well as bad files;
+/// don't classify a historical failure as deterministic from its prose.
+fn parse_action(status: &str, current: bool, error: Option<&JobErrorItem>) -> Option<String> {
+    if !matches!(status, "FAILED" | "TIMEOUT" | "CANCELLED") {
+        return None;
+    }
+    let action = if !current {
+        "SUPERSEDED"
+    } else if status != "FAILED" {
+        "RETRY"
+    } else {
+        match error.map(|e| e.code.as_str()) {
+            Some("E-XLSX-003") => "SPLIT_SOURCE",
+            Some("E-XLSX-005" | "PARSE_PLAN_CHANGED" | "SOURCE_MISMATCH") => "CHECK_SETTINGS",
+            Some(
+                "E-XLSX-001"
+                | "E-XLSX-002"
+                | "E-DOCX-001"
+                | "E-PPTX-001"
+                | "E-DOCX-002"
+                | "E-PPTX-002"
+                | "E-PDF-001"
+                | "NO_SEARCHABLE_TEXT"
+                | "PARSE_IDENTITY_CHANGED",
+            ) => "REPLACE_SOURCE",
+            _ => "RETRY",
+        }
+    };
+    Some(action.into())
+}
+
 impl App {
     pub async fn project_jobs(
         &self,
@@ -537,8 +579,14 @@ impl App {
                 }
                 .writable_by(role);
                 let id = |k: &str| job.input[k].as_str().and_then(|s| s.parse::<Uuid>().ok());
+                let response = job_response(&job);
+                let next_action = if job.kind == "DOCUMENT_PARSE" && row.retry_job_id.is_none() {
+                    parse_action(&job.status, row.retryable, response.errors.first())
+                } else {
+                    None
+                };
                 contracts::JobHistoryEntry {
-                    job: job_response(&job),
+                    job: response,
                     created_at: job.created_at,
                     finished_at: job.finished_at,
                     document_id: row.title.as_ref().and_then(|_| id("document_id")),
@@ -546,11 +594,8 @@ impl App {
                     document_title: row.title,
                     can_cancel: writable
                         && matches!(job.status.as_str(), "QUEUED" | "PENDING" | "RUNNING"),
-                    can_retry: writable
-                        && job.kind == "DOCUMENT_PARSE"
-                        && row.retryable
-                        && row.retry_job_id.is_none()
-                        && matches!(job.status.as_str(), "FAILED" | "CANCELLED" | "TIMEOUT"),
+                    can_retry: writable && next_action.as_deref() == Some("RETRY"),
+                    next_action,
                     retry_job_id: row.retry_job_id,
                 }
             })
@@ -587,20 +632,36 @@ impl App {
         } else {
             None
         };
-        let items = rows
-            .into_iter()
-            .take(limit as usize)
-            .map(|r| contracts::ImportLine {
-                line: r.line,
-                status: r.status,
-                document_id: r.document_id,
-                revision_id: r.revision_id,
-                child_job_id: r.child_job_id,
-                child_status: r.child_status,
-                error: errors_from_value(r.error.as_ref()).into_iter().next(),
-                retry_job_id: r.retry_job_id,
-            })
-            .collect();
+        let items =
+            rows.into_iter()
+                .take(limit as usize)
+                .map(|r| {
+                    let effective_error = errors_from_value(r.effective_error.as_ref())
+                        .into_iter()
+                        .next();
+                    let next_action = r.effective_status.as_deref().and_then(|status| {
+                        parse_action(status, r.retryable, effective_error.as_ref())
+                    });
+                    contracts::ImportLine {
+                        line: r.line,
+                        status: r.status,
+                        document_id: r.document_id,
+                        revision_id: r.revision_id,
+                        child_job_id: r.child_job_id,
+                        child_status: r.child_status,
+                        error: errors_from_value(r.error.as_ref()).into_iter().next(),
+                        retry_job_id: r.retry_job_id,
+                        effective_job_id: r.effective_job_id,
+                        effective_status: r.effective_status,
+                        effective_error,
+                        attempt_count: r.attempt_count,
+                        coverage: r.coverage,
+                        can_retry: Permission::DocumentIngest.writable_by(role)
+                            && next_action.as_deref() == Some("RETRY"),
+                        next_action,
+                    }
+                })
+                .collect();
         Ok(contracts::ImportLines { items, next_after })
     }
 
@@ -639,13 +700,26 @@ impl App {
         {
             return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
         }
+        let retry_key = format!("retry:{}", job.0);
+        let errors = errors_from_value(prior.error.as_ref());
+        if parse_action(&prior.status, true, errors.first()).as_deref() != Some("RETRY")
+            && self
+                .store()
+                .find_job_by_idempotency(&mut tx, project.0, &retry_key)
+                .await?
+                .is_none()
+        {
+            return Err(AppError::Validation(
+                "同じ原本の再試行では解消できません。取込履歴の対処方法を確認してください".into(),
+            ));
+        }
         let accepted = self
             .enqueue_parse_in(
                 &mut tx,
                 auth,
                 project,
                 (target.document_id, target.revision_id),
-                Some(format!("retry:{}", job.0)),
+                Some(retry_key),
                 trace,
             )
             .await?;
@@ -656,5 +730,42 @@ impl App {
             .ok_or_else(missing)?;
         store::commit(tx).await?;
         Ok(job_response(&fresh))
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn same_input_retry_is_reserved_for_recoverable_failures() {
+        for (code, expected) in [
+            ("E-XLSX-003", "SPLIT_SOURCE"),
+            ("E-XLSX-002", "REPLACE_SOURCE"),
+            ("E-DOCX-002", "REPLACE_SOURCE"),
+            ("E-PDF-001", "REPLACE_SOURCE"),
+            ("NO_SEARCHABLE_TEXT", "REPLACE_SOURCE"),
+            ("PARSE_PLAN_CHANGED", "CHECK_SETTINGS"),
+            ("WORKER_HEARTBEAT_LOST", "RETRY"),
+            ("E-PARSE-001", "RETRY"),
+        ] {
+            let error = JobErrorItem {
+                code: code.into(),
+                message: String::new(),
+                path: None,
+            };
+            assert_eq!(
+                parse_action("FAILED", true, Some(&error)).as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                parse_action("FAILED", false, Some(&error)).as_deref(),
+                Some("SUPERSEDED")
+            );
+            assert_eq!(parse_action("SUCCEEDED", true, Some(&error)), None);
+        }
+        for status in ["CANCELLED", "TIMEOUT"] {
+            assert_eq!(parse_action(status, true, None).as_deref(), Some("RETRY"));
+        }
     }
 }

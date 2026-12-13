@@ -129,10 +129,11 @@ export function updateMemberRole(
   projectId: string,
   userId: string,
   role: string,
+  preserveRole = false,
 ): Promise<void> {
   return request<void>(`/projects/${projectId}/members/${userId}`, {
     method: "PATCH",
-    body: { role },
+    body: preserveRole ? { role, preserve_role: true } : { role },
   });
 }
 
@@ -142,12 +143,14 @@ export function me(): Promise<Me> {
 
 export function listDocuments(
   projectId: string,
-  options: { q?: string; cursor?: string; limit?: number; docType?: string } = {},
+  options: { q?: string; cursor?: string; limit?: number; docType?: string; domain?: string; status?: string } = {},
 ): Promise<DocumentListResponse> {
   const params = new URLSearchParams();
   if (options.q) params.set("q", options.q);
   if (options.cursor) params.set("cursor", options.cursor);
   if (options.docType) params.set("doc_type", options.docType);
+  if (options.domain) params.set("business_domain", options.domain);
+  if (options.status) params.set("status", options.status);
   params.set("limit", String(options.limit ?? 50));
   return request<DocumentListResponse>(`/projects/${projectId}/documents?${params.toString()}`);
 }
@@ -196,6 +199,25 @@ export function registerDocumentRevision(
   });
 }
 
+export type BrowserImportItem = RegisterDocumentRequest & {
+  client_id: string;
+  target_document_id?: string;
+};
+
+export interface BrowserReceipt {
+  client_id: string;
+  document_id?: string | null;
+  revision_id?: string | null;
+  job_id?: string | null;
+  error?: Problem | null;
+}
+
+export function registerBatch(projectId: string, items: BrowserImportItem[]) {
+  return request<{ items: BrowserReceipt[] }>(
+    `/projects/${projectId}/documents:browser-import`, { method: "POST", body: { items } },
+  );
+}
+
 export function getDocument(documentId: string): Promise<DocumentDetail> {
   return request<DocumentDetail>(`/documents/${documentId}`);
 }
@@ -226,6 +248,7 @@ export type HistoryEntry = JobResponse & {
   document_title?: string | null;
   can_retry: boolean;
   can_cancel: boolean;
+  next_action?: string | null;
   retry_job_id?: string | null;
 };
 export type ImportLine = {
@@ -235,6 +258,13 @@ export type ImportLine = {
   revision_id?: string | null;
   child_job_id?: string | null;
   child_status?: string | null;
+  effective_status?: string | null;
+  effective_job_id?: string | null;
+  effective_error?: { message: string; code: string } | null;
+  attempt_count?: number;
+  can_retry?: boolean;
+  next_action?: string | null;
+  coverage?: unknown;
   error?: { message: string; code: string } | null;
   retry_job_id?: string | null;
 };
@@ -293,10 +323,15 @@ export function activateDocumentRevision(
   projectId: string,
   documentId: string,
   revisionId: string,
+  body: {
+    expected_current_revision_id: string;
+    expected_pending_revision_id: string | null;
+    pending_policy: "preserve" | "discard";
+  },
 ): Promise<RevisionListResponse> {
   return request<RevisionListResponse>(
     `/projects/${projectId}/documents/${documentId}/revisions/${revisionId}:activate`,
-    { method: "POST" },
+    { method: "POST", body },
   );
 }
 
@@ -399,9 +434,10 @@ export function upsertOntologyEntityType(
   projectId: string,
   etag: string,
   entityType: OntologyEntityType,
+  createOnly: boolean,
 ): Promise<OntologyResponse> {
   return request<OntologyResponse>(
-    `/projects/${projectId}/graph/ontology/entity-types`,
+    `/projects/${projectId}/graph/ontology/entity-types?create_only=${createOnly}`,
     { headers: { "If-Match": etag }, method: "PUT", body: entityType },
   );
 }
@@ -410,9 +446,10 @@ export function upsertOntologyRelationType(
   projectId: string,
   etag: string,
   relation: OntologyRelationType,
+  createOnly: boolean,
 ): Promise<OntologyResponse> {
   return request<OntologyResponse>(
-    `/projects/${projectId}/graph/ontology/relation-types`,
+    `/projects/${projectId}/graph/ontology/relation-types?create_only=${createOnly}`,
     { headers: { "If-Match": etag }, method: "PUT", body: relation },
   );
 }
@@ -441,11 +478,12 @@ export function deleteOntologyEntityType(
 
 export function searchGraphEntities(
   projectId: string,
-  options: { q?: string; entityType?: string; limit?: number } = {},
+  options: { q?: string; entityType?: string; limit?: number; cursor?: string } = {},
 ): Promise<GraphEntitySearchResponse> {
   const params = new URLSearchParams();
   if (options.q) params.set("q", options.q);
   if (options.entityType) params.set("entity_type", options.entityType);
+  if (options.cursor) params.set("cursor", options.cursor);
   params.set("limit", String(options.limit ?? 50));
   return request<GraphEntitySearchResponse>(
     `/projects/${projectId}/graph/entities?${params.toString()}`,

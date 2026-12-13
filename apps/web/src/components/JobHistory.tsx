@@ -7,51 +7,96 @@ import {
 import { formatDate } from "../lib/format";
 import { useAsyncAction } from "../lib/useAsyncAction";
 import { ErrorNotice, StatusBadge } from "./ui";
-import { CoverageNote, coverageOf } from "./Coverage";
+import { CoverageNote, coverageOf, ExtractionNote } from "./Coverage";
 
 const kindLabels: Record<string, MessageKey> = {
   BULK_IMPORT: "ux.batch", DOCUMENT_PARSE: "phase.PARSE",
   INDEX_BUILD: "nav.indexes", GRAPH_REBUILD: "nav.graph",
 };
 
+const actions: Record<string, MessageKey> = {
+  RETRY: "daily.retry", REPLACE_SOURCE: "daily.replace", SPLIT_SOURCE: "daily.split",
+  REINDEX: "daily.reindex", CHECK_SETTINGS: "daily.settings", SUPERSEDED: "daily.obsolete",
+};
+
+export function NextAction({ code, projectId }: { code?: string | null; projectId: string }) {
+  const { t } = useT();
+  if (!code || !Object.hasOwn(actions, code)) return null;
+  return <span className="next-action">
+    {t(actions[code])} {code === "REINDEX" && <Link to={"/projects/" + projectId + "/indexes"}>{t("nav.indexes")}</Link>}
+  </span>;
+}
+
 function Edition({ item, projectId }: { item: ImportLine | HistoryEntry; projectId: string }) {
   const { t } = useT();
   const title = "document_title" in item && item.document_title || t("document.title");
   if (!item.document_id || !item.revision_id) return null;
-  return <Link to={"/projects/" + projectId + "/documents/" + item.document_id + "?revision=" + item.revision_id}>
+  const jobId = "job_id" in item ? (item.kind === "DOCUMENT_PARSE" && !item.retry_job_id ? item.job_id : null)
+    : item.effective_job_id;
+  return <Link to={"/projects/" + projectId + "/documents/" + item.document_id + "?revision=" + item.revision_id}
+    state={jobId ? {receipt: {jobId, revisionId: item.revision_id}} : undefined}>
     {title} · {item.revision_id.slice(0, 8)}
   </Link>;
 }
 
-function Lines({ id, projectId }: { id: string; projectId: string }) {
+function Lines({ id, projectId, onChanged }: { id: string; projectId: string; onChanged: () => void }) {
   const { t } = useT();
   const [lines, setLines] = useState<ImportLine[]>([]);
   const [next, setNext] = useState<number | null>(null);
+  const [pages, setPages] = useState([0]);
+  const after = pages.at(-1)!;
+  const action = useAsyncAction();
   const { run, loading, error } = useAsyncAction();
-  const fetchLines = useCallback((after: number) => run(async (current) => {
+  const fetchLines = useCallback(() => run(async (current) => {
     const result = await importLines(id, after);
     if (!current()) return;
-    setLines((rows) => after ? [...rows, ...result.items] : result.items);
+    setLines(result.items);
     setNext(result.next_after ?? null);
-  }), [id, run]);
-  useEffect(() => { void fetchLines(0); }, [fetchLines]);
+  }), [id, after, run]);
+  useEffect(() => { setLines([]); setNext(null); void fetchLines(); }, [fetchLines]);
+  const inFlight = lines.some((line) => ["PENDING", "QUEUED", "RUNNING"].includes(line.effective_status ?? line.child_status ?? ""));
+  useEffect(() => {
+    if (!inFlight || loading || error || action.loading) return;
+    const timer = window.setTimeout(() => void fetchLines(), 4000);
+    return () => window.clearTimeout(timer);
+  }, [lines, inFlight, loading, error, action.loading, fetchLines]);
 
+  const busy = loading || action.loading;
   return <div className="stack-sm">
     <p>{t("ux.batchHint")}</p>
-    <button className="btn btn-sm" disabled={loading} onClick={() => void fetchLines(0)}>{t("ux.refresh")}</button>
-    {error ? <ErrorNotice error={error} /> : null}
+    <div className="row row-wrap">
+      <button className="btn btn-sm" disabled={busy} onClick={() => void fetchLines()}>{t("ux.refresh")}</button>
+      {after > 0 && <button className="btn btn-sm" disabled={busy}
+        onClick={() => setPages(pages.slice(0, -1))}>{t("document.prev")}</button>}
+      {next != null && <button className="btn btn-sm" disabled={busy}
+        onClick={() => setPages([...pages, next])}>{t("document.next")}</button>}
+    </div>
+    {error || action.error ? <ErrorNotice error={error ?? action.error} /> : null}
     {!loading && !error && !lines.length && <span>{t("ux.noLines")}</span>}
-    {lines.map((line) => <div className="row row-wrap" key={line.line}>
-      <strong>#{line.line}</strong>
-      <span>{t("ux.registration")}: {line.status === "QUEUED" ? t("ux.accepted")
-        : line.status === "SKIPPED" ? t("ux.skipped") : line.status}</span>
-      {line.child_status && <><span>{t("documents.colStatus")}</span><StatusBadge status={line.child_status} /></>}
-      <Edition item={line} projectId={projectId} />
-      {line.error && <span>{line.error.message || line.error.code}</span>}
-      {line.retry_job_id && <span>{t("ux.retried")} · {line.retry_job_id.slice(0, 8)}</span>}
-    </div>)}
-    {next != null && <button className="btn btn-sm" disabled={loading}
-      onClick={() => void fetchLines(next)}>{t("documents.more")}</button>}
+    {lines.map((line) => {
+      const status = line.effective_status ?? line.child_status;
+      const issue = line.effective_job_id ? line.effective_error : line.error;
+      return <div className="row row-wrap line-result" key={line.line}>
+        <strong>#{line.line}</strong>
+        <span>{t("ux.registration")}: {line.status === "QUEUED" ? t("ux.accepted")
+          : line.status === "SKIPPED" ? t("ux.skipped") : line.status}</span>
+        {status && <><span>{t("documents.colStatus")}</span><StatusBadge status={status} /></>}
+        {line.effective_job_id && <span className="num">{line.effective_job_id.slice(0, 8)}</span>}
+        {!!line.attempt_count && line.attempt_count > 1 && <span>
+          {t("daily.attempts", { n: line.attempt_count })}
+        </span>}
+        <Edition item={line} projectId={projectId} />
+        {issue && <span>{issue.message || issue.code}</span>}
+        <NextAction code={line.next_action} projectId={projectId} />
+        <ExtractionNote source={line} showUnknown={status === "SUCCEEDED"} />
+        {line.can_retry && line.effective_job_id && <button className="btn btn-sm" disabled={busy}
+          onClick={() => void action.run(async () => {
+            await retryJob(line.effective_job_id!);
+            await fetchLines();
+            onChanged();
+          })}>{t("ux.retryParse")}</button>}
+      </div>;
+    })}
   </div>;
 }
 
@@ -63,7 +108,7 @@ export function JobHistory({ projectId, refresh, onChanged }: {
   const [next, setNext] = useState<string | null>(null);
   const [cursors, setCursors] = useState<string[]>([]);
   const [expanded, setExpanded] = useState("");
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(() => window.location.hash === "#history");
   const [notice, setNotice] = useState("");
   const { run, loading, error } = useAsyncAction();
   const action = useAsyncAction();
@@ -104,7 +149,7 @@ export function JobHistory({ projectId, refresh, onChanged }: {
     });
   }
 
-  return <section className="panel section-gap task-log">
+  return <section id="history" className="panel section-gap task-log">
     <div className="panel-head">
       <button className="btn btn-sm" aria-expanded={open} onClick={() => setOpen(!open)}>
         {t("ux.history")} {open ? "−" : "+"}
@@ -135,8 +180,9 @@ export function JobHistory({ projectId, refresh, onChanged }: {
             onClick={() => setExpanded(expanded === item.job_id ? "" : item.job_id)}>{t("ux.lines")}</button>}
         </div>
         {item.errors.map((issue, i) => <div key={i}>{issue.message || issue.code}</div>)}
+        <NextAction code={item.next_action} projectId={projectId} />
         <CoverageNote job={item} />
-        {expanded === item.job_id && <Lines id={item.job_id} projectId={projectId} />}
+        {expanded === item.job_id && <Lines id={item.job_id} projectId={projectId} onChanged={() => { void load(); onChanged(); }} />}
       </article>)}
       <div className="row row-wrap">
         {cursor && <button className="btn btn-sm" disabled={loading || action.loading}

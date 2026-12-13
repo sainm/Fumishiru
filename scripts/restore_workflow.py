@@ -47,6 +47,7 @@ def exercise(base, login, project, samples, password):
         content = docx(word + " " + uuid.uuid4().hex)
         url = client.call("POST", docs + ":upload-url", {
             "filename": f"restore-{number}.docx", "mime_type": mime, "size_bytes": len(content)})
+        assert url["upload_url"].startswith("/api/v1/uploads/"), "復旧 API の相対 URL が必要です"
         client.call("PUT", url["upload_url"], content, headers={"Content-Type": "application/octet-stream"}, raw=True)
         registered = client.call("POST", docs if document is None else f"{docs}/{document}/revisions", {
             "object_key": url["object_key"], "doc_type": "BASIC_DESIGN", "title": "復旧確認用設計書",

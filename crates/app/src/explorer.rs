@@ -85,18 +85,20 @@ impl App {
         } else {
             None
         };
-        let nodes = rows
-            .into_iter()
-            .map(|row| TreeNode {
-                id: row.id,
-                kind: row.node_type.clone(),
-                name: node_name(&row.node_type, &row.locator, row.text.as_deref()),
-                locator: row.locator,
-                child_count: row.child_count,
-            })
-            .collect();
+        let parent_node = match parent {
+            Some(id) => Some(
+                self.store()
+                    .tree_node(&mut tx, revision_id, id)
+                    .await?
+                    .map(tree_node)
+                    .ok_or(AppError::NotFound(ErrorCode::NotFoundDocument))?,
+            ),
+            None => None,
+        };
+        let nodes = rows.into_iter().map(tree_node).collect();
         store::commit(tx).await?;
         Ok(TreeResponse {
+            parent_node,
             nodes,
             next_cursor,
             truncated,
@@ -201,15 +203,25 @@ impl App {
     }
 }
 
-fn encode_cursor(value: &Value) -> String {
+pub(crate) fn encode_cursor(value: &Value) -> String {
     URL_SAFE_NO_PAD.encode(value.to_string())
 }
 
-fn decode_cursor(raw: &str) -> Result<Value, AppError> {
+pub(crate) fn decode_cursor(raw: &str) -> Result<Value, AppError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(raw)
         .map_err(|_| AppError::Validation("cursor が不正です".into()))?;
     serde_json::from_slice(&bytes).map_err(|_| AppError::Validation("cursor が不正です".into()))
+}
+
+fn tree_node(row: store::TreeNodeRow) -> TreeNode {
+    TreeNode {
+        id: row.id,
+        name: node_name(&row.node_type, &row.locator, row.text.as_deref()),
+        kind: row.node_type,
+        locator: row.locator,
+        child_count: row.child_count,
+    }
 }
 
 fn node_name(kind: &str, locator: &Value, text: Option<&str>) -> Option<String> {

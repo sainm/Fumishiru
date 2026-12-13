@@ -15,9 +15,9 @@ use super::a1::{self, CellRef};
 pub use crate::office::OfficeError as XlsxError;
 pub(super) use crate::office::{normalize_part, resolve_target};
 
-/// 開いたブック。ZIP の中身をそのまま持つ。
+/// 圧縮済みの原本を保持し、必要なパーツだけを読む。
 pub struct Workbook {
-    package: Package,
+    pub(super) package: Package,
 }
 
 /// シートの表示状態。
@@ -118,8 +118,12 @@ impl Workbook {
 
         let mut out = Vec::new();
         for s in wb.descendants("sheet") {
-            let Some(name) = s.attr("name") else { continue };
-            let Some(rid) = s.attr("id") else { continue };
+            let name = s
+                .attr("name")
+                .ok_or_else(|| XlsxError::Xml("シート名がありません".into()))?;
+            let rid = s
+                .attr("id")
+                .ok_or_else(|| XlsxError::Rel("シートの関係IDがありません".into()))?;
             let Some(target) = rels.get(rid) else {
                 return Err(XlsxError::Rel(format!("sheet の rel {rid} が無い")));
             };
@@ -139,7 +143,10 @@ impl Workbook {
 
     /// 結合セル。`mergeCell ref="A1:C3"` を読む。
     pub fn merged_regions(&self, sheet: &Sheet) -> Result<Vec<MergedRegion>, XlsxError> {
-        let root = self.xml(&sheet.part)?;
+        self.merged_from(&self.xml(&sheet.part)?)
+    }
+
+    pub(super) fn merged_from(&self, root: &Node) -> Result<Vec<MergedRegion>, XlsxError> {
         let mut out = Vec::new();
 
         for mc in root.descendants("mergeCell") {
@@ -164,8 +171,14 @@ impl Workbook {
 
     /// 図形・画像・グラフ。
     pub fn figures(&self, sheet: &Sheet) -> Result<Vec<Figure>, XlsxError> {
-        let root = self.xml(&sheet.part)?;
+        self.figures_from(sheet, &self.xml(&sheet.part)?)
+    }
 
+    pub(super) fn figures_from(
+        &self,
+        sheet: &Sheet,
+        root: &Node,
+    ) -> Result<Vec<Figure>, XlsxError> {
         // `<drawing r:id="rId1"/>`
         let Some(rid) = root
             .descendants("drawing")
@@ -235,7 +248,9 @@ impl Workbook {
                     .and_then(|b| b.attr("embed"))
                     .and_then(|rid| drawing_rels.get(rid).cloned())
                     .map(|t| normalize_part(media_dir, &t))
-                    .and_then(|part| self.media_ref(&part));
+                    .map(|part| self.media_ref(&part))
+                    .transpose()?
+                    .flatten();
                 (FigureKind::Picture, media)
             } else if anchor.child("sp").is_some() {
                 (FigureKind::Shape, None)
@@ -260,15 +275,18 @@ impl Workbook {
         Ok(out)
     }
 
-    fn media_ref(&self, part: &str) -> Option<MediaRef> {
+    fn media_ref(&self, part: &str) -> Result<Option<MediaRef>, XlsxError> {
+        if !self.has(part) {
+            return Ok(None);
+        }
         let bytes = self.package.part(part)?;
         let mut h = Sha256::new();
-        h.update(bytes);
-        Some(MediaRef {
+        h.update(&bytes);
+        Ok(Some(MediaRef {
             part: part.to_string(),
             sha256: format!("{:x}", h.finalize()),
             bytes: bytes.len(),
-        })
+        }))
     }
 
     /// `foo.xml` の関係ファイル `_rels/foo.xml.rels` を読む。

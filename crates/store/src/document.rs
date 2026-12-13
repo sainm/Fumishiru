@@ -15,6 +15,7 @@ pub struct DocumentRow {
     pub acl_groups: Vec<String>,
     pub current_revision_id: Option<Uuid>,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +35,7 @@ pub struct RevisionRow {
     pub page_count: i64,
     pub chunk_count: i64,
     pub parse_status: String,
+    pub coverage: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +48,7 @@ pub struct DocumentListRow {
     pub page_count: i64,
     pub chunk_count: i64,
     pub parse_status: String,
+    pub coverage: Option<serde_json::Value>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -98,7 +101,7 @@ impl Store {
             "INSERT INTO corpus.document (id, project_id, doc_type, title, business_domain, acl_groups)
              VALUES ($1, $2, $3, $4, $5, $6)
              RETURNING id, project_id, doc_type, title, business_domain, acl_groups,
-                       current_revision_id, created_at",
+                       current_revision_id, created_at, updated_at",
         )
         .bind(doc.id)
         .bind(doc.project_id)
@@ -168,16 +171,23 @@ impl Store {
             "SELECT r.id, r.document_id, r.source_revision, r.content_hash, r.object_key,
                     r.file_size, r.mime_type, r.status, r.parser, r.parser_version,
                     r.acquired_at, r.parsed_at,
-                    COALESCE((SELECT (pr.stats->>'page_count')::bigint
-                                FROM corpus.parse_run pr
-                               WHERE pr.revision_id = r.id AND pr.status = 'SUCCEEDED'
-                               ORDER BY pr.finished_at DESC NULLS LAST LIMIT 1), 0) AS page_count,
+                    COALESCE((published.stats->>'page_count')::bigint, 0) AS page_count,
+                    published.stats->'coverage' AS coverage,
                     (SELECT count(*) FROM corpus.chunk c
                       WHERE c.revision_id = r.id) AS chunk_count,
                     COALESCE((SELECT pr.status FROM corpus.parse_run pr
                                WHERE pr.revision_id = r.id AND pr.parse_epoch = r.parse_epoch
-                               ORDER BY pr.started_at DESC NULLS LAST LIMIT 1), 'NOT_PARSED') AS parse_status
+                               ORDER BY CASE WHEN pr.status='RUNNING' AND pr.id=r.active_parse_id THEN 0
+                                             WHEN pr.status='PENDING' THEN 1
+                                             WHEN pr.status='RUNNING' THEN 3 ELSE 2 END,
+                                        pr.finished_at DESC NULLS LAST, pr.started_at DESC NULLS LAST,
+                                        pr.id DESC LIMIT 1), 'NOT_PARSED') AS parse_status
                FROM corpus.document_revision r
+               LEFT JOIN LATERAL (
+                   SELECT pr.stats FROM corpus.parse_run pr
+                   WHERE pr.revision_id = r.id AND pr.status = 'SUCCEEDED'
+                   ORDER BY pr.finished_at DESC NULLS LAST, pr.id DESC LIMIT 1
+               ) published ON true
               WHERE r.document_id = $1
               ORDER BY r.acquired_at DESC",
         )
@@ -238,14 +248,26 @@ impl Store {
         document_id: Uuid,
         revision_id: Uuid,
     ) -> Result<(), StoreError> {
+        self.switch_revision(tx, document_id, revision_id, false)
+            .await
+    }
+
+    pub async fn switch_revision(
+        &self,
+        tx: &mut Tx<'_>,
+        document_id: Uuid,
+        revision_id: Uuid,
+        preserve_pending: bool,
+    ) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE corpus.document_revision
                 SET status = 'SUPERSEDED',
                     active_parse_id = CASE WHEN id = $2 THEN active_parse_id ELSE NULL END
-              WHERE document_id = $1",
+              WHERE document_id = $1 AND (NOT $3 OR status <> 'PENDING' OR id = $2)",
         )
         .bind(document_id)
         .bind(revision_id)
+        .bind(preserve_pending)
         .execute(&mut **tx)
         .await?;
         sqlx::query(
@@ -267,9 +289,31 @@ impl Store {
         .bind(revision_id)
         .execute(&mut **tx)
         .await?;
-        self.set_current_revision(tx, document_id, revision_id)
-            .await?;
+        sqlx::query(
+            "UPDATE corpus.document
+                SET updated_at = CASE WHEN current_revision_id IS DISTINCT FROM $2
+                        THEN GREATEST(updated_at, statement_timestamp()) ELSE updated_at END,
+                    current_revision_id = $2 WHERE id = $1",
+        )
+        .bind(document_id)
+        .bind(revision_id)
+        .execute(&mut **tx)
+        .await?;
         Ok(())
+    }
+
+    /// Call while holding the same document lock as revision creation/publication.
+    pub async fn pending_revision_of(
+        &self,
+        tx: &mut Tx<'_>,
+        document_id: Uuid,
+    ) -> Result<Option<Uuid>, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM corpus.document_revision WHERE document_id = $1 AND status = 'PENDING'",
+        )
+        .bind(document_id)
+        .fetch_optional(&mut **tx)
+        .await?)
     }
 
     pub async fn current_revision_of(
@@ -320,7 +364,7 @@ impl Store {
     ) -> Result<Option<DocumentRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id, project_id, doc_type, title, business_domain, acl_groups,
-                    current_revision_id, created_at
+                    current_revision_id, created_at, updated_at
                FROM corpus.document
               WHERE id = $1 AND deleted_at IS NULL",
         )
@@ -339,16 +383,23 @@ impl Store {
             "SELECT r.id, r.document_id, r.source_revision, r.content_hash, r.object_key,
                     r.file_size, r.mime_type, r.status, r.parser, r.parser_version,
                     r.acquired_at, r.parsed_at,
-                    COALESCE((SELECT (pr.stats->>'page_count')::bigint
-                                FROM corpus.parse_run pr
-                               WHERE pr.revision_id = r.id AND pr.status = 'SUCCEEDED'
-                               ORDER BY pr.finished_at DESC NULLS LAST LIMIT 1), 0) AS page_count,
+                    COALESCE((published.stats->>'page_count')::bigint, 0) AS page_count,
+                    published.stats->'coverage' AS coverage,
                     (SELECT count(*) FROM corpus.chunk c
                       WHERE c.revision_id = r.id) AS chunk_count,
                     COALESCE((SELECT pr.status FROM corpus.parse_run pr
                                WHERE pr.revision_id = r.id AND pr.parse_epoch = r.parse_epoch
-                               ORDER BY pr.started_at DESC NULLS LAST LIMIT 1), 'NOT_PARSED') AS parse_status
+                               ORDER BY CASE WHEN pr.status='RUNNING' AND pr.id=r.active_parse_id THEN 0
+                                             WHEN pr.status='PENDING' THEN 1
+                                             WHEN pr.status='RUNNING' THEN 3 ELSE 2 END,
+                                        pr.finished_at DESC NULLS LAST, pr.started_at DESC NULLS LAST,
+                                        pr.id DESC LIMIT 1), 'NOT_PARSED') AS parse_status
                FROM corpus.document_revision r
+               LEFT JOIN LATERAL (
+                   SELECT pr.stats FROM corpus.parse_run pr
+                   WHERE pr.revision_id = r.id AND pr.status = 'SUCCEEDED'
+                   ORDER BY pr.finished_at DESC NULLS LAST, pr.id DESC LIMIT 1
+               ) published ON true
               WHERE r.document_id = $1 AND r.status = 'CURRENT'",
         )
         .bind(document_id)
@@ -366,16 +417,23 @@ impl Store {
             "SELECT r.id, r.document_id, r.source_revision, r.content_hash, r.object_key,
                     r.file_size, r.mime_type, r.status, r.parser, r.parser_version,
                     r.acquired_at, r.parsed_at,
-                    COALESCE((SELECT (pr.stats->>'page_count')::bigint
-                                FROM corpus.parse_run pr
-                               WHERE pr.revision_id = r.id AND pr.status = 'SUCCEEDED'
-                               ORDER BY pr.finished_at DESC NULLS LAST LIMIT 1), 0) AS page_count,
+                    COALESCE((published.stats->>'page_count')::bigint, 0) AS page_count,
+                    published.stats->'coverage' AS coverage,
                     (SELECT count(*) FROM corpus.chunk c
                       WHERE c.revision_id = r.id) AS chunk_count,
                     COALESCE((SELECT pr.status FROM corpus.parse_run pr
                                WHERE pr.revision_id = r.id AND pr.parse_epoch = r.parse_epoch
-                               ORDER BY pr.started_at DESC NULLS LAST LIMIT 1), 'NOT_PARSED') AS parse_status
+                               ORDER BY CASE WHEN pr.status='RUNNING' AND pr.id=r.active_parse_id THEN 0
+                                             WHEN pr.status='PENDING' THEN 1
+                                             WHEN pr.status='RUNNING' THEN 3 ELSE 2 END,
+                                        pr.finished_at DESC NULLS LAST, pr.started_at DESC NULLS LAST,
+                                        pr.id DESC LIMIT 1), 'NOT_PARSED') AS parse_status
                FROM corpus.document_revision r
+               LEFT JOIN LATERAL (
+                   SELECT pr.stats FROM corpus.parse_run pr
+                   WHERE pr.revision_id = r.id AND pr.status = 'SUCCEEDED'
+                   ORDER BY pr.finished_at DESC NULLS LAST, pr.id DESC LIMIT 1
+               ) published ON true
               WHERE r.id = $1",
         )
         .bind(revision_id)
@@ -429,19 +487,25 @@ impl Store {
     ) -> Result<Vec<DocumentListRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT d.id, d.title, d.doc_type, d.business_domain, d.current_revision_id,
-                    COALESCE((SELECT (p.stats->>'page_count')::bigint FROM corpus.parse_run p
-                                WHERE p.revision_id=d.current_revision_id AND p.status='SUCCEEDED'
-                                ORDER BY p.finished_at DESC NULLS LAST LIMIT 1),0) AS page_count,
+                    COALESCE((published.stats->>'page_count')::bigint,0) AS page_count,
+                    published.stats->'coverage' AS coverage,
                     COALESCE(counts.chunk_count, 0) AS chunk_count,
                     COALESCE(latest.status, 'NOT_PARSED') AS parse_status,
-                    d.created_at AS updated_at
+                    d.updated_at
                FROM corpus.document d
                LEFT JOIN LATERAL (
-                 SELECT (pr.stats->>'page_count')::bigint AS page_count, pr.status
-                   FROM corpus.parse_run pr
+                 SELECT pr.stats FROM corpus.parse_run pr
+                 WHERE pr.revision_id=d.current_revision_id AND pr.status='SUCCEEDED'
+                 ORDER BY pr.finished_at DESC NULLS LAST, pr.id DESC LIMIT 1
+               ) published ON true
+               LEFT JOIN LATERAL (
+                 SELECT pr.status FROM corpus.parse_run pr
+                   JOIN corpus.document_revision r ON r.id=pr.revision_id AND r.parse_epoch=pr.parse_epoch
                   WHERE pr.revision_id = d.current_revision_id
-                    AND pr.parse_epoch = (SELECT parse_epoch FROM corpus.document_revision WHERE id = d.current_revision_id)
-                  ORDER BY pr.started_at DESC NULLS LAST
+                  ORDER BY CASE WHEN pr.status='RUNNING' AND pr.id=r.active_parse_id THEN 0
+                                WHEN pr.status='PENDING' THEN 1
+                                WHEN pr.status='RUNNING' THEN 3 ELSE 2 END,
+                           pr.finished_at DESC NULLS LAST, pr.started_at DESC NULLS LAST, pr.id DESC
                   LIMIT 1
                ) latest ON true
                LEFT JOIN LATERAL (
@@ -454,8 +518,8 @@ impl Store {
                 AND ($2::text IS NULL OR d.business_domain = $2)
                 AND ($3::text IS NULL OR COALESCE(latest.status, 'NOT_PARSED') = $3)
                 AND ($4::text IS NULL OR d.title ILIKE '%' || $4 || '%')
-                AND ($5::timestamptz IS NULL OR (d.created_at, d.id) < ($5, $6))
-              ORDER BY d.created_at DESC, d.id DESC
+                AND ($5::timestamptz IS NULL OR (d.updated_at, d.id) < ($5, $6))
+              ORDER BY d.updated_at DESC, d.id DESC
               LIMIT $7",
         )
         .bind(&filter.doc_type)
@@ -479,6 +543,7 @@ impl Store {
                 page_count: r.get("page_count"),
                 chunk_count: r.get("chunk_count"),
                 parse_status: r.get("parse_status"),
+                coverage: r.get("coverage"),
                 updated_at: r.get("updated_at"),
             })
             .collect())
@@ -572,6 +637,7 @@ fn document_row(row: &sqlx::postgres::PgRow) -> DocumentRow {
         acl_groups: row.get("acl_groups"),
         current_revision_id: row.get("current_revision_id"),
         created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
     }
 }
 
@@ -592,6 +658,7 @@ fn revision_row(row: &sqlx::postgres::PgRow) -> RevisionRow {
         page_count: row.get("page_count"),
         chunk_count: row.get("chunk_count"),
         parse_status: row.get("parse_status"),
+        coverage: row.get("coverage"),
     }
 }
 

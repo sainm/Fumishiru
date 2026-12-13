@@ -1,5 +1,11 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Instant;
 
 use quick_xml::events::Event;
 use quick_xml::{name::ResolveResult, NsReader};
@@ -14,48 +20,88 @@ pub enum OfficeError {
     Missing(String),
     #[error("関係（rels）が解決できない: {0}")]
     Rel(String),
+    #[error("抽出の処理上限を超えています: {0}")]
+    Limit(&'static str),
+    #[error("抽出は中止されました")]
+    Cancelled,
+    #[error("抽出時間を超過しました")]
+    Timeout,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct Control {
+    pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) deadline: Option<Instant>,
+}
+
+impl Control {
+    pub(crate) fn check(&self) -> Result<(), OfficeError> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(OfficeError::Cancelled);
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(OfficeError::Timeout);
+        }
+        Ok(())
+    }
+}
+
+// Keep the compressed source once. Each part is inflated on demand, and its
+// byte buffer is released as soon as the XML tree or digest has been produced.
 pub struct Package {
-    pub(crate) parts: HashMap<String, Vec<u8>>,
+    zip: RefCell<zip::ZipArchive<Cursor<Vec<u8>>>>,
+    pub(crate) control: Control,
 }
 
 pub fn open(bytes: &[u8]) -> Result<Package, OfficeError> {
-    let mut zip =
+    open_owned(bytes.to_vec(), Control::default())
+}
+
+pub(crate) fn open_owned(bytes: Vec<u8>, control: Control) -> Result<Package, OfficeError> {
+    control.check()?;
+    let zip =
         zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| OfficeError::Zip(e.to_string()))?;
-    let mut parts = HashMap::new();
-
-    for i in 0..zip.len() {
-        let mut file = zip
-            .by_index(i)
-            .map_err(|e| OfficeError::Zip(e.to_string()))?;
-        if !file.is_file() {
-            continue;
-        }
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf)
-            .map_err(|e| OfficeError::Zip(e.to_string()))?;
-        parts.insert(file.name().to_string(), buf);
-    }
-
-    Ok(Package { parts })
+    Ok(Package {
+        zip: RefCell::new(zip),
+        control,
+    })
 }
 
 impl Package {
     pub(crate) fn has(&self, part: &str) -> bool {
-        self.parts.contains_key(part)
+        self.zip.borrow().index_for_name(part).is_some()
     }
 
-    pub(crate) fn part(&self, part: &str) -> Option<&[u8]> {
-        self.parts.get(part).map(Vec::as_slice)
+    pub(crate) fn part(&self, part: &str) -> Result<Vec<u8>, OfficeError> {
+        self.control.check()?;
+        let mut zip = self.zip.borrow_mut();
+        let mut file = zip.by_name(part).map_err(|e| match e {
+            zip::result::ZipError::FileNotFound => OfficeError::Missing(part.to_string()),
+            _ => OfficeError::Zip(e.to_string()),
+        })?;
+        let mut out = Vec::new();
+        let mut block = [0u8; 32 * 1024];
+        loop {
+            self.control.check()?;
+            let n = file
+                .read(&mut block)
+                .map_err(|e| OfficeError::Zip(e.to_string()))?;
+            if n == 0 {
+                return Ok(out);
+            }
+            if self.control.deadline.is_some() && out.len() + n > 64 * 1024 * 1024 {
+                return Err(OfficeError::Limit("展開後の単一パーツが64 MiB超"));
+            }
+            out.extend_from_slice(&block[..n]);
+        }
     }
 
     pub(crate) fn xml(&self, part: &str) -> Result<Node, OfficeError> {
-        let bytes = self
-            .parts
-            .get(part)
-            .ok_or_else(|| OfficeError::Missing(part.to_string()))?;
-        parse_tree(bytes)
+        let bytes = self.part(part)?;
+        parse_tree_checked(&bytes, &self.control)
     }
 
     pub(crate) fn rels_for(&self, part: &str) -> Result<HashMap<String, String>, OfficeError> {
@@ -138,7 +184,13 @@ fn local(name: &[u8]) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn parse_tree(xml: &[u8]) -> Result<Node, OfficeError> {
+    parse_tree_checked(xml, &Control::default())
+}
+
+fn parse_tree_checked(xml: &[u8], control: &Control) -> Result<Node, OfficeError> {
+    let mut nodes = 0usize;
     let mut reader = NsReader::from_reader(xml);
     reader.config_mut().trim_text(false);
 
@@ -149,6 +201,16 @@ pub(crate) fn parse_tree(xml: &[u8]) -> Result<Node, OfficeError> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(event @ (Event::Start(_) | Event::Empty(_))) => {
+                nodes += 1;
+                if nodes.is_multiple_of(1024) {
+                    control.check()?;
+                }
+                if control.deadline.is_some() && nodes > 1_200_000 {
+                    return Err(OfficeError::Limit("XML 120万要素超"));
+                }
+                if stack.len() >= 256 {
+                    return Err(OfficeError::Limit("XML 深さ256超"));
+                }
                 let empty = matches!(event, Event::Empty(_));
                 let e = match event {
                     Event::Start(e) | Event::Empty(e) => e,

@@ -38,7 +38,15 @@ try {
           { project_id: "demo", project_code: "QA", project_name: "KB", role },
         ] });
     }
-    if (path === project + "/jobs") return send({ items: [] });
+    if (path === project + "/jobs") return send({ items: parses.length === 2 ? [{
+      document_id: doc.id, revision_id: "new", job_id: "job2", status: "FAILED",
+      can_retry: true, next_action: "RETRY", kind: "DOCUMENT_PARSE", created_at: now, errors: [],
+      progress: { phase: "FAILED", files_total: 1, files_done: 0, chunks_done: 0 },
+    }] : [] });
+    if (path === "/jobs/job2:retry" && req.method() === "POST") {
+      parses.push(path);
+      return send({job_id:"job3"});
+    }
     if (path.endsWith("/members")) {
       return send({ members: [{ user_id: "u", display_name: path, role: "DEVELOPER", is_active: true }] });
     }
@@ -95,9 +103,11 @@ try {
     files.items.add(new File(["two"], "two.pdf"));
     zone.dispatchEvent(new DragEvent("drop", { dataTransfer: files, bubbles: true }));
   });
-  await page.locator('[role="alert"]', { hasText: "どのファイルも送信していません" }).waitFor();
+  await page.locator(".batch-row").nth(1).waitFor();
   assert.equal(uploads, 0);
-  assert.equal(await confirm.count(), 0);
+  assert.ok(await page.locator(".batch-submit").isDisabled());
+  await page.keyboard.press("Escape");
+  await page.locator(".browser-batch").waitFor({state: "detached"});
   await input.setInputFiles(fixture);
   assert.ok(await confirm.isDisabled(), "classification is required");
   await page.keyboard.press("Escape");
@@ -132,9 +142,9 @@ try {
   assert.equal(await pending.locator('a[href*="/search"]').count(), 0);
   assert.equal(await pending.locator("button").count(), 1);
   await page.locator(".revision-row", { hasText: "CURRENT" }).getByText("old", { exact: true }).first().waitFor();
-  await pending.getByRole("button", { name: "この改版を解析" }).click();
-  await page.locator(".revision-row", { hasText: "CURRENT" }).locator('a[href$="?revision=new"]').waitFor();
-  assert.deepEqual(parses, [oldParse, newParse, newParse]);
+  await pending.getByRole("button", { name: "この版の解析を再試行" }).click();
+  await page.locator(".revision-row", { hasText: "CURRENT" }).locator('a[href*="/search?revision=new&document="]').waitFor();
+  assert.deepEqual(parses, [oldParse, newParse, "/jobs/job2:retry"]);
   await page.locator('a[href="/users?project=demo"]').click();
   await page.locator("tbody tr", { hasText: "/projects/demo/members" }).waitFor();
   assert.ok(await page.locator("tbody select").isEnabled());

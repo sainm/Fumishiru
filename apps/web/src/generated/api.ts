@@ -468,6 +468,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/projects/{pid}/documents:browser-import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["browser_import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/projects/{pid}/documents:bulk-import": {
         parameters: {
             query?: never;
@@ -1003,6 +1019,11 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        ActivateRevisionRequest: {
+            expected_current_revision_id: components["schemas"]["RevisionId"];
+            expected_pending_revision_id?: null | components["schemas"]["RevisionId"];
+            pending_policy?: components["schemas"]["PendingRevisionPolicy"];
+        };
         AuditEntry: {
             action: string;
             actor_id: string;
@@ -1027,6 +1048,26 @@ export interface components {
         };
         BackchannelLogoutForm: {
             logout_token: string;
+        };
+        BrowserImportItem: components["schemas"]["RegisterDocumentRequest"] & {
+            /** Format: uuid */
+            client_id: string;
+            target_document_id?: null | components["schemas"]["DocumentId"];
+        };
+        BrowserImportRequest: {
+            /** @description up to five already-uploaded originals per HTTP request */
+            items: components["schemas"]["BrowserImportItem"][];
+        };
+        BrowserImportResponse: {
+            items: components["schemas"]["BrowserImportResult"][];
+        };
+        BrowserImportResult: {
+            /** Format: uuid */
+            client_id: string;
+            document_id?: null | components["schemas"]["DocumentId"];
+            error?: null | components["schemas"]["Problem"];
+            job_id?: null | components["schemas"]["JobId"];
+            revision_id?: null | components["schemas"]["RevisionId"];
         };
         /** @enum {string} */
         BulkDuplicate: "SKIP" | "FAIL";
@@ -1168,6 +1209,11 @@ export interface components {
             business_domain?: string | null;
             /** Format: int64 */
             chunk_count: number;
+            /**
+             * @description Last published extraction, independent of a running or failed reparse.
+             *     No receipt means unknown, not complete.
+             */
+            coverage?: unknown;
             current_revision_id?: null | components["schemas"]["RevisionId"];
             doc_type: components["schemas"]["DocType"];
             id: components["schemas"]["DocumentId"];
@@ -1261,7 +1307,10 @@ export interface components {
             revision: string;
         };
         GraphEntitySearchResponse: {
+            has_more: boolean;
             items: components["schemas"]["GraphEntity"][];
+            /** @description 同じ検索条件で次のページを取得する。末尾なら null。 */
+            next_cursor?: string | null;
         };
         GraphNeighbor: {
             /** Format: float */
@@ -1358,15 +1407,30 @@ export interface components {
             status: components["schemas"]["JobStatus"];
         };
         ImportLine: {
+            /** Format: int32 */
+            attempt_count: number;
+            can_retry: boolean;
             /** Format: uuid */
             child_job_id?: string | null;
             child_status?: string | null;
+            coverage?: unknown;
             /** Format: uuid */
             document_id?: string | null;
+            effective_error?: null | components["schemas"]["JobErrorItem"];
+            /**
+             * Format: uuid
+             * @description Current result of the last linked parse, not a mutation of registration status.
+             */
+            effective_job_id?: string | null;
+            effective_status?: string | null;
             error?: null | components["schemas"]["JobErrorItem"];
             /** Format: int32 */
             line: number;
-            /** Format: uuid */
+            next_action?: string | null;
+            /**
+             * Format: uuid
+             * @description First retry, retained for backwards-compatible audit links.
+             */
             retry_job_id?: string | null;
             /** Format: uuid */
             revision_id?: string | null;
@@ -1423,6 +1487,8 @@ export interface components {
             document_title?: string | null;
             /** Format: date-time */
             finished_at?: string | null;
+            /** @description RETRY / REPLACE_SOURCE / SPLIT_SOURCE / REINDEX / CHECK_SETTINGS / SUPERSEDED. */
+            next_action?: string | null;
             /** Format: uuid */
             retry_job_id?: string | null;
             /** Format: uuid */
@@ -1531,6 +1597,8 @@ export interface components {
             display_name_ja: string;
             is_transitive: boolean;
             name: string;
+            /** @description 旧クライアントが省略した場合は、既存の定義を保持する。 */
+            properties_schema?: unknown;
             source_types: string[];
             target_types: string[];
         };
@@ -1574,6 +1642,8 @@ export interface components {
             parser: string;
             parser_version: string;
         };
+        /** @enum {string} */
+        PendingRevisionPolicy: "preserve" | "discard";
         /** @description エラー応答の本体。 */
         Problem: {
             code: string;
@@ -1781,6 +1851,11 @@ export interface components {
             /** Format: int64 */
             chunk_count: number;
             content_hash: string;
+            /**
+             * @description Last published extraction, independent of a running or failed reparse.
+             *     No receipt means unknown, not complete.
+             */
+            coverage?: unknown;
             /** Format: int64 */
             file_size: number;
             id: components["schemas"]["RevisionId"];
@@ -1903,9 +1978,12 @@ export interface components {
         TreeResponse: {
             next_cursor?: string | null;
             nodes: components["schemas"]["TreeNode"][];
+            parent_node?: null | components["schemas"]["TreeNode"];
             truncated: boolean;
         };
         UpdateMemberRoleRequest: {
+            /** @description true の場合、同期中かつ確認したロールと一致するときだけ管理元を手動に変更する。 */
+            preserve_role?: boolean;
             role: components["schemas"]["Role"];
         };
         UploadUrlRequest: {
@@ -2978,7 +3056,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": null | components["schemas"]["ActivateRevisionRequest"];
+            };
+        };
         responses: {
             200: {
                 headers: {
@@ -2997,6 +3079,56 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    browser_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                pid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BrowserImportRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BrowserImportResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3127,6 +3259,8 @@ export interface operations {
                 q?: string;
                 /** @description Entity type */
                 entity_type?: string;
+                /** @description 前の応答の next_cursor。検索条件は固定 */
+                cursor?: string;
                 /** @description Page size */
                 limit?: number;
             };
@@ -3322,7 +3456,10 @@ export interface operations {
     };
     upsert_entity_type: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description true: 新規のみ、false: 既存の表示項目のみ編集、省略: 従来の追加・更新 */
+                create_only?: boolean;
+            };
             header: {
                 /** @description draft_etag（草稿の操作時は必須） */
                 "If-Match": string;
@@ -3463,7 +3600,10 @@ export interface operations {
     };
     upsert_relation_type: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description true: 新規のみ、false: 既存の表示項目のみ編集、省略: 従来の追加・更新 */
+                create_only?: boolean;
+            };
             header: {
                 /** @description draft_etag（草稿の操作時は必須） */
                 "If-Match": string;

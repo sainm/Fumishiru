@@ -21,9 +21,9 @@ if root.is_relative_to(data) or data.is_relative_to(root):
 PY
 DIR="$(mktemp -d "$BACKUP_ROOT/.pending.XXXXXXXX")"
 trap 'if [ -n "$DIR" ]; then rm -rf -- "$DIR"; fi' EXIT
-# アーカイブ後に増えた版・欠落・書換えは DB の版ごとの SHA-256 照合で検出する。
-tar -czf "$DIR/originals.tar.gz" -C "$DATA_DIR" .
-python3 "$CHECK" capture "$DIR" --database "$DB"
+# 受付中だけは新しい DB スナップショットから再試行する。原本は確定した参照一覧で収集する。
+python3 "$CHECK" capture "$DIR" --database "$DB" --data "$DATA_DIR" \
+  --retries "${BACKUP_PREFLIGHT_RETRIES:-3}" --delay "${BACKUP_PREFLIGHT_DELAY_SEC:-30}"
 flags=()
 if [ -n "${BACKUP_ENCRYPTION_KEY:-}" ]; then
   for file in "$DIR/db.pgdump" "$DIR/originals.tar.gz"; do

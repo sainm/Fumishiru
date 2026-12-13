@@ -4,6 +4,7 @@ import type { MessageKey } from "../i18n";
 import { useT } from "../i18n";
 import {
   activateDocumentRevision,
+  ApiError,
   cancelJob,
   deleteDocument,
   documentRevisionContentUrl,
@@ -12,6 +13,9 @@ import {
   getJob,
   listDocumentRevisions,
   parseDocument,
+  projectJobs,
+  retryJob,
+  type HistoryEntry,
 } from "../lib/api";
 import { useAsyncAction } from "../lib/useAsyncAction";
 import { formatBytes, formatDate } from "../lib/format";
@@ -23,13 +27,24 @@ import type {
   Membership,
   RevisionSummary,
 } from "../lib/types";
-import { locationLabel, matchesEvidence } from "../lib/evidence";
+import { matchesEvidence } from "../lib/evidence";
 import { asLocator, canManageDocuments } from "../lib/types";
+import { ExtractionNote } from "../components/Coverage";
+import { NextAction } from "../components/JobHistory";
+import { OfficePreview } from "../components/OfficePreview";
 import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice, JobStrip, Modal, StatusBadge, statusText } from "../components/ui";
 const PdfViewer = lazy(() => import("../pdf/PdfViewer").then((module) => ({ default: module.PdfViewer })));
 
+const FAILED = new Set(["FAILED", "TIMEOUT", "CANCELLED"]);
+const ACTIVE = new Set(["RUNNING", "PENDING", "QUEUED"]);
 const TERMINAL = new Set(["SUCCEEDED", "SUCCEEDED_WITH_ERRORS", "FAILED", "CANCELLED", "TIMEOUT"]);
+
+type Activation = { current: RevisionSummary; pending?: RevisionSummary; target: RevisionSummary };
+
+function editionLabel(revision: RevisionSummary) {
+  return [revision.source_revision, revision.id.slice(0, 8)].filter(Boolean).join(" · ");
+}
 
 export function DocumentPage({
   me,
@@ -54,10 +69,16 @@ export function DocumentPage({
   const [searchParams, setSearchParams] = useSearchParams();
   const [loadedDocument, setDocument] = useState<DocumentDetail | null>(null);
   const [loadedRevisions, setRevisions] = useState<RevisionSummary[]>([]);
+  const [activation, setActivation] = useState<Activation | null>(null);
+  const [discard, setDiscard] = useState(false);
+  const [activationError, setActivationError] = useState<unknown>(null);
   const [activating, setActivating] = useState("");
   const { loading, error, run: runLoad, setError } = useAsyncAction();
   const canWrite = canManageDocuments(membership);
-  const [retry, setRetry] = useState<{ target: RevisionSummary; key: string; acceptedId?: string } | null>(null);
+  const [retry, setRetry] = useState<{
+    target: RevisionSummary; key: string; acceptedId?: string; retryOf?: string;
+  } | null>(null);
+  const [recovery, setRecovery] = useState<HistoryEntry[]>([]);
   const [parseError, setParseError] = useState<unknown>(null);
   const active = useRef(0);
   useEffect(() => () => { active.current++; }, []);
@@ -72,6 +93,8 @@ export function DocumentPage({
   const revisions = document ? loadedRevisions : [];
   const revisionId = searchParams.get("revision") ?? "";
   const revision = revisionId ? revisions.find((item) => item.id === revisionId) : document?.current_revision;
+  const recent = canWrite && state?.receipt?.revisionId === revisionId && typeof state.receipt.jobId === "string"
+    ? state.receipt.jobId as string : null;
   const viewingCurrent = revision?.id === document?.current_revision?.id;
   const evidenceId = searchParams.get("evidence_id") ?? "";
   const [citation, setCitation] = useState<EvidenceResponse | null>(null);
@@ -116,27 +139,62 @@ export function DocumentPage({
           throw new Error(t("evidence.mismatch"));
         }
       }
+      // Recovery authority comes from job history, not an interpretation of
+      // the parser error. Unavailable/older records must not imply permission.
+      const failed = canWrite && history.items.some((item) =>
+        item.status !== "SUPERSEDED" && FAILED.has(item.parse_status));
+      const jobs = failed ? await projectJobs(membership.project_id).catch(() => null) : null;
       if (isCurrent()) {
+        setRecovery(jobs?.items ?? []);
         setCitation(source);
-        setDocument(loaded);
+        // Detail and history can straddle a publication. Derive both sides
+        // of the switch from the same history response, including on polls.
+        setDocument({ ...loaded, current_revision: history.items.find((item) => item.status === "CURRENT") ?? null });
         setRevisions(history.items);
       }
     });
-  }, [did, evidenceId, revisionId, membership.project_id, runLoad, t]);
+  }, [did, evidenceId, revisionId, membership.project_id, runLoad, t, canWrite]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  async function runParse(target = document?.current_revision, key = crypto.randomUUID() as string, acceptedId?: string) {
-    if (!target || parsing || !canWrite || activating) return;
+  // A receipt link resumes GET polling, never a second parse. A bookmarked
+  // revision without a receipt can still follow its own parse status.
+  const [polls, setPolls] = useState(0);
+  useEffect(() => { setPolls(0); }, [revisionId, recent]);
+  const receiptPending = recent && !parsing && (!job || (job.job_id === recent && !TERMINAL.has(job.status)));
+  const tracking = !!revision && !evidenceId && revision.status !== "SUPERSEDED" && (
+    receiptPending || ACTIVE.has(revision.parse_status) ||
+    (revision.parse_status === "NOT_PARSED" && !recent && (revisionId || revision.status === "PENDING"))
+  );
+  useEffect(() => {
+    if (!tracking || loading || error || parsing || activating || activation || confirmOpen || polls >= 240) return;
+    const timer = window.setTimeout(() => {
+      setPolls((n) => n + 1);
+      if (!receiptPending || !recent) { void load(); return; }
+      void runLoad(async (isCurrent) => {
+        const next = await getJob(recent);
+        if (!isCurrent()) return;
+        setJob(next);
+        if (TERMINAL.has(next.status)) await load();
+      });
+    }, polls === 0 ? 700 : 3000);
+    return () => window.clearTimeout(timer);
+  }, [tracking, loading, error, parsing, activating, activation, confirmOpen, polls, recent, receiptPending, load, runLoad]);
+
+  async function runParse(target: RevisionSummary, key = crypto.randomUUID() as string,
+    acceptedId?: string, retryOf?: string) {
+    if (parsing || !canWrite || activating) return;
+    if (!acceptedId && !retryOf && FAILED.has(target.parse_status)) return;
     const run = ++active.current;
     setParsing(true);
     setParseError(null);
     setRetry(null);
     setJob(null);
     try {
-      acceptedId ??= (await parseDocument(did, target.id, key)).job_id;
+      acceptedId ??= retryOf ? (await retryJob(retryOf)).job_id
+        : (await parseDocument(did, target.id, key)).job_id;
       for (let attempt = 0; attempt < 240 && active.current === run; attempt++) {
         const current = await getJob(acceptedId);
         if (active.current !== run) return;
@@ -151,7 +209,11 @@ export function DocumentPage({
     } catch (cause) {
       if (active.current !== run) return;
       setParseError(cause);
-      setRetry({ target, key, acceptedId });
+      if (cause instanceof ApiError && cause.status < 500 && cause.status !== 429) {
+        await load();
+      } else {
+        setRetry({ target, key, acceptedId, retryOf });
+      }
     } finally {
       if (active.current === run) setParsing(false);
     }
@@ -166,18 +228,31 @@ export function DocumentPage({
     }
   }
 
-  async function activateRevision(revisionId: string) {
-    setActivating(revisionId);
+  function proposeActivation(target: RevisionSummary) {
+    if (!document?.current_revision || !canWrite || activating || loading || error) return;
+    setActivationError(null);
+    setDiscard(false);
+    setActivation({
+      target, current: document.current_revision,
+      pending: revisions.find((item) => item.status === "PENDING"),
+    });
+  }
+
+  async function activateRevision() {
+    if (!activation || !canWrite || activating || parsing) return;
+    setActivating(activation.target.id);
     try {
-      const history = await activateDocumentRevision(
-        membership.project_id,
-        did,
-        revisionId,
-      );
-      setRevisions(history.items);
-      setDocument(await getDocument(did));
+      // Compare the versions actually shown in the dialog. Never silently
+      // retry a rejected change against a newly loaded current version.
+      await activateDocumentRevision(membership.project_id, did, activation.target.id, {
+        expected_current_revision_id: activation.current.id,
+        expected_pending_revision_id: activation.pending?.id ?? null,
+        pending_policy: activation.pending && discard ? "discard" : "preserve",
+      });
+      setActivation(null);
+      await load();
     } catch (cause) {
-      setError(cause);
+      setActivationError(cause);
     } finally {
       setActivating("");
     }
@@ -206,6 +281,64 @@ export function DocumentPage({
     setSearchParams(next, { replace: true, state });
   }
 
+  function parseAction(item: RevisionSummary) {
+    if (!canWrite || item.status === "SUPERSEDED") return null;
+    const disabled = parsing || !!activating || loading || !!error || (!!receiptPending && revisionId === item.id);
+    const previous = retry?.target.id === item.id ? retry : null;
+    if (FAILED.has(item.parse_status)) {
+      const latest = recovery.find((entry) => entry.kind === "DOCUMENT_PARSE" &&
+        entry.document_id === did && entry.revision_id === item.id);
+      if (!latest || latest.retry_job_id || !latest.next_action) {
+        return <Link to={`/projects/${membership.project_id}/documents#history`}>{t("ux.history")}</Link>;
+      }
+      return <>
+        <NextAction code={latest.next_action} projectId={membership.project_id} />
+        {latest.can_retry && latest.next_action === "RETRY" && <button className="btn btn-sm"
+          disabled={disabled}
+          onClick={() => void runParse(item, previous?.key, previous?.acceptedId, latest.job_id)}>
+          {t("ux.retryParse")}
+        </button>}
+      </>;
+    }
+    return <button className="btn btn-sm"
+      disabled={disabled || ACTIVE.has(item.parse_status)}
+      onClick={() => void runParse(item, previous?.key, previous?.acceptedId)}>
+      {t(item.status === "PENDING" ? "document.retryPending" :
+        item.parse_status === "NOT_PARSED" ? "document.parse" : "document.reparse")}
+    </button>;
+  }
+
+  const management = (
+    <div className="actions">
+      {revision?.parsed_at ? (
+        <Link
+          className="btn"
+          to={`/projects/${membership.project_id}/documents/${did}/explorer?revision=${revision.id}`}
+        >
+          {t("document.explorer")}
+        </Link>
+      ) : null}
+      {canWrite && document && (
+        <Link className="btn btn-primary" to={"/projects/" + membership.project_id + "/documents"}
+          state={{ append: { id: document.id, title: document.title, doc_type: document.doc_type,
+            business_domain: document.business_domain, project_id: membership.project_id } }}>
+          {t("upload.append")}
+        </Link>
+      )}
+      {revision && viewingCurrent && parseAction(revision)}
+      {job && !TERMINAL.has(job.status) ? (
+        <button className="btn" onClick={() => void cancelParse()}>
+          {t("document.cancelParse")}
+        </button>
+      ) : null}
+      {canWrite && (
+        <button className="btn btn-danger" disabled={parsing || !!activating} onClick={() => setConfirmOpen(true)}>
+          {t("document.delete")}
+        </button>
+      )}
+    </div>
+  );
+
   return (
     <AppShell me={me} project={membership} active="documents" onLoggedOut={onLoggedOut}>
       <div className="page-head">
@@ -221,47 +354,16 @@ export function DocumentPage({
           {revision ? (
             <p className="page-subtitle">
               {t(`docType.${document?.doc_type}` as MessageKey)} / {revision.page_count}{" "}
-              {t("document.pagesUnit")} / {revision.chunk_count} {t("documents.colChunks")}
+              {unitLabel} / {revision.chunk_count} {t("documents.colChunks")}
             </p>
           ) : null}
         </div>
-        <div className="actions">
-          {revision?.parsed_at ? (
-            <Link
-              className="btn"
-              to={`/projects/${membership.project_id}/documents/${did}/explorer?revision=${revision.id}`}
-            >
-              {t("document.explorer")}
-            </Link>
-          ) : null}
-          {canWrite && document && (
-            <Link className="btn btn-primary" to={"/projects/" + membership.project_id + "/documents"}
-              state={{ append: { id: document.id, title: document.title, doc_type: document.doc_type,
-                business_domain: document.business_domain, project_id: membership.project_id } }}>
-              {t("upload.append")}
-            </Link>
-          )}
-          {canWrite && revision && viewingCurrent ? (
-            <button
-              className="btn"
-              onClick={() => void runParse(undefined, retry?.target.id === revision?.id ? retry?.key : undefined,
-                retry?.target.id === revision?.id ? retry?.acceptedId : undefined)}
-              disabled={parsing || !!activating || ["RUNNING", "PENDING", "QUEUED"].includes(revision.parse_status)}
-            >
-              {revision.parse_status === "NOT_PARSED" ? t("document.parse") : t("document.reparse")}
-            </button>
-          ) : null}
-          {job && !TERMINAL.has(job.status) ? (
-            <button className="btn" onClick={() => void cancelParse()}>
-              {t("document.cancelParse")}
-            </button>
-          ) : null}
-          {canWrite && (
-            <button className="btn btn-danger" disabled={parsing || !!activating} onClick={() => setConfirmOpen(true)}>
-              {t("document.delete")}
-            </button>
-          )}
-        </div>
+        {evidenceId ? (
+          <details className="source-actions">
+            <summary className="btn">{t("daily.actions")}</summary>
+            {management}
+          </details>
+        ) : management}
       </div>
 
       {error ? (
@@ -269,17 +371,32 @@ export function DocumentPage({
           <ErrorNotice error={error} onRetry={() => void load()} />
         </div>
       ) : null}
-      {parseError && retry ? <div className="page-error">
+      {parseError ? <div className="page-error">
         <ErrorNotice error={parseError} />
-        <button className="btn btn-primary" disabled={parsing || !!activating}
-          onClick={() => void runParse(retry.target, retry.key, retry.acceptedId)}>
+        {retry && <button className="btn btn-primary" disabled={parsing || !!activating}
+          onClick={() => void runParse(retry.target, retry.key, retry.acceptedId, retry.retryOf)}>
           {t(retry.acceptedId ? "ux.refreshJob" : "ux.retryParse")} · {retry.target.id.slice(0, 8)}
-        </button>
+        </button>}
       </div> : null}
       {job ? <JobStrip job={job} /> : null}
 
-      <section className="panel panel-body section-gap stack">
-        <h2 className="panel-title">{t("document.revisions")}</h2>
+      {revision && <div className="edition-summary">
+        <div className="row row-wrap">
+          <strong>{t("document.revision")} · {editionLabel(revision)}</strong>
+          <span className="chip">{t(viewingCurrent ? "daily.current" : revision.status === "PENDING" ? "daily.pending" : "daily.historical")}</span>
+          <StatusBadge status={revision.parse_status} />
+          {!viewingCurrent && document?.current_revision && <span className="muted">
+            {t("daily.current")} · {editionLabel(document.current_revision)}
+          </span>}
+          {!evidenceId && <button className="btn btn-sm" disabled={loading || parsing || !!activating}
+            onClick={() => { setPolls(0); void load(); }}>{t("common.refresh")}</button>}
+          {tracking && !error && <span role="status">{t(polls >= 240 ? "upload.waitTimeout" : "daily.follow")}</span>}
+        </div>
+        <ExtractionNote source={revision} showUnknown={!!revision.parsed_at} />
+      </div>}
+
+      <details key={evidenceId} className="panel panel-body revision-history" open={!evidenceId}>
+        <summary className="panel-title">{t("document.revisions")} ({revisions.length})</summary>
         {revisions.length === 0 ? (
           <p className="muted">{t("document.noRevisions")}</p>
         ) : (
@@ -325,21 +442,10 @@ export function DocumentPage({
                         >
                           {t("document.revisionOriginal")}
                         </a>
-                        {item.status === "PENDING" ? (
-                          canWrite && (
-                            <button
-                              className="btn btn-sm"
-                              disabled={!!activating || parsing || ["RUNNING", "PENDING", "QUEUED"].includes(item.parse_status)}
-                              onClick={() => void runParse(item, retry?.target.id === item.id ? retry.key : undefined,
-                                retry?.target.id === item.id ? retry.acceptedId : undefined)}
-                            >
-                              {t("document.retryPending")}
-                            </button>
-                          )
-                        ) : item.parsed_at ? (
+                        {item.status === "PENDING" ? parseAction(item) : item.parsed_at ? (
                           <Link
                             className="btn btn-sm"
-                            to={`/projects/${membership.project_id}/search?revision=${item.id}`}
+                            to={`/projects/${membership.project_id}/search?${new URLSearchParams({ revision: item.id, document: did })}`}
                           >
                             {t("document.revisionSearch")}
                           </Link>
@@ -347,8 +453,8 @@ export function DocumentPage({
                         {canWrite && item.status === "SUPERSEDED" && item.parsed_at && (
                           <button
                             className="btn btn-sm"
-                            disabled={!!activating || parsing}
-                            onClick={() => void activateRevision(item.id)}
+                            disabled={!!activating || parsing || loading || !!error || !document?.current_revision}
+                            onClick={() => proposeActivation(item)}
                           >
                             {t("document.revisionActivate")}
                           </button>
@@ -361,9 +467,9 @@ export function DocumentPage({
             </table>
           </div>
         )}
-      </section>
+      </details>
 
-      {loading ? (
+      {loading && !document ? (
         <div className="panel panel-body stack">
           <div className="skeleton skeleton-60" />
           <div className="skeleton skeleton-40" />
@@ -375,7 +481,7 @@ export function DocumentPage({
           <EmptyState title={t(revisionId ? "document.requestedRevisionMissing" : "document.noRevision")} />
         </div>
       ) : (
-        <div className="split">
+        <div className="split source-layout">
           <aside className="aside-stack">
             <div className="panel">
               <div className="panel-head">
@@ -456,10 +562,10 @@ export function DocumentPage({
               </>
             ) : (
               <div className="panel panel-body stack">
-                <span className="panel-title">{t("document.office")}</span>
+                {evidence ? <OfficePreview location={locator} text={quote}
+                  before={evidence.context_before} after={evidence.context_after} />
+                  : <span className="panel-title">{t("document.office")}</span>}
                 <p className="muted" style={{ margin: 0 }}>{t("document.officeHint")}</p>
-                {evidence && <strong className="evidence-location">{locationLabel(locator, t)}</strong>}
-                {quote ? <blockquote className="quote">{quote}</blockquote> : null}
                 <a
                   className="btn btn-primary"
                   href={documentRevisionContentUrl(did, revision.id)}
@@ -472,6 +578,30 @@ export function DocumentPage({
             )}
           </section>
         </div>
+      )}
+
+      {activation && (
+        <Modal title={t("daily.confirm")} locked={!!activating} onClose={() => { if (!activating) setActivation(null); }}>
+          <div className="stack">
+            <dl className="meta-grid">
+              <div><dt>{t("daily.current")}</dt><dd>{editionLabel(activation.current)}</dd></div>
+              <div><dt>{t("daily.next")}</dt><dd>{editionLabel(activation.target)}</dd></div>
+              <div><dt>{t("daily.pending")}</dt><dd>{activation.pending ? editionLabel(activation.pending) : "—"}</dd></div>
+            </dl>
+            <p>{t("daily.switch")}</p>
+            {activation.pending && <>
+              <p>{t("daily.preserve")}</p>
+              <label><input type="checkbox" checked={discard} disabled={!!activating || !!activationError}
+                onChange={(event) => setDiscard(event.target.checked)} /> {t("daily.discard")}</label>
+            </>}
+            {activationError ? <>
+              {activationError instanceof ApiError && [409, 412].includes(activationError.status)
+                ? <p role="alert">{t("daily.changed")}</p> : <ErrorNotice error={activationError} />}
+              <button className="btn" onClick={() => { setActivation(null); void load(); }}>{t("common.refresh")}</button>
+            </> : <button className={discard ? "btn btn-danger" : "btn btn-primary"} disabled={!!activating}
+              onClick={() => void activateRevision()}>{t(discard ? "daily.confirmDiscard" : "document.revisionActivate")}</button>}
+          </div>
+        </Modal>
       )}
 
       {confirmOpen && document ? (

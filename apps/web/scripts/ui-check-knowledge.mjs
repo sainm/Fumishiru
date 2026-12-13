@@ -39,6 +39,10 @@ try {
     const send = (json) => route.fulfill({ json });
     if (path === "/auth/me") return send({ user_id: "QA", display_name: "Demo",
       memberships: [{ project_id: "qa", project_name: "Demo", project_code: "QA", role }] });
+    if (path === project + "/jobs") return send({ items: [{
+      kind: "DOCUMENT_PARSE", document_id: "doc", revision_id: revision.id, job_id: "failed",
+      status: "FAILED", next_action: "REPLACE_SOURCE", can_retry: false,
+    }] });
     if (path === "/documents/doc") return send({ ...document, current_revision: revision });
     if (path === "/documents/doc/revisions") return send({ items: [revision] });
     if (path === project + "/embedding-models") return send({ items: modelOptions });
@@ -98,6 +102,8 @@ try {
   await page.locator(".revision-row").waitFor();
   assert.equal(await page.locator('.revision-row a[href*="/search"]').count(), 0);
   assert.equal(await page.locator('a[href$="/explorer"]').count(), 0);
+  await page.locator(".page-head .next-action", {hasText: "原本を確認"}).waitFor();
+  assert.equal(await page.locator(".page-head button", {hasText: /解析/}).count(), 0);
   Object.assign(revision, { parsed_at: revision.acquired_at, parse_status: "SUCCEEDED", page_count: 10, chunk_count: 1 });
   const search = base + project + "/search?q=";
   await page.goto(search + "key");
@@ -110,6 +116,7 @@ try {
   await card.getByText("result 3").waitFor();
   assert.equal(attempts, 3, "retry must perform a new request");
 
+  await page.locator("nav .advanced-nav summary").click();
   await page.locator('nav a[href$="/indexes"]').click();
   const build = page.locator("button.btn-primary");
   for (const id of ["m1", "m2"]) {

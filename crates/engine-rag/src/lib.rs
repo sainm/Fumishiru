@@ -110,6 +110,19 @@ fn direct_match_requires_all_words_and_whole_identifiers_in_evidence() {
     assert!(!QuoteTerms::new("Z98765").matches("該当項目なし"));
 }
 
+#[cfg(test)]
+#[test]
+fn spreadsheet_rows_require_complete_terms_within_a_single_record() {
+    let rows = ["X01\t高橋", "X010\t高橋", "X02\t山田"];
+    for query in ["X01", "Ｘ０１ 髙橋", "高橋 X01"] {
+        let terms = QuoteTerms::new(query);
+        assert_eq!(rows.map(|row| terms.matches(row)), [true, false, false]);
+    }
+    let split = QuoteTerms::new("X01 山田");
+    assert!(split.matches(&rows.join("\n")));
+    assert!(!rows.iter().any(|row| split.matches(row)));
+}
+
 fn is_katakana(ch: char) -> bool {
     matches!(
         ch as u32,

@@ -51,7 +51,6 @@ impl Authenticated {
 
 /// ログイン監査の入力。引数を増やさず、失敗理由を必ず残す。
 pub struct AuthAudit<'a> {
-    pub project: Option<ProjectId>,
     pub actor: Option<UserId>,
     pub action: &'a str,
     pub result: &'a str,
@@ -61,12 +60,52 @@ pub struct AuthAudit<'a> {
     pub trace_id: Option<&'a str>,
 }
 
+fn session_fingerprint(id: &Uuid) -> String {
+    format!("{:x}", Sha256::digest(id.as_bytes()))
+}
+
+impl AuthAudit<'_> {
+    /// アカウントの操作を任意の所属プロジェクトに帰属させない。
+    fn draft(&self) -> store::AuditDraft {
+        let subject_hash = self
+            .subject
+            .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
+        store::AuditDraft {
+            project_id: None,
+            actor_type: "USER".into(),
+            actor_id: self
+                .actor
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| "unknown".to_owned()),
+            action: self.action.to_owned(),
+            target_type: Some("user".into()),
+            target_id: self.actor.map(|u| u.to_string()),
+            input_digest: None,
+            result: self.result.to_owned(),
+            detail: serde_json::json!({
+                "provider": self.provider, "subject_sha256": subject_hash, "reason": self.reason,
+            }),
+            trace_id: self.trace_id.map(str::to_owned),
+        }
+    }
+
+    fn revocation(&self, ids: &[Uuid]) -> store::AuditDraft {
+        let mut event = self.draft();
+        event.detail["revoked"] = serde_json::json!(ids.len());
+        event.detail["revoked_sha256"] =
+            serde_json::json!(ids.iter().map(session_fingerprint).collect::<Vec<_>>());
+        event
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
     #[error("directory synchronization requires exactly one active project")]
     DirectoryScope,
     #[error("resource version changed")]
     VersionChanged,
+    #[error("directory member not found")]
+    UnknownMember,
     #[error("directory resource already exists")]
     Duplicate,
     #[error("store error: {0}")]
@@ -125,6 +164,7 @@ impl App {
         ip_hash: Option<&[u8]>,
         user_agent: Option<&str>,
         identity: &store::SessionIdentity<'_>,
+        audit: &AuthAudit<'_>,
     ) -> Result<Uuid, AuthError> {
         let id = Uuid::new_v4();
         let mut tx = self.store().begin_unscoped().await?;
@@ -141,15 +181,27 @@ impl App {
                 },
             )
             .await?;
+        if let (Some(provider), Some(subject)) = (identity.provider, identity.subject) {
+            self.store()
+                .touch_external_identity(&mut tx, provider, subject, user)
+                .await?;
+        }
+        // 成功ログが保存できなければセッションも発行しない。
+        let mut event = audit.draft();
+        event.detail["session_sha256"] = serde_json::json!(session_fingerprint(&id));
+        self.store().append_audit(&mut tx, &event).await?;
         store::commit(tx).await?;
         Ok(id)
     }
 
     /// 現在のセッションを失効させる。冪等。
-    pub async fn revoke_session(&self, session: Uuid) -> Result<(), AuthError> {
-        let mut tx = self.store().begin_unscoped().await?;
-        self.store().revoke_session(&mut tx, session).await?;
-        store::commit(tx).await?;
+    pub async fn revoke_session(
+        &self,
+        user: UserId,
+        session: Uuid,
+        trace: &str,
+    ) -> Result<(), AuthError> {
+        self.revoke_one(user, session, "auth.logout", trace).await?;
         Ok(())
     }
 
@@ -173,12 +225,37 @@ impl App {
         &self,
         user: UserId,
         session: Uuid,
+        trace: &str,
+    ) -> Result<bool, AuthError> {
+        self.revoke_one(user, session, "auth.session.revoked", trace)
+            .await
+    }
+
+    async fn revoke_one(
+        &self,
+        user: UserId,
+        session: Uuid,
+        action: &str,
+        trace: &str,
     ) -> Result<bool, AuthError> {
         let mut tx = self.store().begin_as(user, None).await?;
         let revoked = self
             .store()
             .revoke_user_session(&mut tx, session, user)
             .await?;
+        if revoked {
+            let event = AuthAudit {
+                actor: Some(user),
+                action,
+                result: "SUCCESS",
+                provider: "session",
+                subject: None,
+                reason: None,
+                trace_id: Some(trace),
+            }
+            .revocation(&[session]);
+            self.store().audit_revocation(&mut tx, &event).await?;
+        }
         store::commit(tx).await?;
         Ok(revoked)
     }
@@ -189,30 +266,45 @@ impl App {
         user: UserId,
         keep: Uuid,
         idle_seconds: Option<i64>,
+        trace: &str,
     ) -> Result<u64, AuthError> {
         let mut tx = self.store().begin_as(user, None).await?;
         let revoked = self
             .store()
             .revoke_other_sessions(&mut tx, user, keep, idle_seconds)
             .await?;
+        let event = AuthAudit {
+            actor: Some(user),
+            action: "auth.session.others_revoked",
+            result: "SUCCESS",
+            provider: "session",
+            subject: None,
+            reason: None,
+            trace_id: Some(trace),
+        }
+        .revocation(&revoked);
+        self.store().audit_revocation(&mut tx, &event).await?;
         store::commit(tx).await?;
-        Ok(revoked)
+        Ok(revoked.len() as u64)
     }
 
-    /// IdP 主導ログアウト（subject / sid）。
+    /// IdP 主導ログアウト（subject / sid）。sid は監査に直接書かない。
     pub async fn revoke_identity_sessions(
         &self,
-        provider: &str,
-        subject: Option<&str>,
+        audit: &AuthAudit<'_>,
         idp_sid: Option<&str>,
     ) -> Result<u64, AuthError> {
         let mut tx = self.store().begin_unscoped().await?;
         let revoked = self
             .store()
-            .revoke_sessions_by_identity(&mut tx, provider, subject, idp_sid)
+            .revoke_sessions_by_identity(&mut tx, audit.provider, audit.subject, idp_sid)
             .await?;
+        let mut event = audit.revocation(&revoked);
+        event.actor_type = "SYSTEM".into();
+        event.actor_id = "OIDC".into();
+        self.store().audit_revocation(&mut tx, &event).await?;
         store::commit(tx).await?;
-        Ok(revoked)
+        Ok(revoked.len() as u64)
     }
 
     /// 共有レート制限。上限超過なら Retry-After 秒を返す。
@@ -362,11 +454,6 @@ impl App {
             .await?;
 
         let live = user.filter(|u| u.is_active);
-        if live.is_some() {
-            self.store()
-                .touch_external_identity(&mut tx, provider, subject)
-                .await?;
-        }
         store::commit(tx).await?;
 
         Ok(live.map(|u| Authenticated {
@@ -380,37 +467,8 @@ impl App {
 
     /// ログインの成否を監査ログへ残す。subject は生値を残さず SHA-256 にする。
     pub async fn record_auth_audit(&self, audit: &AuthAudit<'_>) -> Result<(), AuthError> {
-        let subject_hash = audit
-            .subject
-            .map(|s| format!("{:x}", Sha256::digest(s.as_bytes())));
-        let detail = serde_json::json!({
-            "provider": audit.provider,
-            "subject_sha256": subject_hash,
-            "reason": audit.reason,
-        });
-        let actor_id = audit
-            .actor
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| "unknown".to_owned());
-
         let mut tx = self.store().begin_unscoped().await?;
-        self.store()
-            .append_audit(
-                &mut tx,
-                &store::AuditDraft {
-                    project_id: audit.project.map(|p| p.as_uuid()),
-                    actor_type: "USER".into(),
-                    actor_id: actor_id.clone(),
-                    action: audit.action.to_owned(),
-                    target_type: Some("user".into()),
-                    target_id: audit.actor.map(|u| u.to_string()),
-                    input_digest: None,
-                    result: audit.result.to_owned(),
-                    detail,
-                    trace_id: audit.trace_id.map(str::to_owned),
-                },
-            )
-            .await?;
+        self.store().append_audit(&mut tx, &audit.draft()).await?;
         store::commit(tx).await?;
         Ok(())
     }

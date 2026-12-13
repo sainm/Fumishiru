@@ -111,28 +111,23 @@ pub(crate) async fn oidc_backchannel_logout(
     let provider = runtime.config().issuer.clone();
     let revoked = state
         .app
-        .revoke_identity_sessions(&provider, logout.subject.as_deref(), logout.sid.as_deref())
+        .revoke_identity_sessions(
+            &app::AuthAudit {
+                actor: None,
+                action: "auth.sso.logout",
+                result: "SUCCESS",
+                provider: &provider,
+                subject: logout.subject.as_deref(),
+                reason: None,
+                trace_id: Some(trace.as_str()),
+            },
+            logout.sid.as_deref(),
+        )
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "session revoke failed");
             ApiError::new(ErrorCode::Internal, &trace)
         })?;
-    if let Err(e) = state
-        .app
-        .record_auth_audit(&app::AuthAudit {
-            project: None,
-            actor: None,
-            action: "auth.sso.logout",
-            result: "SUCCESS",
-            provider: &provider,
-            subject: logout.subject.as_deref(),
-            reason: None,
-            trace_id: Some(trace.as_str()),
-        })
-        .await
-    {
-        tracing::error!(error = %e, "sso logout audit failed");
-    }
     tracing::info!(revoked, "back-channel logout applied");
     Ok(StatusCode::OK)
 }
@@ -171,28 +166,23 @@ async fn frontchannel_logout(
     }
     let revoked = state
         .app
-        .revoke_identity_sessions(&expected, None, Some(&sid))
+        .revoke_identity_sessions(
+            &app::AuthAudit {
+                actor: None,
+                action: "auth.sso.frontchannel_logout",
+                result: "SUCCESS",
+                provider: &expected,
+                subject: None,
+                reason: None,
+                trace_id: Some(trace.as_str()),
+            },
+            Some(&sid),
+        )
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "front-channel logout failed");
             ApiError::new(ErrorCode::Internal, trace)
         })?;
-    if let Err(e) = state
-        .app
-        .record_auth_audit(&app::AuthAudit {
-            project: None,
-            actor: None,
-            action: "auth.sso.frontchannel_logout",
-            result: "SUCCESS",
-            provider: &expected,
-            subject: None,
-            reason: Some(&sid),
-            trace_id: Some(trace.as_str()),
-        })
-        .await
-    {
-        tracing::error!(error = %e, "front-channel logout audit failed");
-    }
     tracing::info!(revoked, "front-channel logout applied");
     Ok(StatusCode::OK)
 }
@@ -284,7 +274,7 @@ pub(crate) async fn revoke_session(
         .map_err(|_| ApiError::new(ErrorCode::NotFound, &trace))?;
     let revoked = state
         .app
-        .revoke_user_session(auth.user_id, session)
+        .revoke_user_session(auth.user_id, session, trace.as_str())
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "session revoke failed");
@@ -309,7 +299,12 @@ pub(crate) async fn logout_all(
     let keep = auth.session_id.unwrap_or_else(Uuid::nil);
     let revoked = state
         .app
-        .revoke_other_sessions(auth.user_id, keep, state.session.idle_seconds())
+        .revoke_other_sessions(
+            auth.user_id,
+            keep,
+            state.session.idle_seconds(),
+            trace.as_str(),
+        )
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "logout-all failed");
@@ -480,11 +475,22 @@ pub(crate) async fn oidc_callback(
     };
 
     let roles = if runtime.config().sync_directory_roles {
+        let Some(groups) = identity.groups.as_deref() else {
+            audit_failure(
+                &state,
+                &trace,
+                &provider,
+                Some(&identity.subject),
+                "groups_incomplete",
+            )
+            .await;
+            return error_redirect("groups_incomplete");
+        };
         state
             .app
-            .sync_group_roles(authed.user_id, &provider, &identity.groups, trace.as_str())
+            .sync_group_roles(authed.user_id, &provider, groups, trace.as_str())
             .await
-            .map(|_| ())
+            .and_then(|role| role.map(|_| ()).ok_or(app::AuthError::DirectoryScope))
     } else {
         state.app.check_manual_memberships(authed.user_id).await
     };
@@ -505,22 +511,6 @@ pub(crate) async fn oidc_callback(
         });
     }
 
-    let memberships = match state.app.memberships(authed.user_id).await {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::error!(error = %e, "sso membership lookup failed");
-            audit_failure(
-                &state,
-                &trace,
-                &provider,
-                Some(&identity.subject),
-                "membership_lookup_failed",
-            )
-            .await;
-            return error_redirect("internal");
-        }
-    };
-
     let now = Utc::now();
     let ip_hash = state.session.fingerprint(&client_info.ip);
     let session_id = match state
@@ -534,6 +524,15 @@ pub(crate) async fn oidc_callback(
                 provider: Some(&provider),
                 subject: Some(&identity.subject),
                 idp_sid: identity.sid.as_deref(),
+            },
+            &app::AuthAudit {
+                actor: Some(authed.user_id),
+                action: "auth.sso.login",
+                result: "SUCCESS",
+                provider: &provider,
+                subject: Some(&identity.subject),
+                reason: None,
+                trace_id: Some(trace.as_str()),
             },
         )
         .await
@@ -552,23 +551,6 @@ pub(crate) async fn oidc_callback(
             return error_redirect("internal");
         }
     };
-
-    if let Err(e) = state
-        .app
-        .record_auth_audit(&app::AuthAudit {
-            project: memberships.first().map(|m| m.project_id),
-            actor: Some(authed.user_id),
-            action: "auth.sso.login",
-            result: "SUCCESS",
-            provider: &provider,
-            subject: Some(&identity.subject),
-            reason: None,
-            trace_id: Some(trace.as_str()),
-        })
-        .await
-    {
-        tracing::error!(error = %e, "sso success audit failed");
-    }
 
     let cookie = state.session.issue(session_id, authed.user_id, now);
     let mut response = Redirect::to(&flow.return_to).into_response();
@@ -597,7 +579,6 @@ async fn audit_failure(
     if let Err(e) = state
         .app
         .record_auth_audit(&app::AuthAudit {
-            project: None,
             actor: None,
             action: "auth.sso.login",
             result: "FAILED",
@@ -677,7 +658,6 @@ pub(crate) async fn login(
         if let Err(e) = state
             .app
             .record_auth_audit(&app::AuthAudit {
-                project: None,
                 actor: None,
                 action: "auth.password.login",
                 result: "FAILED",
@@ -709,6 +689,15 @@ pub(crate) async fn login(
             Some(&ip_hash),
             client.user_agent.as_deref(),
             &app::SessionIdentity::default(),
+            &app::AuthAudit {
+                actor: Some(authed.user_id),
+                action: "auth.password.login",
+                result: "SUCCESS",
+                provider: "password",
+                subject: Some(&req.login_id),
+                reason: None,
+                trace_id: Some(trace.as_str()),
+            },
         )
         .await
         .map_err(|e| {
@@ -716,23 +705,6 @@ pub(crate) async fn login(
             ApiError::new(ErrorCode::Internal, &trace)
         })?;
     let cookie = state.session.issue(session, authed.user_id, now);
-
-    if let Err(e) = state
-        .app
-        .record_auth_audit(&app::AuthAudit {
-            project: memberships.first().map(|m| m.project_id),
-            actor: Some(authed.user_id),
-            action: "auth.password.login",
-            result: "SUCCESS",
-            provider: "password",
-            subject: Some(&req.login_id),
-            reason: None,
-            trace_id: Some(trace.as_str()),
-        })
-        .await
-    {
-        tracing::error!(error = %e, "password success audit failed");
-    }
 
     let body = LoginResponse {
         user_id: authed.user_id,
@@ -763,7 +735,11 @@ pub(crate) async fn logout(
         .and_then(|v| v.to_str().ok())
         .and_then(|c| cookie_value(c, crate::auth::session::COOKIE_NAME));
     if let Some(claims) = raw.and_then(|r| state.session.verify(r, Utc::now())) {
-        if let Err(e) = state.app.revoke_session(claims.session_id).await {
+        if let Err(e) = state
+            .app
+            .revoke_session(claims.user_id, claims.session_id, trace.as_str())
+            .await
+        {
             tracing::error!(error = %e, "session revoke failed");
             return ApiError::new(ErrorCode::AuthLogoutUnavailable, &trace).into_response();
         }

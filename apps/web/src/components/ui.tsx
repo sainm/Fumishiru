@@ -126,10 +126,12 @@ export function Modal({
   title,
   children,
   onClose,
+  locked = false,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
+  locked?: boolean;
 }) {
   const { t } = useT();
   const titleId = useId();
@@ -202,7 +204,7 @@ export function Modal({
         <h2 id={titleId}>{title}</h2>
         {children}
         <div className="row row-end modal-actions">
-          <button className="btn" onClick={onClose}>
+          <button className="btn" disabled={locked} onClick={onClose}>
             {t("common.close")}
           </button>
         </div>

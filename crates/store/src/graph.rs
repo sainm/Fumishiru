@@ -509,6 +509,7 @@ impl Store {
         query: &str,
         entity_type: Option<&str>,
         limit: i64,
+        after: Option<(&str, Uuid)>,
     ) -> Result<Vec<GraphEntityRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, entity_type, natural_key, name, qualified_name, revision, resolution, properties,
@@ -518,6 +519,8 @@ impl Store {
                 AND ($2 = '' OR name ILIKE '%' || $2 || '%'
                      OR qualified_name ILIKE '%' || $2 || '%')
                 AND ($3::text IS NULL OR entity_type = $3)
+                AND ($5::text IS NULL OR (-similarity(name, $2), name, id)
+                    > (-similarity($5, $2), $5, $6::uuid))
               ORDER BY similarity(name, $2) DESC, name, id
               LIMIT $4",
         )
@@ -525,6 +528,8 @@ impl Store {
         .bind(query)
         .bind(entity_type)
         .bind(limit)
+        .bind(after.map(|(name, _)| name))
+        .bind(after.map(|(_, id)| id))
         .fetch_all(&mut **tx)
         .await?;
         Ok(rows.iter().map(entity_row).collect())
@@ -1158,7 +1163,8 @@ impl Store {
                     COALESCE((SELECT json_agg(json_build_object(
                        'name', r.name, 'display_name_ja', r.display_name_ja,
                        'source_types', r.source_types, 'target_types', r.target_types,
-                       'cardinality', r.cardinality, 'is_transitive', r.is_transitive) ORDER BY r.name)
+                       'cardinality', r.cardinality, 'is_transitive', r.is_transitive,
+                       'properties_schema', r.properties_schema) ORDER BY r.name)
                        FROM graph_meta.relation_type r WHERE r.ontology_version_id = v.id), '[]') AS relation_types
                FROM graph_meta.ontology_version v
               WHERE v.status = 'PUBLISHED' AND (v.project_id = core.current_project() OR v.is_kb_template)
@@ -1334,7 +1340,8 @@ impl Store {
                     COALESCE((SELECT json_agg(json_build_object(
                        'name', r.name, 'display_name_ja', r.display_name_ja,
                        'source_types', r.source_types, 'target_types', r.target_types,
-                       'cardinality', r.cardinality, 'is_transitive', r.is_transitive)
+                       'cardinality', r.cardinality, 'is_transitive', r.is_transitive,
+                       'properties_schema', r.properties_schema)
                        ORDER BY r.name)
                        FROM graph_meta.relation_type r WHERE r.ontology_version_id = $1), '[]') AS relation_types",
         )

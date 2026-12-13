@@ -113,6 +113,42 @@ async fn all_section_keys_are_resolved_and_body_is_not_a_label() {
         .await
         .unwrap();
     assert!(!all.has_more);
+
+    // All labels tie, including similarity; the 51st entry must still be reachable.
+    let repeated = (0..51)
+        .map(|ordinal| NodeDraft {
+            id: Uuid::new_v4(),
+            revision_id: revision,
+            parent_id: None,
+            node_type: "REGION".into(),
+            locator: json!({"kind":"xlsx","sheet":"同名","range":"A1:B2"}),
+            ordinal,
+            text: None,
+            meta: json!({}),
+        })
+        .collect::<Vec<_>>();
+    db.sync_document_nodes(&mut tx, project.0, document, revision, &repeated)
+        .await
+        .unwrap();
+    let first = db
+        .graph_search_entities(&mut tx, project.0, "同名", Some("Region"), 50, None)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 50);
+    let anchor = first.last().unwrap();
+    let last = db
+        .graph_search_entities(
+            &mut tx,
+            project.0,
+            "同名",
+            Some("Region"),
+            50,
+            Some((&anchor.name, anchor.id)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(last.len(), 1);
+    assert!(last[0].id > anchor.id);
     tx.rollback().await.unwrap();
 }
 

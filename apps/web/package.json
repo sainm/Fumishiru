@@ -18,9 +18,10 @@
     "check:ui:ontology": "node scripts/ui-check-ontology.mjs",
     "check:ui:search-evidence": "node scripts/ui-check-search-evidence.mjs",
     "check:ui:all": "node scripts/check-ui-all.mjs",
+    "check:ui:graph-review": "node scripts/ui-check-graph-review.mjs",
     "check:ui:knowledge": "node scripts/ui-check-knowledge.mjs",
     "check:ui:ux": "node scripts/ui-check-ux.mjs",
-    "check:ui:import": "node scripts/ui-check-import.mjs"
+    "check:ui:import": "node scripts/ui-check-import.mjs && node scripts/ui-check-daily.mjs"
   },
   "dependencies": {
     "i18next": "26.7.2",

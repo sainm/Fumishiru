@@ -75,6 +75,50 @@ pub struct RegisterDocumentRequest {
     pub mime_type: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingRevisionPolicy {
+    #[default]
+    Preserve,
+    Discard,
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct ActivateRevisionRequest {
+    pub expected_current_revision_id: RevisionId,
+    pub expected_pending_revision_id: Option<RevisionId>,
+    #[serde(default)]
+    pub pending_policy: PendingRevisionPolicy,
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct BrowserImportItem {
+    pub client_id: uuid::Uuid,
+    pub target_document_id: Option<DocumentId>,
+    #[serde(flatten)]
+    pub registration: RegisterDocumentRequest,
+}
+
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct BrowserImportRequest {
+    /// up to five already-uploaded originals per HTTP request
+    pub items: Vec<BrowserImportItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BrowserImportResult {
+    pub client_id: uuid::Uuid,
+    pub document_id: Option<DocumentId>,
+    pub revision_id: Option<RevisionId>,
+    pub job_id: Option<JobId>,
+    pub error: Option<crate::Problem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct BrowserImportResponse {
+    pub items: Vec<BrowserImportResult>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RevisionSummary {
     pub id: RevisionId,
@@ -88,6 +132,10 @@ pub struct RevisionSummary {
     pub page_count: i64,
     pub chunk_count: i64,
     pub parse_status: String,
+    /// Last published extraction, independent of a running or failed reparse.
+    /// No receipt means unknown, not complete.
+    #[serde(default)]
+    pub coverage: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -140,6 +188,10 @@ pub struct DocumentSummary {
     pub page_count: i64,
     pub chunk_count: i64,
     pub parse_status: String,
+    /// Last published extraction, independent of a running or failed reparse.
+    /// No receipt means unknown, not complete.
+    #[serde(default)]
+    pub coverage: Option<serde_json::Value>,
     pub updated_at: DateTime<Utc>,
 }
 

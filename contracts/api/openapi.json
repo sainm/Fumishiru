@@ -1603,6 +1603,22 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ActivateRevisionRequest"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "",
@@ -1625,6 +1641,78 @@
             }
           },
           "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{pid}/documents:browser-import": {
+      "post": {
+        "tags": [
+          "crate::routes::document"
+        ],
+        "operationId": "browser_import",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BrowserImportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BrowserImportResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
             "description": "",
             "content": {
               "application/json": {
@@ -1834,6 +1922,15 @@
             "name": "entity_type",
             "in": "query",
             "description": "Entity type",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "前の応答の next_cursor。検索条件は固定",
             "required": false,
             "schema": {
               "type": "string"
@@ -2135,6 +2232,15 @@
         "operationId": "upsert_entity_type",
         "parameters": [
           {
+            "name": "create_only",
+            "in": "query",
+            "description": "true: 新規のみ、false: 既存の表示項目のみ編集、省略: 従来の追加・更新",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "If-Match",
             "in": "header",
             "description": "draft_etag（草稿の操作時は必須）",
@@ -2361,6 +2467,15 @@
         "summary": "DRAFT に関係型を追加 / 更新する。",
         "operationId": "upsert_relation_type",
         "parameters": [
+          {
+            "name": "create_only",
+            "in": "query",
+            "description": "true: 新規のみ、false: 既存の表示項目のみ編集、省略: 従来の追加・更新",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
           {
             "name": "If-Match",
             "in": "header",
@@ -3556,6 +3671,30 @@
   },
   "components": {
     "schemas": {
+      "ActivateRevisionRequest": {
+        "type": "object",
+        "required": [
+          "expected_current_revision_id"
+        ],
+        "properties": {
+          "expected_current_revision_id": {
+            "$ref": "#/components/schemas/RevisionId"
+          },
+          "expected_pending_revision_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RevisionId"
+              }
+            ]
+          },
+          "pending_policy": {
+            "$ref": "#/components/schemas/PendingRevisionPolicy"
+          }
+        }
+      },
       "AuditEntry": {
         "type": "object",
         "required": [
@@ -3654,6 +3793,116 @@
         "properties": {
           "logout_token": {
             "type": "string"
+          }
+        }
+      },
+      "BrowserImportItem": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/RegisterDocumentRequest"
+          },
+          {
+            "type": "object",
+            "required": [
+              "client_id"
+            ],
+            "properties": {
+              "client_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "target_document_id": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/DocumentId"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "BrowserImportRequest": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrowserImportItem"
+            },
+            "description": "up to five already-uploaded originals per HTTP request"
+          }
+        }
+      },
+      "BrowserImportResponse": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BrowserImportResult"
+            }
+          }
+        }
+      },
+      "BrowserImportResult": {
+        "type": "object",
+        "required": [
+          "client_id"
+        ],
+        "properties": {
+          "client_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "document_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DocumentId"
+              }
+            ]
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Problem"
+              }
+            ]
+          },
+          "job_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/JobId"
+              }
+            ]
+          },
+          "revision_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RevisionId"
+              }
+            ]
           }
         }
       },
@@ -4099,6 +4348,9 @@
             "type": "integer",
             "format": "int64"
           },
+          "coverage": {
+            "description": "Last published extraction, independent of a running or failed reparse.\nNo receipt means unknown, not complete."
+          },
           "current_revision_id": {
             "oneOf": [
               {
@@ -4415,14 +4667,25 @@
       "GraphEntitySearchResponse": {
         "type": "object",
         "required": [
-          "items"
+          "items",
+          "has_more"
         ],
         "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
           "items": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/GraphEntity"
             }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "同じ検索条件で次のページを取得する。末尾なら null。"
           }
         }
       },
@@ -4721,9 +4984,18 @@
         "type": "object",
         "required": [
           "line",
-          "status"
+          "status",
+          "attempt_count",
+          "can_retry"
         ],
         "properties": {
+          "attempt_count": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "can_retry": {
+            "type": "boolean"
+          },
           "child_job_id": {
             "type": [
               "string",
@@ -4737,12 +5009,37 @@
               "null"
             ]
           },
+          "coverage": {},
           "document_id": {
             "type": [
               "string",
               "null"
             ],
             "format": "uuid"
+          },
+          "effective_error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/JobErrorItem"
+              }
+            ]
+          },
+          "effective_job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Current result of the last linked parse, not a mutation of registration status."
+          },
+          "effective_status": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "error": {
             "oneOf": [
@@ -4758,12 +5055,19 @@
             "type": "integer",
             "format": "int32"
           },
+          "next_action": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "retry_job_id": {
             "type": [
               "string",
               "null"
             ],
-            "format": "uuid"
+            "format": "uuid",
+            "description": "First retry, retained for backwards-compatible audit links."
           },
           "revision_id": {
             "type": [
@@ -4979,6 +5283,13 @@
                   "null"
                 ],
                 "format": "date-time"
+              },
+              "next_action": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "RETRY / REPLACE_SOURCE / SPLIT_SOURCE / REINDEX / CHECK_SETTINGS / SUPERSEDED."
               },
               "retry_job_id": {
                 "type": [
@@ -5357,6 +5668,9 @@
           "name": {
             "type": "string"
           },
+          "properties_schema": {
+            "description": "旧クライアントが省略した場合は、既存の定義を保持する。"
+          },
           "source_types": {
             "type": "array",
             "items": {
@@ -5504,6 +5818,13 @@
             "type": "string"
           }
         }
+      },
+      "PendingRevisionPolicy": {
+        "type": "string",
+        "enum": [
+          "preserve",
+          "discard"
+        ]
       },
       "Problem": {
         "type": "object",
@@ -6173,6 +6494,9 @@
           "content_hash": {
             "type": "string"
           },
+          "coverage": {
+            "description": "Last published extraction, independent of a running or failed reparse.\nNo receipt means unknown, not complete."
+          },
           "file_size": {
             "type": "integer",
             "format": "int64"
@@ -6590,6 +6914,17 @@
               "$ref": "#/components/schemas/TreeNode"
             }
           },
+          "parent_node": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TreeNode",
+                "description": "parent 指定時だけ、同じ版で照合した節を返す。子を持たない節も識別できる。"
+              }
+            ]
+          },
           "truncated": {
             "type": "boolean"
           }
@@ -6601,6 +6936,10 @@
           "role"
         ],
         "properties": {
+          "preserve_role": {
+            "type": "boolean",
+            "description": "true の場合、同期中かつ確認したロールと一致するときだけ管理元を手動に変更する。"
+          },
           "role": {
             "$ref": "#/components/schemas/Role"
           }

@@ -125,12 +125,17 @@ async fn switched_revision_and_model_are_observed_together() -> Result<(), store
     assert_eq!(
         db.search_scope_counts(&mut reader, pid.0, &scope(b.id))
             .await?,
-        (1, 0)
+        (1, 0, 0, 0)
     );
     assert_eq!(
         db.search_scope_counts(&mut reader, pid.0, &scope(Uuid::new_v4()))
             .await?,
-        (0, 0)
+        (0, 0, 0, 0)
+    );
+    // A predates coverage measurements. It is not a fully measured revision.
+    assert_eq!(
+        db.search_scope_counts(&mut reader, pid.0, &filter).await?,
+        (1, 1, 0, 1)
     );
     let lexical = db
         .search_lexical(&mut reader, pid.0, "alpha", &filter, 10)
@@ -144,6 +149,14 @@ async fn switched_revision_and_model_are_observed_together() -> Result<(), store
     db.insert_chunks(&mut writer, new_model, std::slice::from_ref(&second))
         .await?;
     db.mark_revision_parsed(&mut writer, b.id).await?;
+    db.update_parse_run(
+        &mut writer,
+        fresh,
+        "SUCCEEDED",
+        &json!({"coverage": {"needs_review": true}}),
+        None,
+    )
+    .await?;
     let build = db.create_index_build(&mut writer, pid.0, new_model).await?;
     db.update_index_build(&mut writer, build, "READY", 1, None)
         .await?;
@@ -165,6 +178,15 @@ async fn switched_revision_and_model_are_observed_together() -> Result<(), store
     store::commit(reader).await?;
 
     let mut after = db.begin_retrieval_snapshot(pid).await?;
+    assert_eq!(
+        db.search_scope_counts(&mut after, pid.0, &filter).await?,
+        (1, 1, 1, 0)
+    );
+    assert_eq!(
+        db.search_scope_counts(&mut after, pid.0, &scope(a.id))
+            .await?,
+        (1, 1, 0, 1)
+    );
     assert_eq!(
         db.active_embedding_model(&mut after, pid.0).await?.0,
         new_model

@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
+use crate::office::{Control, OfficeError};
 use serde_json::{Map, Value};
 
 use super::a1::CellRef;
@@ -64,9 +65,28 @@ pub fn plan_sheet(
     styles: &Styles,
     base_ordinal: i32,
 ) -> SheetPlan {
-    let regions = detect_regions(sheet, cells, merged, styles);
-    let chunks = plan_chunks(sheet, cells, merged, &regions, base_ordinal);
-    SheetPlan { regions, chunks }
+    checked_plan_sheet(
+        sheet,
+        cells,
+        merged,
+        styles,
+        base_ordinal,
+        &Control::default(),
+    )
+    .expect("plain planner has no cancellation or deadline")
+}
+
+pub(super) fn checked_plan_sheet(
+    sheet: &Sheet,
+    cells: &SheetCells,
+    merged: &[MergedRegion],
+    styles: &Styles,
+    base_ordinal: i32,
+    control: &Control,
+) -> Result<SheetPlan, OfficeError> {
+    let regions = checked_regions(sheet, cells, merged, styles, control)?;
+    let chunks = plan_chunks(sheet, cells, merged, &regions, base_ordinal, control)?;
+    Ok(SheetPlan { regions, chunks })
 }
 
 pub fn detect_regions(
@@ -75,6 +95,18 @@ pub fn detect_regions(
     merged: &[MergedRegion],
     styles: &Styles,
 ) -> Vec<Region> {
+    checked_regions(sheet, cells, merged, styles, &Control::default())
+        .expect("plain region detection has no cancellation or deadline")
+}
+
+fn checked_regions(
+    sheet: &Sheet,
+    cells: &SheetCells,
+    merged: &[MergedRegion],
+    styles: &Styles,
+    control: &Control,
+) -> Result<Vec<Region>, OfficeError> {
+    control.check()?;
     let occ = occupied(cells, merged);
     let rows: Vec<u32> = occ
         .iter()
@@ -87,6 +119,7 @@ pub fn detect_regions(
     let mut out = Vec::new();
 
     for (r1, r2) in row_bands {
+        control.check()?;
         let cols: Vec<u32> = occ
             .range((r1, 0)..=(r2, u32::MAX))
             .map(|(_, c)| *c)
@@ -94,10 +127,11 @@ pub fn detect_regions(
             .into_iter()
             .collect();
         for (c1, c2) in bands(&cols) {
+            control.check()?;
             let points: Vec<(u32, u32)> = occ
-                .iter()
+                .range((r1, 0)..=(r2, u32::MAX))
                 .copied()
-                .filter(|(r, c)| *r >= r1 && *r <= r2 && *c >= c1 && *c <= c2)
+                .filter(|(_, c)| *c >= c1 && *c <= c2)
                 .collect();
             if points.is_empty() {
                 continue;
@@ -131,7 +165,8 @@ pub fn detect_regions(
                 c2: r.col_end,
             })
             .collect(),
-    );
+        control,
+    )?;
 
     let mut regions: Vec<Region> = merged_bounds
         .into_iter()
@@ -147,10 +182,11 @@ pub fn detect_regions(
         .collect();
 
     for region in &mut regions {
+        control.check()?;
         region.header_row = detect_header(region, cells, merged, styles);
     }
     regions.sort_by_key(|r| (r.row_start, r.col_start));
-    regions
+    Ok(regions)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,10 +228,11 @@ fn union(a: Bounds, b: Bounds) -> Bounds {
     }
 }
 
-fn merge_small(mut regions: Vec<Bounds>) -> Vec<Bounds> {
+fn merge_small(mut regions: Vec<Bounds>, control: &Control) -> Result<Vec<Bounds>, OfficeError> {
     loop {
         let mut merged = false;
         'outer: for i in 0..regions.len() {
+            control.check()?;
             if area(&regions[i]) >= 4 {
                 continue;
             }
@@ -211,7 +248,7 @@ fn merge_small(mut regions: Vec<Bounds>) -> Vec<Bounds> {
             }
         }
         if !merged {
-            return regions;
+            return Ok(regions);
         }
     }
 }
@@ -232,7 +269,10 @@ fn split_blank_rows(bounds: Bounds, occ: &BTreeSet<(u32, u32)>) -> Vec<Bounds> {
     let mut start = bounds.r1;
     let mut run = 0u32;
     for row in bounds.r1..=bounds.r2 {
-        let empty = (bounds.c1..=bounds.c2).all(|col| !occ.contains(&(row, col)));
+        let empty = occ
+            .range((row, bounds.c1)..=(row, bounds.c2))
+            .next()
+            .is_none();
         if empty {
             run += 1;
             if run >= 3 {
@@ -394,12 +434,11 @@ fn merged_map(merged: &[MergedRegion]) -> HashMap<(u32, u32), (u32, u32)> {
 fn header_keys(
     region: &Region,
     cells: &SheetCells,
-    merged: &[MergedRegion],
+    map: &HashMap<(u32, u32), (u32, u32)>,
 ) -> Vec<Option<String>> {
     let Some(header_row) = region.header_row else {
         return Vec::new();
     };
-    let map = merged_map(merged);
     (region.col_start..=region.col_end)
         .map(|col| {
             let anchor = map
@@ -514,22 +553,34 @@ fn plan_chunks(
     merged: &[MergedRegion],
     regions: &[Region],
     base_ordinal: i32,
-) -> Vec<XlsxChunk> {
+    control: &Control,
+) -> Result<Vec<XlsxChunk>, OfficeError> {
+    control.check()?;
     let map = merged_map(merged);
+    let mut render_bytes = 0usize;
     let mut out = Vec::new();
     let mut ordinal = base_ordinal;
 
     for region in regions {
+        control.check()?;
         let title = title_text(region, cells, &map);
-        let keys = header_keys(region, cells, merged);
+        let keys = header_keys(region, cells, &map);
         let data_start = region
             .header_row
             .map(|row| row + 1)
             .unwrap_or(region.row_start);
-        let blocks: Vec<(u32, Vec<String>)> = (data_start..=region.row_end)
-            .map(|row| (row, row_lines(region, row, &keys, cells, &map)))
-            .filter(|(_, lines)| !lines.is_empty())
-            .collect();
+        let mut blocks = Vec::new();
+        for row in data_start..=region.row_end {
+            control.check()?;
+            let lines = row_lines(region, row, &keys, cells, &map);
+            if !lines.is_empty() {
+                render_bytes += lines.iter().map(String::len).sum::<usize>();
+                if control.deadline.is_some() && render_bytes > 32 * 1024 * 1024 {
+                    return Err(OfficeError::Limit("1シートの展開テキストが32 MiB超"));
+                }
+                blocks.push((row, lines));
+            }
+        }
         if blocks.is_empty() {
             continue;
         }
@@ -537,6 +588,7 @@ fn plan_chunks(
         let mut groups: Vec<Vec<usize>> = Vec::new();
         let mut current: Vec<usize> = Vec::new();
         for index in 0..blocks.len() {
+            control.check()?;
             let mut candidate = current.clone();
             candidate.push(index);
             let text = chunk_text(
@@ -562,6 +614,7 @@ fn plan_chunks(
         }
 
         for group in groups {
+            control.check()?;
             let row_start = blocks[group[0]].0;
             let row_end = blocks[*group.last().unwrap()].0;
             let group_blocks: Vec<Vec<String>> =
@@ -573,6 +626,7 @@ fn plan_chunks(
             let text = chunk_text(sheet, region, title.as_deref(), &group_blocks);
             if group_blocks.len() == 1 && token_count(&text) > CHUNK_TOKENS {
                 for line in &group_blocks[0] {
+                    control.check()?;
                     let single = chunk_text(sheet, region, title.as_deref(), &[vec![line.clone()]]);
                     push_chunk(
                         &mut out,
@@ -601,7 +655,7 @@ fn plan_chunks(
             );
         }
     }
-    out
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]

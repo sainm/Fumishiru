@@ -71,14 +71,14 @@ impl Store {
     ) -> Result<(i64, Vec<ScimUserRow>), StoreError> {
         let total = sqlx::query_scalar(
             "SELECT count(*) FROM core.app_user
-            WHERE $1::text IS NULL OR lower(login_id) = lower($1)",
+            WHERE scim_deleted_at IS NULL AND ($1::text IS NULL OR lower(login_id) = lower($1))",
         )
         .bind(name)
         .fetch_one(&mut **tx)
         .await?;
         let rows = sqlx::query(
             "SELECT id, login_id, display_name, email, is_active, scim_version
-               FROM core.app_user WHERE $1::text IS NULL OR lower(login_id) = lower($1)
+               FROM core.app_user WHERE scim_deleted_at IS NULL AND ($1::text IS NULL OR lower(login_id) = lower($1))
               ORDER BY login_id, id LIMIT $2 OFFSET $3",
         )
         .bind(name)
@@ -96,7 +96,7 @@ impl Store {
     ) -> Result<Option<ScimUserRow>, StoreError> {
         let row = sqlx::query(
             "SELECT id, login_id, display_name, email, is_active, scim_version
-               FROM core.app_user WHERE id = $1",
+               FROM core.app_user WHERE id = $1 AND scim_deleted_at IS NULL",
         )
         .bind(id.0)
         .fetch_optional(&mut **tx)
@@ -140,7 +140,7 @@ impl Store {
             "UPDATE core.app_user
                 SET display_name = $2, email = $3, is_active = $4,
                     scim_version = scim_version + 1
-              WHERE id = $1 AND scim_version = $5
+              WHERE id = $1 AND scim_version = $5 AND scim_deleted_at IS NULL
               RETURNING id, login_id, display_name, email, is_active, scim_version",
         )
         .bind(current.id.0)
@@ -151,6 +151,66 @@ impl Store {
         .fetch_optional(&mut **tx)
         .await?;
         Ok(row.as_ref().map(user_row))
+    }
+
+    /// 監査・履歴の参照先は UUID で維持する。旧 ID は再利用せず、
+    /// 新規採用時に同じログイン名を新しい UUID で登録可能にする。
+    pub async fn tombstone_scim_user(
+        &self,
+        tx: &mut Tx<'_>,
+        current: &ScimUserRow,
+    ) -> Result<Option<i64>, StoreError> {
+        let version = sqlx::query_scalar(
+            "UPDATE core.app_user
+                SET scim_deleted_at = now(), is_active = false, password_hash = NULL,
+                    login_id = 'deleted-' || gen_random_uuid()::text,
+                    email = NULL, display_name = '削除済み', scim_version = scim_version + 1
+              WHERE id = $1 AND scim_version = $2 AND scim_deleted_at IS NULL
+              RETURNING scim_version",
+        )
+        .bind(current.id.0)
+        .bind(current.version)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if version.is_none() {
+            return Ok(None);
+        }
+        self.revoke_credentials(tx, current.id).await?;
+        sqlx::query("DELETE FROM core.external_identity WHERE user_id = $1")
+            .bind(current.id.0)
+            .execute(&mut **tx)
+            .await?;
+        // 所属変更に伴いグループの ETag も更新。更新の競合は通常の版照合で止める。
+        sqlx::query(
+            "WITH detached AS (
+                DELETE FROM core.external_group_member WHERE user_id = $1 RETURNING group_id
+             )
+             UPDATE core.external_group
+                SET updated_at = now(), scim_version = scim_version + 1
+              WHERE id IN (SELECT group_id FROM detached)",
+        )
+        .bind(current.id.0)
+        .execute(&mut **tx)
+        .await?;
+        Ok(version)
+    }
+
+    /// グループ更新と削除の順序をユーザー行→グループ行にそろえる。
+    pub async fn lock_directory_users(
+        &self,
+        tx: &mut Tx<'_>,
+        members: &[UserId],
+    ) -> Result<bool, StoreError> {
+        let ids: Vec<_> = members.iter().map(|m| m.0).collect();
+        let rows = sqlx::query(
+            "SELECT id FROM core.app_user
+              WHERE id = ANY($1) AND scim_deleted_at IS NULL
+              ORDER BY id FOR SHARE",
+        )
+        .bind(&ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok(rows.len() == ids.len())
     }
 
     pub async fn page_scim_groups(
@@ -213,7 +273,7 @@ impl Store {
             let rows = sqlx::query(
                 "SELECT m.group_id, u.id, u.login_id, u.display_name, u.email, u.is_active, u.scim_version
                    FROM core.external_group_member m JOIN core.app_user u ON u.id = m.user_id
-                  WHERE m.group_id = ANY($1) ORDER BY m.group_id, u.login_id, u.id",
+                  WHERE m.group_id = ANY($1) AND u.scim_deleted_at IS NULL ORDER BY m.group_id, u.login_id, u.id",
             ).bind(&ids).fetch_all(&mut **tx).await?;
             for row in rows {
                 members
@@ -244,11 +304,12 @@ impl Store {
         &self,
         tx: &mut Tx<'_>,
         current: Option<&ScimGroupRow>,
-        external_id: &str,
+        identity: (&str, &str),
         display_name: &str,
         role: Role,
         members: &[UserId],
     ) -> Result<Option<Uuid>, StoreError> {
+        let (provider, external_id) = identity;
         let id: Option<Uuid> =
             match current {
                 Some(group) => {
@@ -268,12 +329,15 @@ impl Store {
                 }
                 None => sqlx::query_scalar(
                     "INSERT INTO core.external_group (provider, external_id, display_name, role)
-                 VALUES ('*', $1, $2, $3)
+                 SELECT $4, $1, $2, $3 WHERE NOT EXISTS (
+                     SELECT 1 FROM core.external_group WHERE external_id = $1
+                 )
                  ON CONFLICT (provider, external_id) DO NOTHING RETURNING id",
                 )
                 .bind(external_id)
                 .bind(display_name)
                 .bind(role.as_str())
+                .bind(provider)
                 .fetch_optional(&mut **tx)
                 .await?,
             };
@@ -281,20 +345,17 @@ impl Store {
             return Ok(None);
         };
 
-        sqlx::query("DELETE FROM core.external_group_member WHERE group_id = $1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await?;
-        for member in members {
-            sqlx::query(
-                "INSERT INTO core.external_group_member (group_id, user_id)
-                 VALUES ($1, $2) ON CONFLICT DO NOTHING",
-            )
-            .bind(id)
-            .bind(member.0)
-            .execute(&mut **tx)
-            .await?;
-        }
+        let ids: Vec<_> = members.iter().map(|member| member.0).collect();
+        sqlx::query("DELETE FROM core.external_group_member WHERE group_id = $1 AND NOT (user_id = ANY($2))")
+            .bind(id).bind(&ids).execute(&mut **tx).await?;
+        sqlx::query(
+            "INSERT INTO core.external_group_member (group_id, user_id)
+             SELECT $1, member FROM unnest($2::uuid[]) AS m(member) ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(&ids)
+        .execute(&mut **tx)
+        .await?;
         Ok(Some(id))
     }
 
@@ -312,7 +373,7 @@ impl Store {
         Ok(result.rows_affected() > 0)
     }
 
-    /// IdP のグループ名に対応するロール。`provider='*'` は全 IdP 共通。
+    /// 検証済み issuer と不変のグループ ID の組で照合。明示的な SCIM 所属は別に評価する。
     pub async fn group_roles(
         &self,
         tx: &mut Tx<'_>,
@@ -322,7 +383,7 @@ impl Store {
     ) -> Result<Vec<Role>, StoreError> {
         let rows = sqlx::query(
             "SELECT g.role FROM core.external_group g
-              WHERE (g.display_name = ANY($2) AND (g.provider = $1 OR g.provider = '*'))
+              WHERE (g.external_id = ANY($2) AND g.provider = $1)
                  OR EXISTS (SELECT 1 FROM core.external_group_member m
                              WHERE m.group_id = g.id AND m.user_id = $3)",
         )
@@ -404,7 +465,8 @@ impl Store {
             .await?;
         let rows = sqlx::query(
             "SELECT user_id, role FROM core.project_member
-              WHERE project_id = $1 AND role_source = 'SCIM'",
+              WHERE project_id = $1 AND role_source = 'SCIM'
+                AND EXISTS (SELECT 1 FROM core.app_user u WHERE u.id = user_id AND u.scim_deleted_at IS NULL)",
         )
         .bind(project.0)
         .fetch_all(&mut **tx)
@@ -431,7 +493,7 @@ impl Store {
             "SELECT u.id, u.login_id, u.display_name, u.email, u.is_active, m.role, m.role_source
                FROM core.project_member m
                JOIN core.app_user u ON u.id = m.user_id
-              WHERE m.project_id = $1
+              WHERE m.project_id = $1 AND u.scim_deleted_at IS NULL
               ORDER BY u.login_id",
         )
         .bind(project.0)

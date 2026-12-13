@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
+import { OfficePreview } from "../components/OfficePreview";
 import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice } from "../components/ui";
 import { getDocument, getDocumentChunks, getDocumentTree } from "../lib/api";
@@ -29,6 +30,7 @@ export function ChunkExplorerPage({
   const { did = "" } = useParams();
   const [params] = useSearchParams();
   const requested = params.get("revision") || undefined;
+  const nodeId = params.get("node_id") || undefined;
   const [document, setDocument] = useState<DocumentDetail | null>(null);
   const [nodes, setNodes] = useState<TreeNode[]>([]);
   const [crumbs, setCrumbs] = useState<TreeNode[]>([]);
@@ -51,6 +53,7 @@ export function ChunkExplorerPage({
     setLoading(true);
     setError(null);
     setSelectedChunk(null);
+    setDocument(null);
     setSelectedNode(null);
     setChunks([]);
     setNodes([]);
@@ -60,14 +63,20 @@ export function ChunkExplorerPage({
     try {
       const loaded = await getDocument(did);
       const fixed = requested ?? loaded.current_revision?.id;
-      if (loaded.id !== did || loaded.project_id !== membership.project_id || !fixed) {
+      if (loaded.id !== did || loaded.project_id !== membership.project_id || !fixed || (nodeId && !requested)) {
         throw new Error(t("document.requestedRevisionMissing"));
       }
       const [tree, list] = await Promise.all([
-        getDocumentTree(did, { revisionId: fixed }),
-        getDocumentChunks(did, { revisionId: fixed }),
+        getDocumentTree(did, { revisionId: fixed, parent: nodeId }),
+        getDocumentChunks(did, { revisionId: fixed, nodeId }),
       ]);
       if (seq !== sequence.current) return;
+      if (nodeId) {
+        const target = tree.parent_node;
+        if (!target || target.id !== nodeId) throw new Error(t("document.requestedRevisionMissing"));
+        setSelectedNode(target);
+        setCrumbs([target]);
+      }
       setDocument(loaded);
       setNodes(tree.nodes);
       setTreeCursor(tree.next_cursor ?? null);
@@ -84,7 +93,7 @@ export function ChunkExplorerPage({
         setPaging(false);
       }
     }
-  }, [did, requested, membership.project_id, t]);
+  }, [did, requested, nodeId, membership.project_id, t]);
 
   useEffect(() => {
     void load();
@@ -175,7 +184,7 @@ export function ChunkExplorerPage({
           <div className="skeleton" style={{ width: "40%" }} />
           <div className="skeleton" style={{ width: "70%" }} />
         </div>
-      ) : (
+      ) : error && !document ? null : (
         <div className="explorer-layout">
           <aside className="panel explorer-tree">
             <div className="panel-head">
@@ -192,10 +201,13 @@ export function ChunkExplorerPage({
                     className="btn btn-sm btn-ghost"
                     onClick={() => void browse(crumb, crumbs.slice(0, index + 1))}
                   >
-                    / {crumb.name}
+                    / {crumb.name ?? locationLabel(asLocator(crumb.locator), t)}
                   </button>
                 ))}
               </div>
+              {selectedNode && <p className="muted m-0" data-node={selectedNode.id}>
+                {selectedNode.kind} · {locationLabel(asLocator(selectedNode.locator), t)}
+              </p>}
               {treeLoading ? (
                 <div className="skeleton" style={{ width: "80%" }} />
               ) : nodes.length === 0 ? (
@@ -282,7 +294,11 @@ export function ChunkExplorerPage({
                         {t("explorer.tokenCount", { count: selectedChunk.token_count })}
                       </span>
                     </div>
-                    <pre className="chunk-text">{selectedChunk.text}</pre>
+                    {["xlsx", "docx", "pptx"].includes(asLocator(selectedChunk.locator).kind ?? "")
+                      ? <div className="chunk-text">
+                          <OfficePreview location={asLocator(selectedChunk.locator)} text={selectedChunk.text} indexed />
+                        </div>
+                      : <pre className="chunk-text">{selectedChunk.text}</pre>}
                     <details>
                       <summary className="label">{t("explorer.locator")}</summary>
                       <pre className="mono chunk-locator">

@@ -110,6 +110,7 @@ done < "$TMP/projects"
 [ "$(sql -c 'SELECT count(*) FROM corpus.evidence e WHERE e.chunk_id IS NOT NULL AND NOT EXISTS
   (SELECT 1 FROM corpus.chunk c WHERE c.id=e.chunk_id AND c.project_id=e.project_id)')" = 0 ]
 # 展開に失敗した場合も復旧成功と扱わない。原本は別ディレクトリにのみ展開する。
+mkdir -p "$TMP/data"
 python3 - "$ORIGINALS" "$TMP/data" <<'PY'
 import sys, tarfile
 with tarfile.open(sys.argv[1], 'r:gz') as archive:
@@ -124,10 +125,11 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 ready || { echo "訓練用 Neo4j の起動失敗" >&2; exit 1; }
+# ホスト側ポートは Docker が決める。署名付き PUT には同一オリジンの相対 URL を返す。
 API="$(docker run -d --network "$NET" -p 127.0.0.1::8080 \
   -e DATABASE_URL="postgres://systivra_app:$SECRET@db:5432/drill" \
   -e SESSION_SECRET="$(openssl rand -hex 32)" -e SESSION_COOKIE_SECURE=false \
-  -e PUBLIC_BASE_URL=http://127.0.0.1:8080 -e PORT=8080 -e FUMISHIRU_DATA_DIR=/data \
+  -e PUBLIC_BASE_URL="" -e PORT=8080 -e FUMISHIRU_DATA_DIR=/data \
   -e NEO4J_URI=bolt://graph:7687 -e NEO4J_USER=neo4j -e NEO4J_PASSWORD="$SECRET" "$API_IMAGE")"
 docker cp "$TMP/data/." "$API:/data/"
 docker exec -u 0 "$API" chown -R 10001:10001 /data

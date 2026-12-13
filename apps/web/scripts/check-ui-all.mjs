@@ -19,6 +19,7 @@ const CHECKS = [
   { name: "search-evidence", needs: "Chromium / CHROME_BIN" },
   { name: "phase3", needs: "" },
   { name: "phase3-ops", needs: "終了状態のグラフ再構築（BUILDING のままだと出ない）" },
+  { name: "graph-review", needs: "Chromium / CHROME_BIN" },
   { name: "knowledge", needs: "Chromium / CHROME_BIN" },
   { name: "ux", needs: "Chromium / CHROME_BIN" },
   { name: "import", needs: "Chromium / CHROME_BIN" },

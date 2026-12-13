@@ -6,7 +6,7 @@ const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, 
 const base = process.env.WEB_BASE || "http://127.0.0.1:15173";
 const page = await browser.newPage({ viewport: { width: 607, height: 900 } });
 page.setDefaultTimeout(6000);
-const owner = { login_id: "owner", display_name: "責任者", user_id: "one", is_active: true, role: "OWNER", role_source: "MANUAL" };
+const owner = { login_id: "owner", display_name: "責任者", user_id: "one", is_active: true, role: "OWNER", role_source: "SCIM" };
 const member = { login_id: "reader", display_name: "担当者", user_id: "two", is_active: true, role: "VIEWER", role_source: "SCIM" };
 const members = [owner, member];
 let writes = 0;
@@ -24,6 +24,12 @@ try {
     if (path === "/projects/p/members") {
       if (++fetches === 1) return route.fulfill({ status: 503, json: { code: "UNAVAILABLE" } });
       return send({ members });
+    }
+    if (path === "/projects/p/members/one" && req.method() === "PATCH") {
+      assert.deepEqual(req.postDataJSON(), { role: "OWNER", preserve_role: true });
+      owner.role_source = "MANUAL";
+      writes++;
+      return route.fulfill({ status: 204 });
     }
     if (path === "/projects/p/members/two" && req.method() === "PATCH") {
       writes++;
@@ -61,6 +67,16 @@ try {
   await row.getByText("手動", { exact: true }).waitFor();
   assert.equal(writes, 1);
   assert.equal(member.role, "DEVELOPER");
+  await page.getByText(/このプロジェクトで同期中の所属は 1 件/).waitFor();
+  const ownerRow = page.locator("tbody tr", { hasText: owner.display_name });
+  await ownerRow.getByRole("button", { name: "ロールを維持して手動管理へ" }).click();
+  await page.getByRole("dialog").getByText(/設定元を手動に変更します/).waitFor();
+  await page.getByRole("dialog").getByRole("button", { name: "変更を確定" }).click();
+  await ownerRow.getByText("手動", { exact: true }).waitFor();
+  await page.getByText(/このプロジェクトの所属はすべて手動管理です/).waitFor();
+  assert.equal(writes, 2);
+  assert.equal(await ownerChoice.isDisabled(), true);
+  assert.equal(owner.role, "OWNER");
   await page.goto(base + "/security");
   const button = page.getByRole("button", { name: "他の端末をサインアウト", exact: true }).first();
   await button.click();

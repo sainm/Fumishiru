@@ -1,3 +1,4 @@
+import "../daily.css";
 import { useState, type ReactNode } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { LANGUAGES, useT, type MessageKey } from "../i18n";
@@ -71,20 +72,23 @@ export function AppShell({ me, project, active, children, onLoggedOut }: Props) 
               >
                 {t("nav.search")}
               </NavLink>
-              <NavLink
-                to={`/projects/${project.project_id}/indexes`}
-                className="nav-link"
-                aria-current={active === "indexes" ? "page" : undefined}
-              >
-                {t("nav.indexes")}
-              </NavLink>
-              <NavLink
-                to={`/projects/${project.project_id}/graph`}
-                className="nav-link"
-                aria-current={active === "graph" ? "page" : undefined}
-              >
-                {t("nav.graph")}
-              </NavLink>
+              <details className="advanced-nav" open={active === "indexes" || active === "graph"}>
+                <summary className="nav-link">{t("daily.tools")}</summary>
+                <NavLink
+                  to={`/projects/${project.project_id}/indexes`}
+                  className="nav-link"
+                  aria-current={active === "indexes" ? "page" : undefined}
+                >
+                  {t("nav.indexes")}
+                </NavLink>
+                <NavLink
+                  to={`/projects/${project.project_id}/graph`}
+                  className="nav-link"
+                  aria-current={active === "graph" ? "page" : undefined}
+                >
+                  {t("nav.graph")}
+                </NavLink>
+              </details>
             </>
           ) : null}
         </nav>

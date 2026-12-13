@@ -5,7 +5,9 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 import tarfile
+import time
 from pathlib import Path, PurePosixPath
 
 TABLES = Path(__file__).with_name("backup-tables.txt").read_text().split()
@@ -15,6 +17,10 @@ HASH_TABLES = (
     "graph_meta.relationship", "core.external_identity",
 )
 ARCHIVES = {"dump": "db.pgdump", "originals": "originals.tar.gz"}
+
+
+class PendingBulk(ValueError):
+    """The only retryable acquisition failure: a worker is still pinning files."""
 
 
 def require(condition, reason):
@@ -47,6 +53,11 @@ def preflight(directory):
     for field, expected in archive_metadata(directory).items():
         require(manifest.get(field) == expected, f"archive mismatch: {field}")
     require(isinstance(manifest.get("encrypted"), bool), "invalid encryption flag")
+    if "resume" in manifest:
+        counts = directory / "counts.tsv"
+        require(counts.is_file() and not counts.is_symlink() and counts.read_bytes() ==
+                "".join(f"{k}\t{v}\n" for k, v in manifest["table_counts"].items()).encode(),
+                "archive mismatch: counts.tsv")
     return manifest
 
 
@@ -56,6 +67,56 @@ def blob_hash(token):
     binary = base64.urlsafe_b64decode(token + "=")
     require(base64.urlsafe_b64encode(binary).decode().rstrip("=") == token, "invalid frozen digest")
     return binary.hex()
+
+
+def batch_objects(content, project, token):
+    require(hashlib.sha256(content).hexdigest() == blob_hash(token), "frozen manifest mismatch")
+    batch = json.loads(content)
+    require(batch.get("project_id") == project and isinstance(batch.get("rows"), list)
+            and 0 < len(batch["rows"]) <= 100000, "invalid frozen project or rows")
+    require(batch.get("mode") in ("FULL", "INCREMENTAL", "REINDEX")
+            and batch.get("on_duplicate") in ("SKIP", "FAIL"), "invalid frozen import options")
+    previous = 0
+    for row in batch["rows"]:
+        line = row.get("line")
+        require(type(line) is int and previous < line <= 2147483647, "invalid frozen line")
+        previous = line
+        if isinstance(row.get("error"), str):
+            continue
+        entry = row.get("entry")
+        require(isinstance(entry, dict) and entry.get("path") and entry.get("path") == row.get("path")
+                and entry.get("source_id") and entry.get("doc_type"), "invalid frozen entry")
+        token = row.get("hash")
+        yield f"raw/{project}/bulk/{token}", blob_hash(token)
+
+
+def archive_originals(archive, data, references):
+    """Archive only the immutable bytes required by this database snapshot."""
+    root = Path(data).resolve(strict=True)
+    names = set(references)
+
+    def original(name):
+        key = PurePosixPath(name)
+        require(not key.is_absolute() and ".." not in key.parts and name == str(key),
+                "invalid object key")
+        path = root / key
+        require(path.is_file() and path.resolve() == path, "missing originals or invalid path")
+        return path
+
+    for name, (project, token) in references.batches.items():
+        names.add(name)
+        path = original(name)
+        require(0 < path.stat().st_size <= 256 * 1024 * 1024, "invalid frozen manifest")
+        for key, _ in batch_objects(path.read_bytes(), project, token):
+            names.add(key)
+    with tarfile.open(str(archive), "w|gz") as output:
+        for name in sorted(names):
+            path = original(name)
+            entry = tarfile.TarInfo(name)
+            entry.size = path.stat().st_size
+            entry.mode = 0o600
+            with path.open("rb") as source:
+                output.addfile(entry, source)
 
 
 def frozen_objects(archive, batches):
@@ -74,16 +135,7 @@ def frozen_objects(archive, batches):
             project, token = pending.pop(name)
             with stream.extractfile(entry) as source:
                 content = source.read()
-            require(hashlib.sha256(content).hexdigest() == blob_hash(token), "frozen manifest mismatch")
-            batch = json.loads(content)
-            require(batch.get("project_id") == project and isinstance(batch.get("rows"), list)
-                    and 0 < len(batch["rows"]) <= 100000, "invalid frozen project or rows")
-            for row in batch["rows"]:
-                if isinstance(row.get("error"), str):
-                    continue
-                token = row.get("hash")
-                expected = blob_hash(token)
-                objects[f"raw/{project}/bulk/{token}"] = expected
+            objects.update(batch_objects(content, project, token))
     require(not pending, f"missing frozen manifests: {len(pending)}")
     return objects
 
@@ -176,6 +228,8 @@ class Snapshot:
              columns("core.external_group", "scim_version"), ()),
             ("045", "true", ("corpus.import_revision_alias",)),
             ("048", "true", ("corpus.ingest_receipt",)),
+            ("050", columns("core.app_user", "scim_deleted_at"), ()),
+            ("051", columns("corpus.document", "updated_at"), ()),
         ]
         ledger = []
         if self.scalar("SELECT to_regclass('core.schema_migration') IS NOT NULL") == "t":
@@ -201,18 +255,6 @@ class Snapshot:
 
     def collect(self):
         tables, schema = self.schema()
-        counts = {table: int(self.scalar(f"SELECT count(*) FROM {table}")) for table in tables}
-        hashes = {}
-        for table in HASH_TABLES:
-            # One fixed-size digest per row. Never build an unbounded string_agg.
-            order = "id, project_id" if table == "corpus.chunk" else "id"
-            checksum = hashlib.sha256()
-            for value in self.rows(
-                f"SELECT encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex') "
-                f"FROM {table} t ORDER BY {order}"
-            ):
-                checksum.update(bytes.fromhex(value))
-            hashes[table] = checksum.hexdigest()
         refs = References()
         # If a preflight is still reading its unsealed inbox, there is no
         # recoverable snapshot yet. Do not advertise this generation as usable.
@@ -223,21 +265,59 @@ class Snapshot:
             if batch is None and not preflight:
                 # Legacy, non-resumable manifest-only jobs are retired at migration.
                 continue
-            require(batch is not None, "bulk input not frozen: wait for preflight, then retry backup")
+            if batch is None:
+                raise PendingBulk("bulk input not frozen: wait for preflight, then retry backup")
+            require(not preflight, "ambiguous frozen input")
             blob_hash(batch)
             refs.batches[f"raw/{project}/bulk/{batch}.json"] = (project, batch)
+        counts = {table: int(self.scalar(f"SELECT count(*) FROM {table}")) for table in tables}
+        hashes = {}
+        # Keep the original v2 checks intact; older manifests have no resume metadata.
+        resume = {}
+        resume_order = {"core.job": "id", "core.job_checkpoint": "job_id,seq",
+                        "corpus.index_build": "id"}
+        if "corpus.import_line" in tables:
+            resume_order["corpus.import_line"] = "project_id,job_id,line"
+        for table in (*HASH_TABLES, *resume_order):
+            # One fixed-size digest per row. Never build an unbounded string_agg.
+            order = resume_order.get(table, "id, project_id" if table == "corpus.chunk" else "id")
+            checksum = hashlib.sha256()
+            for value in self.rows(
+                f"SELECT encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex') "
+                f"FROM {table} t ORDER BY {order}"
+            ):
+                checksum.update(bytes.fromhex(value))
+            if table in resume_order:
+                resume[table] = {"count": int(self.scalar(f"SELECT count(*) FROM {table}")),
+                                 "sha256": checksum.hexdigest()}
+            else:
+                hashes[table] = checksum.hexdigest()
         for row in self.rows("SELECT json_build_array(object_key,file_size,encode(content_hash,'hex')) "
                              "FROM corpus.document_revision"):
             name, size, sha = json.loads(row)
             require(refs.setdefault(name, (size, sha)) == (size, sha), f"conflicting revisions: {name}")
         return {
-            "schema": schema, "table_counts": counts, "content_hashes": hashes,
+            "schema": schema, "table_counts": counts, "content_hashes": hashes, "resume": resume,
             "last_audit_at": self.scalar("SELECT max(occurred_at) FROM core.audit_log"),
             "last_job_at": self.scalar("SELECT max(COALESCE(finished_at,started_at,created_at)) FROM core.job"),
         }, refs
 
 
-def capture(directory, database):
+def capture(directory, database, data=None, *, retries=0, delay=30):
+    require(0 <= retries <= 10 and 1 <= delay <= 300, "invalid preflight retry settings")
+    for attempt in range(retries + 1):
+        try:
+            return capture_once(directory, database, data)
+        except PendingBulk:
+            if attempt == retries:
+                raise
+            seconds = min(300, delay * (2 ** attempt))
+            print(f"bulk input not frozen: retry {attempt + 1}/{retries} in {seconds}s",
+                  file=sys.stderr, flush=True)
+            time.sleep(seconds)
+
+
+def capture_once(directory, database, data):
     version = subprocess.check_output(["pg_dump", "--version"], text=True)
     require(re.search(r"\b16\.", version), "pg_dump 16 required for PostgreSQL 16 restore")
     with Snapshot(database) as db:
@@ -246,9 +326,11 @@ def capture(directory, database):
         snapshot = db.scalar("SELECT pg_export_snapshot()")
         require(re.fullmatch(r"[0-9A-Fa-f-]+", snapshot), "snapshot unavailable")
         stamp = db.scalar("SELECT transaction_timestamp()")
+        metadata, references = db.collect()
         subprocess.run(["pg_dump", "--format=custom", "--no-owner", "--no-privileges",
                         "--snapshot", snapshot, "--file", directory / "db.pgdump", database], check=True)
-        metadata, references = db.collect()
+    if data is not None:
+        archive_originals(directory / "originals.tar.gz", data, references)
     verify_originals(directory / "originals.tar.gz", references)
     (directory / "metadata.json").write_text(json.dumps({**metadata, "captured_at": stamp}))
     (directory / "counts.tsv").write_text("".join(f"{k}\t{v}\n" for k, v in metadata["table_counts"].items()))
@@ -266,6 +348,8 @@ def seal(directory, database, data, git_rev, encrypted):
 def compare(database, container, manifest, originals):
     with Snapshot(database, container) as db:
         metadata, references = db.collect()
+    if "resume" not in manifest:
+        metadata.pop("resume")
     if "schema" not in manifest:  # original v2 had no schema field
         metadata.pop("schema")
     for key, value in metadata.items():
@@ -279,13 +363,15 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--database")
     parser.add_argument("--data")
+    parser.add_argument("--retries", type=int, default=0)
+    parser.add_argument("--delay", type=int, default=30)
     parser.add_argument("--git-rev")
     parser.add_argument("--encrypted", action="store_true")
     parser.add_argument("--container")
     parser.add_argument("--originals", type=Path)
     args = parser.parse_args()
     if args.action == "capture":
-        capture(args.directory, args.database)
+        capture(args.directory, args.database, args.data, retries=args.retries, delay=args.delay)
     elif args.action == "seal":
         seal(args.directory, args.database, args.data, args.git_rev, args.encrypted)
     elif args.action == "preflight":

@@ -17,6 +17,44 @@ pub struct ParseTarget {
     pub object_key: String,
     pub mime_type: String,
     pub file_size: i64,
+    plan: Option<BoundPlan>,
+}
+
+/// The full manifest is kept once (seq=0 and run stats); staged pages and
+/// checkpoints carry only its digest. Parser upgrades must bump the format.
+#[derive(Debug, Clone)]
+struct BoundPlan {
+    manifest: Value,
+    digest: String,
+}
+
+impl BoundPlan {
+    fn new(manifest: &Value) -> Self {
+        Self {
+            manifest: manifest.clone(),
+            digest: engine_rag::sha256_hex(manifest.to_string().as_bytes()),
+        }
+    }
+
+    fn cursor(&self, seq: i32, cursor: &Value) -> Option<(i32, i64)> {
+        let chunks = cursor["chunks_done"].as_i64()?;
+        if seq < 0
+            || chunks < 0
+            || cursor["page"] != seq
+            || cursor["plan_hash"] != self.digest
+            || (seq == 0 && (chunks != 0 || cursor["plan"] != self.manifest))
+            || (seq > 0 && cursor["files_total"].as_i64()? < i64::from(seq))
+        {
+            return None;
+        }
+        Some((seq, chunks))
+    }
+
+    fn matches_page(&self, staged: &Value, page: i64, total: i64) -> bool {
+        staged["plan_hash"] == self.digest
+            && staged["page"] == page
+            && staged["files_total"] == total
+    }
 }
 
 pub struct ParsePage<'a> {
@@ -65,12 +103,21 @@ impl ParseTarget {
                 .unwrap_or("application/pdf")
                 .to_string(),
             file_size: input.get("file_size").and_then(Value::as_i64).unwrap_or(0),
+            plan: None,
         })
     }
 }
 
 impl App {
-    pub async fn begin_parse(&self, target: &ParseTarget, _resume: bool) -> Result<(), AppError> {
+    /// None: legacy or incompatible checkpoint. The caller must end this run
+    /// without publishing, never reinterpret sequence numbers under another plan.
+    pub async fn begin_parse(
+        &self,
+        target: &mut ParseTarget,
+        manifest: &Value,
+    ) -> Result<Option<(i32, i64)>, AppError> {
+        target.plan = None;
+        let plan = BoundPlan::new(manifest);
         let mut tx = self.store().begin_scoped(target.project_id).await?;
         if self.store().lock_job_claim(&mut tx, target.claim).await? {
             return Err(AppError::Validation("parse cancellation requested".into()));
@@ -82,17 +129,37 @@ impl App {
         {
             return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
         }
+        let resume =
+            match self
+                .store()
+                .last_checkpoint(&mut tx, target.job_id.0)
+                .await?
+            {
+                Some((seq, cursor)) => {
+                    let Some(position) = plan.cursor(seq, &cursor) else {
+                        return Ok(None);
+                    };
+                    position
+                }
+                None => {
+                    self.store().put_checkpoint(&mut tx, target.claim, 0, &json!({
+                    "page":0, "chunks_done":0, "plan":plan.manifest, "plan_hash":plan.digest
+                })).await?;
+                    (0, 0)
+                }
+            };
         self.store()
             .update_parse_run(
                 &mut tx,
                 target.parse_run_id.0,
                 "RUNNING",
-                &json!({"page_count": 0, "chunk_count": 0}),
+                &json!({"page_count": resume.0, "chunk_count": resume.1, "plan": plan.manifest, "plan_hash":plan.digest}),
                 None,
             )
             .await?;
         store::commit(tx).await?;
-        Ok(())
+        target.plan = Some(plan);
+        Ok(Some(resume))
     }
 
     pub async fn save_parse_page(
@@ -104,7 +171,23 @@ impl App {
         if self.store().lock_job_claim(&mut tx, target.claim).await? {
             return Err(AppError::Validation("parse cancellation requested".into()));
         }
-        let payload = json!({"nodes":page.nodes, "chunks":page.chunks, "evidence":page.evidence});
+        let invalid = || AppError::Validation("解析計画またはページの順序が一致しません".into());
+        let plan = target.plan.as_ref().ok_or_else(invalid)?;
+        let (seq, cursor) = self
+            .store()
+            .last_checkpoint(&mut tx, target.job_id.0)
+            .await?
+            .ok_or_else(invalid)?;
+        let (_, chunks) = plan.cursor(seq, &cursor).ok_or_else(invalid)?;
+        if seq.checked_add(1) != Some(page.page)
+            || i64::from(page.page) > page.files_total
+            || (seq > 0 && cursor["files_total"] != page.files_total)
+            || chunks.checked_add(page.chunks.len() as i64) != Some(page.chunks_done)
+        {
+            return Err(invalid());
+        }
+        let payload = json!({"nodes":page.nodes, "chunks":page.chunks, "evidence":page.evidence,
+            "plan_hash":plan.digest, "page":page.page, "files_total":page.files_total});
         self.store()
             .stage_parse_page(
                 &mut tx,
@@ -133,7 +216,7 @@ impl App {
                 &mut tx,
                 target.claim,
                 page.page,
-                &json!({"page": page.page, "chunks_done": page.chunks_done}),
+                &json!({"page": page.page, "chunks_done": page.chunks_done, "plan_hash": plan.digest, "files_total":page.files_total}),
             )
             .await?;
         store::commit(tx).await?;
@@ -148,7 +231,7 @@ impl App {
         target: &ParseTarget,
         pages: i64,
         expected: i64,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let db = self.store();
         let project = target.project_id.0;
         let document = target.document_id.0;
@@ -173,10 +256,21 @@ impl App {
                 "検索できる本文がないため、公開しません".into(),
             ));
         }
+        let invalid_plan = || AppError::Validation("解析計画と公開対象が一致しません".into());
+        let plan = target.plan.as_ref().ok_or_else(invalid_plan)?;
+        let (seq, cursor) = db
+            .last_checkpoint(tx, target.job_id.0)
+            .await?
+            .ok_or_else(invalid_plan)?;
+        if i64::from(seq) != pages
+            || cursor["files_total"] != pages
+            || plan.cursor(seq, &cursor) != Some((seq, expected))
+        {
+            return Err(invalid_plan());
+        }
         if !db.preserves_parse_identity(tx, revision, run).await? {
-            return Err(AppError::Validation(
-                "再解析で既存の位置が変わります。関係の対応付けを確認してください".into(),
-            ));
+            // No live writes yet: close this job with a specific recovery action.
+            return Ok(false);
         }
         if rev.status == "PENDING" {
             db.activate_revision(tx, document, revision).await?;
@@ -194,6 +288,9 @@ impl App {
                 .ok_or_else(|| {
                     AppError::Validation("解析ページが不足しています。再解析してください".into())
                 })?;
+            if !plan.matches_page(&staged, page, pages) {
+                return Err(invalid_plan());
+            }
             let invalid = |_| AppError::Validation("解析ページの形式が不正です".into());
             let nodes: Vec<store::NodeDraft> =
                 serde_json::from_value(staged["nodes"].take()).map_err(invalid)?;
@@ -227,7 +324,7 @@ impl App {
         if count != expected {
             return Err(AppError::Validation("解析件数が一致しません".into()));
         }
-        Ok(())
+        Ok(true)
     }
 
     pub async fn finish_parse_success(
@@ -309,15 +406,10 @@ impl App {
         let mut tx = self.store().begin_scoped(target.project_id).await?;
         let cancelled = self.store().lock_job_claim(&mut tx, target.claim).await?
             || requested == JobStatus::Cancelled;
-        let status = if cancelled {
+        let mut status = if cancelled {
             JobStatus::Cancelled
         } else {
             requested
-        };
-        let phase = match status {
-            JobStatus::Succeeded => "DONE",
-            JobStatus::Cancelled => "CANCELLED",
-            _ => "FAILED",
         };
         // If cancellation arrived after page processing, report what was already indexed.
         let (page_count, chunk_count) = if cancelled {
@@ -338,10 +430,21 @@ impl App {
         } else {
             (page_count, chunk_count)
         };
-        if status == JobStatus::Succeeded {
-            self.publish_parse(&mut tx, target, page_count, chunk_count)
-                .await?;
-        }
+        let failure = if status == JobStatus::Succeeded
+            && !self
+                .publish_parse(&mut tx, target, page_count, chunk_count)
+                .await?
+        {
+            status = JobStatus::Failed;
+            Some(("PARSE_IDENTITY_CHANGED","再解析で既存の位置が変わります。現行版は保持しています。原本を改訂版として登録し、関係の対応付けを確認してください"))
+        } else {
+            failure
+        };
+        let phase = match status {
+            JobStatus::Succeeded => "DONE",
+            JobStatus::Cancelled => "CANCELLED",
+            _ => "FAILED",
+        };
         let coverage = coverage.filter(|_| !cancelled);
         let errors = self
             .finish_parse_domain(
@@ -439,6 +542,10 @@ impl App {
         if let Some(receipt) = coverage {
             stats["coverage"] = receipt.clone();
         }
+        if let Some(plan) = target.plan.as_ref() {
+            stats["plan_hash"] = json!(plan.digest);
+            stats["plan"] = plan.manifest.clone();
+        }
         self.store()
             .update_parse_run(
                 tx,
@@ -503,4 +610,32 @@ pub async fn chunk_count(app: &App, target: &ParseTarget) -> Result<i64, AppErro
         .await?;
     store::commit(tx).await?;
     Ok(count)
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn no_resume_or_publish_with_reordered_or_unversioned_pages() {
+        let manifest = json!({"parser":"xlsx-v2","sheets":["A","H","B"],"hidden":true});
+        let original = BoundPlan::new(&manifest);
+        let cursor = json!({"page":2,"files_total":3,"chunks_done":8,"plan_hash":original.digest});
+        assert_eq!(original.cursor(2, &cursor), Some((2, 8)));
+        assert!(original.matches_page(&cursor, 2, 3));
+        assert!(!original.matches_page(&cursor, 1, 3));
+        assert!(!original.matches_page(&cursor, 2, 2));
+        assert!(original
+            .cursor(2, &json!({"page":2,"chunks_done":8}))
+            .is_none());
+        for other in [
+            json!({"parser":"xlsx-v2","sheets":["A","B"],"hidden":false}),
+            json!({"parser":"xlsx-v2","sheets":["A","B","H"],"hidden":true}),
+            json!({"parser":"xlsx-v3","sheets":["A","H","B"],"hidden":true}),
+        ] {
+            let changed = BoundPlan::new(&other);
+            assert!(changed.cursor(2, &cursor).is_none());
+            assert!(!changed.matches_page(&cursor, 2, 3));
+        }
+    }
 }

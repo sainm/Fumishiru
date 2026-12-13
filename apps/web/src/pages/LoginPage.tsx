@@ -15,6 +15,8 @@ function ssoErrorKey(reason: string): MessageKey {
       return "login.ssoErrors.providerError";
     case "exchange_failed":
       return "login.ssoErrors.exchangeFailed";
+    case "groups_incomplete":
+      return "login.ssoErrors.groupsIncomplete";
     case "role_configuration":
       return "ux.noMembership";
     case "not_linked":

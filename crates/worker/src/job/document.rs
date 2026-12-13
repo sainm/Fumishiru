@@ -1,5 +1,9 @@
+use crate::office::Control;
+use crate::xlsx::{ingest::WorkbookReader, IngestError};
 use app::{App, ParseTarget};
 use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const ID_NAMESPACE: Uuid = Uuid::from_u128(0x6f9619ff_8b86_d011_b42d_00c04fc964ff);
@@ -26,8 +30,8 @@ impl Coverage {
         self.warn("TEXT_NOT_EXTRACTED", locator);
     }
 
-    fn workbook(&mut self, ingest: &crate::xlsx::XlsxIngest) {
-        for warning in &ingest.warnings {
+    fn workbook(&mut self, warnings: &[String], hidden: &[String]) {
+        for warning in warnings {
             if let Some((sheet, cell)) = warning
                 .strip_suffix(": NO_CACHED_VALUE")
                 .and_then(|s| s.rsplit_once('!'))
@@ -36,7 +40,7 @@ impl Coverage {
                 self.warn("NO_CACHED_VALUE", json!({"sheet":sheet,"cell":cell}));
             }
         }
-        for sheet in &ingest.hidden_sheets {
+        for sheet in hidden {
             self.skipped_hidden_sheets += 1;
             self.warn("HIDDEN_SHEET_EXCLUDED", json!({"sheet":sheet}));
         }
@@ -58,41 +62,83 @@ impl Coverage {
     }
 }
 
-pub(super) async fn parse(app: &App, job: &app::JobRow) -> Result<(), app::AppError> {
-    let target = ParseTarget::from_job(job)?;
-    let checkpoint = app.load_checkpoint(target.project_id, target.claim).await?;
-    let start_page = checkpoint
-        .as_ref()
-        .and_then(|(_, cursor)| cursor.get("page").and_then(Value::as_i64))
-        .unwrap_or(0) as i32;
-    let start_chunks = checkpoint
-        .as_ref()
-        .and_then(|(_, cursor)| cursor.get("chunks_done").and_then(Value::as_i64))
-        .unwrap_or(0);
+const EXTRACTION_FORMAT: &str = "fumishiru-extract-v2";
 
-    app.begin_parse(&target, checkpoint.is_some()).await?;
-    app.mark_job_progress(
-        target.project_id,
-        target.claim,
-        "EXTRACT",
-        0,
-        0,
-        start_chunks,
-    )
-    .await?;
-
-    let bytes = app.verified_parse_object(&target).await?;
-    if is_xlsx(&target) {
-        return process_xlsx(app, &target, &bytes, start_page, start_chunks).await;
+async fn begin(
+    app: &App,
+    target: &mut ParseTarget,
+    manifest: &Value,
+) -> Result<Option<(i32, i64)>, app::AppError> {
+    let resume = app.begin_parse(target, manifest).await?;
+    if let Some((page, chunks)) = resume {
+        app.mark_job_progress(
+            target.project_id,
+            target.claim,
+            "EXTRACT",
+            i64::from(page),
+            0,
+            chunks,
+        )
+        .await?;
+    } else {
+        app.finish_parse_failure(
+            target,
+            "PARSE_PLAN_CHANGED",
+            "前回と解析対象・解析設定が異なります。設定を確認し、先頭から再解析してください",
+        )
+        .await?;
     }
+    Ok(resume)
+}
+
+pub(super) async fn parse(app: &App, job: &app::JobRow) -> Result<(), app::AppError> {
+    let mut target = ParseTarget::from_job(job)?;
+    let bytes = match app.verified_parse_object(&target).await {
+        Ok(bytes) => bytes,
+        Err(app::AppError::Validation(message)) => {
+            return app
+                .finish_parse_failure(&target, "SOURCE_MISMATCH", &message)
+                .await
+        }
+        Err(error) => return Err(error),
+    };
+    let parser = if is_xlsx(&target) {
+        "xlsx-native"
+    } else if is_docx(&target) {
+        "docx-native"
+    } else if is_pptx(&target) {
+        "pptx-native"
+    } else {
+        "in-process-pdf"
+    };
+    let manifest = json!({
+        "revision":target.revision_id,
+        "input_sha256":engine_rag::sha256_hex(&bytes),
+        "parser":parser,
+        "parser_version":env!("CARGO_PKG_VERSION"),
+        "extraction_format":EXTRACTION_FORMAT,
+        "tokenizer_version":engine_rag::TOKENIZER_VERSION
+    });
+    if is_xlsx(&target) {
+        return process_xlsx(app, &mut target, bytes, manifest).await;
+    }
+    let Some((start_page, start_chunks)) = begin(app, &mut target, &manifest).await? else {
+        return Ok(());
+    };
     if is_docx(&target) {
         return process_docx(app, &target, &bytes, start_page, start_chunks).await;
     }
     if is_pptx(&target) {
         return process_pptx(app, &target, &bytes, start_page, start_chunks).await;
     }
-    let pages =
-        crate::pdf::extract_bytes(&bytes).map_err(|e| app::AppError::Validation(e.to_string()))?;
+    let pages = match crate::pdf::extract_bytes(&bytes) {
+        Ok(pages) => pages,
+        Err(error) => {
+            return app
+                .finish_parse_failure(&target, "E-PDF-001", &error.to_string())
+                .await
+        }
+    };
     let page_count = pages.len() as i64;
     let mut coverage = Coverage::default();
 
@@ -361,54 +407,119 @@ async fn save_office_pages(
     Ok(())
 }
 
-async fn process_xlsx(
+// Dropping the async future (e.g. a lost claim) must also stop the current
+// blocking step. The blocking thread never writes to the database.
+struct CancelOnDrop(Control);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn work<T: Send + 'static>(
     app: &App,
     target: &ParseTarget,
-    bytes: &[u8],
-    start_page: i32,
-    start_chunks: i64,
+    control: &Control,
+    step: impl FnOnce() -> Result<T, IngestError> + Send + 'static,
+) -> Result<Option<T>, app::AppError> {
+    let mut task = tokio::task::spawn_blocking(step);
+    let outcome = loop {
+        tokio::select! {
+            result=&mut task=>break result,
+            _=tokio::time::sleep(Duration::from_millis(250))=>{
+                if app.job_cancel_requested(target.project_id,target.claim).await? {
+                    control.stop.store(true,Ordering::Relaxed);
+                    let _=task.await;
+                    app.finish_parse_cancelled(target,0,0).await?;
+                    return Ok(None);
+                }
+            }
+        }
+    };
+    match outcome {
+        Ok(Ok(value)) => Ok(Some(value)),
+        Ok(Err(error)) => {
+            app.finish_parse_failure(target, error.code(), &error.message())
+                .await?;
+            Ok(None)
+        }
+        Err(error) => Err(app::AppError::Validation(format!(
+            "表計算ワーカーの処理が中断されました: {error}"
+        ))),
+    }
+}
+
+async fn process_xlsx(
+    app: &App,
+    target: &mut ParseTarget,
+    bytes: Vec<u8>,
+    mut manifest: Value,
 ) -> Result<(), app::AppError> {
     let include_hidden = std::env::var("XLSX_INCLUDE_HIDDEN")
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let ingest = match crate::xlsx::read_xlsx(
+    let control = Control {
+        deadline: Some(Instant::now() + Duration::from_secs(300)),
+        ..Default::default()
+    };
+    let _guard = CancelOnDrop(control.clone());
+    let file_size = u64::try_from(target.file_size).unwrap_or(u64::MAX);
+    let signal = control.clone();
+    let Some(mut reader) = work(app, target, &control, move || {
+        WorkbookReader::open(file_size, bytes, include_hidden, signal)
+    })
+    .await?
+    else {
+        return Ok(());
+    };
+    manifest["workbook"] = reader.sheet_plan.clone();
+    let Some((start_page, start_chunks)) = begin(app, target, &manifest).await? else {
+        return Ok(());
+    };
+    let mut coverage = Coverage::default();
+    coverage.workbook(&[], &reader.hidden_sheets);
+    let total = reader.total() as i64;
+    let mut chunks_done = 0;
+    let (project, document, revision) = (
         target.project_id.0,
         target.document_id.0,
         target.revision_id.0,
-        &target.object_key,
-        u64::try_from(target.file_size).unwrap_or(u64::MAX),
-        bytes,
-        include_hidden,
-    ) {
-        Ok(ingest) => ingest,
-        Err(error) => {
-            app.finish_parse_failure(target, error.code(), &error.message())
-                .await?;
-            return Ok(());
-        }
-    };
-    let mut coverage = Coverage::default();
-    coverage.workbook(&ingest);
-
-    let total = ingest.pages.len() as i64;
-    let mut chunks_done = start_chunks;
-    for page in &ingest.pages {
-        if page.chunks.is_empty() {
-            coverage.no_text(json!({"sheet":page.sheet}));
-        }
-        if page.index <= start_page {
-            continue;
-        }
+    );
+    for _ in 0..total {
         if app
             .job_cancel_requested(target.project_id, target.claim)
             .await?
         {
-            let chunk_count = chunks_done;
-            return app
-                .finish_parse_cancelled(target, (page.index - 1) as i64, chunk_count)
-                .await;
+            return app.finish_parse_cancelled(target, 0, 0).await;
+        }
+        let name = target.object_key.clone();
+        let Some((next, (page, warnings))) = work(app, target, &control, move || {
+            let result = reader.next_page(project, document, revision, &name)?;
+            Ok((reader, result))
+        })
+        .await?
+        else {
+            return Ok(());
+        };
+        reader = next;
+        coverage.workbook(&warnings, &[]);
+        if page.chunks.is_empty() {
+            coverage.no_text(json!({"sheet":page.sheet}));
         }
         chunks_done += page.chunks.len() as i64;
+        if page.index <= start_page {
+            // Recompute coverage and ordinals only. Never replace previously staged pages.
+            if page.index == start_page && chunks_done != start_chunks {
+                return app
+                    .finish_parse_failure(
+                        target,
+                        "PARSE_PLAN_CHANGED",
+                        "中断位置の抽出件数が一致しません。先頭から再解析してください",
+                    )
+                    .await;
+            }
+            continue;
+        }
         app.save_parse_page(
             target,
             &app::ParsePage {
@@ -421,20 +532,11 @@ async fn process_xlsx(
             },
         )
         .await?;
-        tracing::info!(
-            job_id = %target.job_id.0,
-            sheet = %page.sheet,
-            sheet_index = page.index,
-            sheet_count = total,
-            chunks_done,
-            "sheet indexed"
-        );
+        tracing::info!(job_id=%target.job_id.0,sheet=%page.sheet,sheet_index=page.index,sheet_count=total,chunks_done,"sheet staged");
     }
-
-    let chunk_count = chunks_done;
-    app.finish_parse_with_coverage(target, total, chunk_count, coverage.receipt(total))
-        .await?;
-    Ok(())
+    drop(reader);
+    app.finish_parse_with_coverage(target, total, chunks_done, coverage.receipt(total))
+        .await
 }
 
 fn page_nodes(target: &ParseTarget, page: i32, text: &str) -> Vec<app::NodeDraft> {
@@ -514,11 +616,10 @@ mod coverage_tests {
     #[test]
     fn warning_sample_is_bounded_without_losing_totals_or_positions() {
         let mut coverage = Coverage::default();
-        coverage.workbook(&crate::xlsx::XlsxIngest {
-            warnings: vec!["入力!明細!C9: NO_CACHED_VALUE".into()],
-            hidden_sheets: vec!["内部用".into()],
-            ..Default::default()
-        });
+        coverage.workbook(
+            &["入力!明細!C9: NO_CACHED_VALUE".into()],
+            &["内部用".into()],
+        );
         for i in 1..=40 {
             coverage.no_text(json!({"sheet":format!("表{i}")}));
         }
