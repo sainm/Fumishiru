@@ -1,7 +1,7 @@
 //! Retrieval Engine の HTTP 入口。
 //!
 //! **ここには検索ロジックを書かない。** 受け取って `app::retrieval` に渡し、
-//! 結果をそのまま返すだけ。MCP Adapter も同じ方針で、この API を呼ぶ。
+//! 結果をそのまま返すだけ。
 
 use app::Authenticated;
 use axum::extract::{Query, State};

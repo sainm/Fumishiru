@@ -19,19 +19,10 @@ const CHECKS = [
   { name: "search-evidence", needs: "Chromium / CHROME_BIN" },
   { name: "phase3", needs: "" },
   { name: "phase3-ops", needs: "終了状態のグラフ再構築（BUILDING のままだと出ない）" },
-  { name: "phase4", needs: "コード解析済みリポジトリ" },
-  {
-    name: "phase5",
-    needs: "設計書がコードシンボルに言及しているフィクスチャ（Phase 4/5 受入）",
-  },
-  { name: "phase5-inquiry", needs: "" },
-  { name: "phase6", needs: "ルール抽出できる解析済み文書" },
-  { name: "phase7", needs: "MCP サーバー登録済み" },
-  { name: "phase7-inquiry", needs: "見出しを持つ完了済みの問い合わせ" },
-  { name: "phase7-mcp", needs: "MCP サーバー登録済み" },
+  { name: "knowledge", needs: "Chromium / CHROME_BIN" },
+  { name: "import", needs: "Chromium / CHROME_BIN" },
   { name: "phase8", needs: "ローカル IdP 設定済み" },
   { name: "cancel", needs: "DOC_TITLE（対象文書のタイトル）", env: ["DOC_TITLE"] },
-  { name: "workflow", needs: "" },
   { name: "ontology", needs: "" },
 ];
 

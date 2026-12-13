@@ -22,19 +22,14 @@ pub struct StrategyChoice {
 /// 問題文から戦略を決める（規則ベース。LLM は使わない）。
 ///
 /// 上から順に評価し、最初に当たった規則を採る。順序には意味がある:
-/// 「影響」系は必ず CROSS_DOCUMENT、「比較」系は CROSS_DOCUMENT + HIERARCHICAL を
-/// 期待するが、Phase 2 では HIERARCHICAL 未実装のため CROSS_DOCUMENT を返し、
-/// 実装状況は呼び出し側が `degraded` に書く。
+/// 文書間の比較・関連資料の指定は文書種別や章の指定よりも優先する。
 pub fn select_strategy(query: &str) -> StrategyChoice {
     let text = query.to_lowercase();
 
-    if contains_any(
-        &text,
-        &["影響", "波及", "修正後", "変更したら", "変更後", "impact"],
-    ) {
+    if contains_any(&text, &["関連資料", "関連文書", "文書間", "cross-document"]) {
         return StrategyChoice {
             strategy: RetrievalStrategy::CrossDocument,
-            reason: "影響・波及を問う語があるため CROSS_DOCUMENT".into(),
+            reason: "関連文書を問う語があるため CROSS_DOCUMENT".into(),
         };
     }
     if contains_any(&text, &["比較", "一致", "差分", "違い", "compare", "diff"]) {
@@ -127,13 +122,24 @@ pub fn build_context(inputs: &[ContextInput], token_limit: i64) -> ContextBlock 
     let mut entries: Vec<ContextEntry> = Vec::new();
     let mut dropped = 0i64;
 
+    let mut text = String::new();
     for input in inputs {
-        let tokens = estimate_tokens(&input.quote) + estimate_tokens(&input.title) + 8;
+        let rendered = format!(
+            "{}[{}] {} / {} (score {:.3})\n{}",
+            if text.is_empty() { "" } else { "\n\n" },
+            entries.len() + 1,
+            input.title,
+            compact(&input.locator),
+            input.score,
+            input.quote
+        );
+        let tokens = estimate_tokens(&rendered);
         if used + tokens > limit {
             dropped += 1;
             continue;
         }
         used += tokens;
+        text.push_str(&rendered);
         entries.push(ContextEntry {
             chunk_id: domain::ChunkId(parse_uuid(&input.chunk_id)),
             document_id: domain::DocumentId(parse_uuid(&input.document_id)),
@@ -144,22 +150,6 @@ pub fn build_context(inputs: &[ContextInput], token_limit: i64) -> ContextBlock 
             quote: input.quote.clone(),
         });
     }
-
-    let text = entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            format!(
-                "[{}] {} / {} (score {:.3})\n{}",
-                index + 1,
-                entry.title,
-                compact(&entry.locator),
-                entry.score,
-                entry.quote
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
 
     ContextBlock {
         text,
@@ -174,6 +164,8 @@ fn compact(locator: &serde_json::Value) -> String {
         serde_json::Value::Null => "-".into(),
         serde_json::Value::Object(map) => map
             .iter()
+            // Row links are UI metadata, not part of the source quotation.
+            .filter(|(key, _)| key.as_str() != "matched_rows")
             .filter_map(|(key, value)| match value {
                 serde_json::Value::Null => None,
                 serde_json::Value::String(text) => Some(format!("{key}={text}")),
@@ -190,10 +182,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn picks_cross_document_for_impact_questions() {
-        let choice = select_strategy("顧客検索の入力チェックを変えたら影響は？");
+    fn picks_cross_document_for_related_documents() {
+        let choice = select_strategy("顧客検索の入力チェックの関連文書は？");
         assert_eq!(choice.strategy, RetrievalStrategy::CrossDocument);
-        assert!(choice.reason.contains("影響"));
+        assert!(choice.reason.contains("関連文書"));
     }
 
     #[test]
@@ -246,7 +238,7 @@ mod tests {
 
     #[test]
     fn context_never_truncates_a_single_entry() {
-        let long = "あ".repeat(100);
+        let long = format!("{}末尾の条件", "あ".repeat(1000));
         let inputs = vec![ContextInput {
             chunk_id: "00000000-0000-4000-8000-000000000001".into(),
             document_id: "00000000-0000-4000-8000-000000000002".into(),
@@ -255,11 +247,30 @@ mod tests {
             score: 0.9,
             quote: long,
         }];
-        // 予算 50 では 1 件（約 110 トークン）が入らない → 落として dropped=1。
+        assert!(build_context(&inputs, 2000).text.contains("末尾の条件"));
+        // 予算 50 では 1 件が入らない → 落として dropped=1。
         let block = build_context(&inputs, 50);
         assert!(block.entries.is_empty());
         assert_eq!(block.dropped, 1);
         assert!(block.text.is_empty());
+    }
+
+    #[test]
+    fn context_counts_rendered_locator_without_row_link_metadata() {
+        let input = ContextInput {
+            chunk_id: Uuid::nil().to_string(),
+            document_id: Uuid::nil().to_string(),
+            title: "業務仕様書".into(),
+            locator: serde_json::json!({"sheet": "原".repeat(100), "matched_rows": [{"range":"A4:B4"}]}),
+            score: 1.0,
+            quote: "内容".into(),
+        };
+        let inputs = [input];
+        assert_eq!(build_context(&inputs, 70).dropped, 1);
+        let full = build_context(&inputs, 200);
+        assert_eq!(full.tokens, estimate_tokens(&full.text));
+        assert!(!full.text.contains("matched_rows"));
+        assert_eq!(full.entries[0].locator["matched_rows"][0]["range"], "A4:B4");
     }
 
     #[test]
@@ -276,7 +287,7 @@ mod tests {
             make("00000000-0000-4000-8000-00000000000a", 0.9),
             make("00000000-0000-4000-8000-00000000000b", 0.5),
         ];
-        // 1 件あたり約 59 トークン。予算 100 なら 1 件だけ入る（2 件で 118）。
+        // 予算 100 なら見出しを含めて 1 件だけ入る。
         let block = build_context(&inputs, 100);
         assert_eq!(block.entries.len(), 1);
         assert_eq!(block.dropped, 1);

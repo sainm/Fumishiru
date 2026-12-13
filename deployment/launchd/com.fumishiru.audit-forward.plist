@@ -8,7 +8,7 @@
   <array>
     <string>/bin/bash</string>
     <string>-lc</string>
-    <string>cd /opt/fumishiru &amp;&amp; set -a &amp;&amp; . /etc/fumishiru/audit-forward.env &amp;&amp; /usr/bin/python3 scripts/audit-forward.py --once</string>
+    <string>cd /opt/fumishiru &amp;&amp; set -a &amp;&amp; . /etc/fumishiru/audit-forward.env &amp;&amp; /usr/bin/python3 scripts/audit-forward.py --max-batches 10</string>
   </array>
   <key>StartInterval</key>
   <integer>300</integer>

@@ -196,55 +196,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/code/analysis-runs/{rid}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["analysis_run"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/code/files/{fid}/content": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["source_content"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/code/files/{fid}/text": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** ソースを行単位で返す（UI の行ハイライト用）。 */
-        get: operations["source_text"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/documents/{did}": {
         parameters: {
             query?: never;
@@ -373,70 +324,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/impacts/{iid}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["impact"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/impacts/{iid}/narrate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["narrate_impact"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/impacts/{iid}/report.md": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["impact_markdown"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/impacts/{iid}/report.pdf": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["impact_pdf"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/jobs/{jid}": {
         parameters: {
             query?: never;
@@ -485,134 +372,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/projects/{pid}/agent-runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_agent_runs"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/agent-runs/{rid}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["agent_run"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/agent-runs/{rid}:cancel": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["cancel_agent_run"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/agents": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_agents"];
-        put?: never;
-        post: operations["register_agent"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/agents/{code}/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["create_agent_run"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/ai/overview": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["ai_overview"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/approvals": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_approvals"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/approvals/{aid}/decide": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["decide_approval"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/projects/{pid}/audit-logs": {
         parameters: {
             query?: never;
@@ -621,230 +380,6 @@ export interface paths {
             cookie?: never;
         };
         get: operations["audit_logs"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/change-inquiries": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_inquiries"];
-        put?: never;
-        post: operations["create_inquiry"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/change-inquiries/{iid}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["inquiry"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/change-inquiries/{iid}/events": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["inquiry_events"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/change-inquiries/{iid}/narrate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["narrate_inquiry"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/change-inquiries/{iid}/report.md": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["inquiry_markdown"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/change-inquiries/{iid}/report.pdf": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["inquiry_pdf"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/change-inquiries/{iid}/test-plans:derive": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["derive_inquiry_plan"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/code/analysis-runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_analysis_runs"];
-        put?: never;
-        post: operations["create_analysis_run"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/code/facts": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_facts"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/code/repositories": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_repositories"];
-        put?: never;
-        post: operations["create_repository"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/code/revisions": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_revisions"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/code/revisions/{rid}/files": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_source_files"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/code/revisions:sync": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["sync_revision"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/code/symbols": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_symbols"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1233,22 +768,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/projects/{pid}/impacts": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_impacts"];
-        put?: never;
-        post: operations["create_impact"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/projects/{pid}/index-builds": {
         parameters: {
             query?: never;
@@ -1311,54 +830,6 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["search"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/mcp/servers": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_mcp_servers"];
-        put?: never;
-        post: operations["register_mcp_server"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/mcp/servers/{name}/discover": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["discover_mcp_server"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/mcp/tools": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["mcp_tools"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1448,263 +919,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/projects/{pid}/test/artifacts:expire": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["expire_artifacts"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/test/cases/{cid}/approve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["approve_case"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/test/coverage:recompute": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["recompute_coverage"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/test/defects": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["create_defect"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/test/overview": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["overview"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/test/plans:derive": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["derive_plan"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/test/rules:extract": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["extract_rules"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/test/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["create_run"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/test/runs/{rid}/artifacts:cleanup": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["cleanup_run_artifacts"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/test/runs/{rid}/executions:import": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["import_executions"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/workflow-runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_workflow_runs"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/workflow-runs/{rid}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["workflow_run"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/workflows": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["list_workflows"];
-        put?: never;
-        post: operations["create_workflow"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/workflows/{wid}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get: operations["workflow_detail"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/workflows/{wid}/export": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** 定義の書き出し。YAML は**片方向**（取り込みは JSON）。 */
-        get: operations["export_workflow"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/projects/{pid}/workflows/{wid}/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post: operations["create_workflow_run"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/v1/uploads/{token}": {
         parameters: {
             query?: never;
@@ -1725,124 +939,6 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
-        AgentBudgets: {
-            /** Format: double */
-            max_cost_usd: number;
-            /** Format: int32 */
-            max_tokens: number;
-            /** Format: int32 */
-            max_tool_calls: number;
-            /** Format: int32 */
-            max_wall_time_sec: number;
-        };
-        AgentListResponse: {
-            items: components["schemas"]["AgentView"][];
-        };
-        AgentRunAcceptedResponse: {
-            /** Format: uuid */
-            job_id: string;
-            /** Format: uuid */
-            run_id: string;
-            status: string;
-        };
-        AgentRunListResponse: {
-            items: components["schemas"]["AgentRunView"][];
-        };
-        AgentRunView: {
-            agent_code: string;
-            cost: unknown;
-            error?: unknown;
-            /** Format: date-time */
-            finished_at?: string | null;
-            /** Format: uuid */
-            id: string;
-            input: unknown;
-            output?: unknown;
-            /** Format: date-time */
-            started_at: string;
-            status: string;
-            steps: components["schemas"]["AgentStepView"][];
-        };
-        AgentStepView: {
-            error?: unknown;
-            kind: string;
-            name: string;
-            /** Format: int32 */
-            ordinal: number;
-            status: string;
-        };
-        AgentView: {
-            approval_required: boolean;
-            budgets: components["schemas"]["AgentBudgets"];
-            capabilities: string[];
-            code: string;
-            /** Format: date-time */
-            created_at: string;
-            /** Format: int32 */
-            current_version: number;
-            enabled: boolean;
-            /** Format: uuid */
-            id: string;
-            model_profile: string;
-            output_schema?: string | null;
-            prompt_ref: string;
-        };
-        AiOverviewResponse: {
-            agent_runs: components["schemas"]["AgentRunView"][];
-            agents: components["schemas"]["AgentView"][];
-            /** @description configured / unavailable */
-            ai_status: string;
-            approvals: components["schemas"]["ApprovalView"][];
-            degraded?: string[];
-            mcp_servers: components["schemas"]["McpServerView"][];
-            model_profile_map: unknown;
-            workflow_runs: components["schemas"]["WorkflowRunView"][];
-            workflows: components["schemas"]["WorkflowView"][];
-        };
-        ApprovalListResponse: {
-            items: components["schemas"]["ApprovalView"][];
-        };
-        ApprovalView: {
-            action: string;
-            comment?: string | null;
-            /**
-             * Format: date-time
-             * @description MCP の許可証として消費された時刻。`status=APPROVED` でも
-             *     `consumed_at` があれば**もう使えない**。
-             */
-            consumed_at?: string | null;
-            /** Format: date-time */
-            created_at: string;
-            /** Format: date-time */
-            decided_at?: string | null;
-            decided_by?: string | null;
-            /** Format: uuid */
-            id: string;
-            payload: unknown;
-            requested_by: string;
-            status: string;
-            /**
-             * Format: uuid
-             * @description Workflow の承認ノードが起票した場合の run。MCP の承認は `None`。
-             */
-            workflow_run_id?: string | null;
-        };
-        ApproveTestCaseResponse: {
-            /** Format: uuid */
-            case_id: string;
-            status: string;
-            validation_errors?: string[];
-        };
-        ArtifactCleanupResponse: {
-            /** Format: int64 */
-            bytes_reclaimed: number;
-            /** Format: int64 */
-            deleted_files: number;
-            /** Format: int64 */
-            expired: number;
-            /** Format: int64 */
-            scanned: number;
-        };
         AuditEntry: {
             action: string;
             actor_id: string;
@@ -1873,9 +969,15 @@ export interface components {
         /** @enum {string} */
         BulkImportMode: "FULL" | "INCREMENTAL" | "REINDEX";
         BulkImportRequest: {
+            /** @description Relative to FUMISHIRU_DATA_DIR, within imports/{project UUID}/. */
             manifest_url: string;
             mode?: components["schemas"]["BulkImportMode"];
             on_duplicate?: components["schemas"]["BulkDuplicate"];
+            /**
+             * Format: uuid
+             * @description Use a new UUID only to intentionally run an unchanged batch again.
+             */
+            retry_id?: string | null;
         };
         BulkImportResponse: {
             /** Format: int64 */
@@ -1905,165 +1007,6 @@ export interface components {
             text: string;
             /** Format: int64 */
             token_count: number;
-        };
-        CodeAnalysisAcceptedResponse: {
-            /** Format: uuid */
-            job_id: string;
-            links: components["schemas"]["JobLinks"];
-            /** Format: uuid */
-            run_id: string;
-            status: components["schemas"]["JobStatus"];
-        };
-        CodeAnalysisRunListResponse: {
-            items: components["schemas"]["CodeAnalysisRunResponse"][];
-        };
-        CodeAnalysisRunResponse: {
-            classpath_complete: boolean;
-            /** Format: date-time */
-            created_at: string;
-            degraded_reasons: string[];
-            engine_versions: unknown;
-            error?: unknown;
-            /** Format: int64 */
-            facts: number;
-            /** Format: int64 */
-            files_analyzed: number;
-            /** Format: int64 */
-            files_failed: number;
-            /** Format: int64 */
-            files_skipped: number;
-            /** Format: date-time */
-            finished_at?: string | null;
-            /** Format: uuid */
-            id: string;
-            /** Format: uuid */
-            revision_id: string;
-            /** Format: date-time */
-            started_at?: string | null;
-            stats: unknown;
-            status: string;
-            /** Format: int64 */
-            symbols: number;
-            /** Format: int64 */
-            unresolved: number;
-            /** Format: double */
-            unresolved_rate: number;
-        };
-        CodeEvidence: {
-            /** Format: float */
-            confidence: number;
-            /** Format: uuid */
-            id: string;
-            locator: unknown;
-            quote: string;
-            resolution: string;
-            role: string;
-        };
-        CodeFactListResponse: {
-            items: components["schemas"]["CodeFactSummary"][];
-        };
-        CodeFactSummary: {
-            analysis_engine: string;
-            candidates: unknown;
-            /** Format: float */
-            confidence: number;
-            engine_version: string;
-            evidence: components["schemas"]["CodeEvidence"][];
-            /** Format: uuid */
-            id: string;
-            object_key: string;
-            object_kind: string;
-            relation: string;
-            resolution: string;
-            /** Format: uuid */
-            revision_id: string;
-            subject_key: string;
-            subject_kind: string;
-            unresolved_reason?: string | null;
-        };
-        /**
-         * @description ソースを行単位で返す。UI が該当行へスクロールして強調するために使う。
-         *
-         *     `line_starts` は**元ファイル基準のバイト位置**。文字列の index ではなく
-         *     バイト位置なので、UI 側は「行頭バイト配列」として扱うこと。
-         */
-        CodeFileTextResponse: {
-            encoding: string;
-            /** @description 元ファイルに完全一致で戻せるか（false ならバイト位置を信用しない）。 */
-            exact_offsets: boolean;
-            line_starts: number[];
-            lines: string[];
-            /** @description 行数上限で切ったか。 */
-            truncated: boolean;
-        };
-        CodeRepositoryListResponse: {
-            items: components["schemas"]["CodeRepositorySummary"][];
-        };
-        CodeRepositorySummary: {
-            /** Format: date-time */
-            created_at: string;
-            default_branch?: string | null;
-            /** Format: uuid */
-            id: string;
-            kind: string;
-            path: string;
-        };
-        CodeRevisionListResponse: {
-            items: components["schemas"]["CodeRevisionSummary"][];
-        };
-        CodeRevisionSummary: {
-            /** Format: date-time */
-            committed_at?: string | null;
-            /** Format: date-time */
-            created_at: string;
-            /** Format: int64 */
-            file_count: number;
-            /** Format: uuid */
-            id: string;
-            is_baseline: boolean;
-            /** Format: uuid */
-            parent_id?: string | null;
-            /** Format: uuid */
-            repository_id: string;
-            revision: string;
-            tree_digest: string;
-        };
-        CodeSourceFileListResponse: {
-            items: components["schemas"]["CodeSourceFileSummary"][];
-        };
-        CodeSourceFileSummary: {
-            content_hash: string;
-            encoding: string;
-            exact_offsets: boolean;
-            /** Format: uuid */
-            id: string;
-            language: string;
-            /** Format: int32 */
-            loc: number;
-            path: string;
-            /** Format: int64 */
-            size_bytes: number;
-        };
-        CodeSymbolListResponse: {
-            items: components["schemas"]["CodeSymbolSummary"][];
-        };
-        CodeSymbolSummary: {
-            /** Format: int64 */
-            byte_end: number;
-            /** Format: int64 */
-            byte_start: number;
-            /** Format: uuid */
-            file_id: string;
-            fqn: string;
-            /** Format: uuid */
-            id: string;
-            kind: string;
-            /** Format: int32 */
-            line_end: number;
-            /** Format: int32 */
-            line_start: number;
-            signature?: string | null;
-            simple_name: string;
         };
         ContextBlock: {
             /**
@@ -2096,81 +1039,18 @@ export interface components {
              */
             token_limit?: number;
         };
-        CoverageDetail: {
-            degraded?: string[];
-            excluded: components["schemas"]["CoverageExcluded"];
-            impact: components["schemas"]["CoverageMetric"];
-            regression: components["schemas"]["CoverageMetric"];
-            requirement: components["schemas"]["CoverageMetric"];
-            rule: components["schemas"]["CoverageMetric"];
-            screen: components["schemas"]["CoverageMetric"];
-        };
-        CoverageExcluded: {
-            /** Format: int64 */
-            covers_empty: number;
-            /** Format: int64 */
-            draft_cases: number;
-            /** Format: int64 */
-            never_executed: number;
-            /** Format: int64 */
-            skipped: number;
-        };
-        CoverageMetric: {
-            degraded?: string[];
-            /** Format: int64 */
-            den: number;
-            /** Format: int64 */
-            num: number;
-            /** Format: double */
-            ratio: number;
-        };
-        CoverageView: {
-            /** Format: date-time */
-            computed_at: string;
-            detail: components["schemas"]["CoverageDetail"];
-            /** Format: uuid */
-            test_run_id: string;
-        };
-        CreateAgentRunRequest: {
-            question: string;
-        };
-        CreateCodeAnalysisRequest: {
-            /** Format: uuid */
-            revision_id: string;
-        };
-        CreateCodeRepositoryRequest: {
-            /** @description Git default branch. Ignored for `DIR` / `SNAPSHOT`. */
-            default_branch?: string | null;
-            /** @description `DIR` / `SNAPSHOT` / `GIT`. `SVN` is explicitly unsupported in Phase 4. */
-            kind: string;
-            /** @description Data-directory-relative path, `file://` URL, or enabled closed-network Git URL. */
-            path: string;
-        };
-        CreateDefectRequest: {
-            /** Format: uuid */
-            execution_id: string;
-            /** Format: uuid */
-            impact_item_id?: string | null;
-            severity: string;
-            title: string;
-        };
-        CreateImpactAssessmentRequest: {
-            options?: components["schemas"]["ImpactOptionsRequest"];
-            seed: components["schemas"]["ImpactSeedRequest"];
-        };
         CreateIndexBuildRequest: {
             model: string;
+            /**
+             * Format: uuid
+             * @description 同名の有効モデルが複数あるときは必須。指定時にはモデル名も照合する。
+             */
+            model_id?: string | null;
         };
         CreateIndexBuildResponse: {
             build: components["schemas"]["IndexBuildSummary"];
             job_id: components["schemas"]["JobId"];
             links: components["schemas"]["JobLinks"];
-        };
-        CreateInquiryRequest: {
-            input?: components["schemas"]["InquiryInput"];
-            /** @description QUICK / FULL */
-            mode?: string;
-            question: string;
         };
         CreateOntologyDraftRequest: {
             /**
@@ -2178,100 +1058,6 @@ export interface components {
              * @description 複製元の版 ID（DEPRECATED も可）。省略すると現在の公開版。
              */
             base_version_id?: string | null;
-        };
-        CreateTestRunRequest: {
-            environment: components["schemas"]["TestEnvironment"];
-            name: string;
-            /** Format: uuid */
-            plan_id?: string | null;
-        };
-        CreateTestRunResponse: {
-            /** Format: int32 */
-            case_count: number;
-            /**
-             * Format: uuid
-             * @description 環境ロック待ちのときは None。
-             */
-            job_id?: string | null;
-            queued_behind: boolean;
-            /** Format: uuid */
-            run_id: string;
-            status: string;
-        };
-        CreateWorkflowRequest: {
-            code: string;
-            definition: components["schemas"]["WorkflowDefinition"];
-        };
-        CreateWorkflowRunRequest: {
-            input?: unknown;
-        };
-        DecideApprovalRequest: {
-            comment?: string | null;
-            /** @description APPROVE / REJECT */
-            decision: string;
-        };
-        DefectCandidateView: {
-            /** Format: date-time */
-            created_at: string;
-            /** Format: uuid */
-            execution_id?: string | null;
-            fingerprint: string;
-            /** Format: uuid */
-            id: string;
-            /** Format: uuid */
-            impact_item_id?: string | null;
-            /** Format: int32 */
-            recurrence: number;
-            severity: string;
-            status: string;
-            title: string;
-        };
-        DeriveInquiryPlanRequest: {
-            /** Format: int32 */
-            max_drafts?: number | null;
-            name?: string | null;
-        };
-        DeriveTestPlanRequest: {
-            base_path?: string | null;
-            /**
-             * Format: uuid
-             * @description Q-01 の Impact Draft。`None` の場合は既存ルールのみから派生する。
-             */
-            impact_id?: string | null;
-            /**
-             * Format: int32
-             * @description 草稿ケースの上限。detail/08 §6.2 の 20 件を既定とする。
-             */
-            max_drafts?: number | null;
-            name?: string | null;
-            /**
-             * Format: uuid
-             * @description 既存の計画へ**追記**する場合の計画 ID。指定すると計画を新規作成しない。
-             *     `test.case_generate` はこちらを使う（`test.plan_generate` は新規作成）。
-             */
-            plan_id?: string | null;
-            /**
-             * @description この計画で対象にする検証ルール。省略時はプロジェクト全体。
-             *
-             *     指定した場合は**その範囲だけ**から派生する。未知の ID は 400
-             *     （黙って無視すると「対象にしたつもり」の計画ができる）。
-             */
-            rule_ids?: string[] | null;
-        };
-        DeriveTestPlanResponse: {
-            /** @description 既存計画への追記だったか（新規作成なら false）。 */
-            appended: boolean;
-            degraded?: string[];
-            /** @description **この呼び出しで**生成した草稿ケース数。 */
-            draft_case_count: number;
-            drafts_truncated: number;
-            /** @description 追記後に計画が持つケース総数。 */
-            plan_case_count: number;
-            /** Format: uuid */
-            plan_id: string;
-            scenario_count: number;
-            /** @description R-16: Q-01 からの派生では test_run を絶対に作らない。 */
-            test_run_created: boolean;
         };
         /** @enum {string} */
         DocType: "REQUIREMENT" | "BASIC_DESIGN" | "DETAILED_DESIGN" | "UI_SPEC" | "DB_SPEC" | "TEST_SPEC" | "API_SPEC" | "MANUAL" | "OTHER";
@@ -2330,21 +1116,6 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
         };
-        DslStep: {
-            action: string;
-            /** @description assert_text / assert_url の一致方式。exact / contains / regex。 */
-            match_mode?: string | null;
-            /**
-             * Format: int32
-             * @description `wait_for` の固定待機ミリ秒。5,000 上限。
-             */
-            ms?: number | null;
-            name?: string | null;
-            target?: {
-                [key: string]: string;
-            };
-            value?: string | null;
-        };
         EmbeddingModelListResponse: {
             items: components["schemas"]["EmbeddingModelOption"][];
         };
@@ -2352,6 +1123,8 @@ export interface components {
         EmbeddingModelOption: {
             /** Format: int32 */
             dim: number;
+            /** Format: uuid */
+            model_id: string;
             name: string;
             revision: string;
         };
@@ -2377,38 +1150,6 @@ export interface components {
             resolution: string;
             revision_id?: null | components["schemas"]["RevisionId"];
             source_type: string;
-        };
-        ExecutionImport: {
-            actual?: string | null;
-            artifacts?: components["schemas"]["TestArtifact"][];
-            /** Format: int32 */
-            attempt?: number;
-            /** Format: uuid */
-            case_id: string;
-            /** Format: int32 */
-            duration_ms?: number | null;
-            /** @description IMPORTED / PLAYWRIGHT / SIMULATED。Runner 未接続を隠さない。 */
-            execution_source?: string;
-            expected?: string | null;
-            failure_kind?: string | null;
-            /** Format: int32 */
-            failure_step?: number | null;
-            status: string;
-        };
-        ExpireArtifactsRequest: {
-            /** Format: int64 */
-            retention_days?: number | null;
-            /** Format: int64 */
-            trace_days?: number | null;
-        };
-        ExtractRulesRequest: {
-            sources: components["schemas"]["RuleExtractionSource"][];
-        };
-        ExtractRulesResponse: {
-            conflicts: number;
-            degraded?: string[];
-            rules: components["schemas"]["ValidationRuleView"][];
-            unparsed: number;
         };
         /** @description 項目単位のエラー。`field` は JSON Pointer か API のフィールド名。 */
         FieldError: {
@@ -2544,253 +1285,21 @@ export interface components {
             edges: components["schemas"]["GraphEdge"][];
             nodes: components["schemas"]["GraphEntity"][];
         };
-        ImpactAssessmentAcceptedResponse: {
-            /** Format: uuid */
-            impact_id: string;
-            /** Format: uuid */
-            job_id: string;
-            links: components["schemas"]["JobLinks"];
-            status: components["schemas"]["JobStatus"];
-        };
-        ImpactAssessmentDraft: {
-            approval_state: string;
-            /** Format: uuid */
-            base_revision_id?: string | null;
-            changed_hunks?: components["schemas"]["ImpactLineHunk"][];
-            code_modified: boolean;
-            degraded: string[];
-            engine_version: string;
-            /** Format: uuid */
-            head_revision_id?: string | null;
-            items: components["schemas"]["ImpactItem"][];
-            /** @description AI が付けた叙述。未生成なら None（空文字にしない）。 */
-            narrative?: string | null;
-            /** @description AI / null */
-            narrative_source?: string | null;
-            ontology_version: string;
-            risk: components["schemas"]["ImpactRisk"];
-            seeds: components["schemas"]["ImpactSeedSummary"][];
-            stats: components["schemas"]["ImpactStats"];
-            /**
-             * @description 既存テストとの照合。該当が無ければ空（そのとき `degraded` に
-             *     `tests_not_available` が入る）。
-             */
-            test_coverage?: components["schemas"]["ImpactTestCoverage"];
-            tests_executed: boolean;
-            truncated: components["schemas"]["ImpactTruncation"];
-            unverified: components["schemas"]["ImpactUnverifiedItem"][];
-        };
-        ImpactAssessmentListResponse: {
-            items: components["schemas"]["ImpactAssessmentSummary"][];
-        };
-        ImpactAssessmentResponse: {
-            /** Format: date-time */
-            created_at: string;
-            error?: unknown;
-            /** Format: date-time */
-            finished_at?: string | null;
-            /** Format: uuid */
-            impact_id: string;
-            input: unknown;
-            report?: null | components["schemas"]["ImpactAssessmentDraft"];
-            /** Format: date-time */
-            started_at?: string | null;
-            status: string;
-        };
-        ImpactAssessmentSummary: {
-            /** Format: date-time */
-            created_at: string;
-            degraded: string[];
-            /** Format: date-time */
-            finished_at?: string | null;
-            /** Format: uuid */
-            impact_id: string;
-            status: string;
-            /** Format: int64 */
-            total: number;
-        };
-        ImpactCoveringCase: {
-            /** Format: uuid */
-            case_id: string;
-            code: string;
-            covers_impacts: string[];
-            covers_screens: string[];
-            title: string;
-        };
-        ImpactEvidence: {
-            /** Format: float */
-            confidence: number;
-            /** Format: uuid */
-            evidence_id?: string | null;
-            locator: unknown;
-            quote: string;
-            resolution: string;
-            source_type: string;
-        };
-        ImpactItem: {
-            category: string;
-            /** Format: float */
-            confidence: number;
-            /** Format: int32 */
-            depth: number;
-            direction: string;
-            /** Format: uuid */
-            entity_id: string;
-            entity_kind: string;
-            evidence: components["schemas"]["ImpactEvidence"][];
-            /** Format: uuid */
-            item_id: string;
-            label: string;
-            level: string;
-            natural_key: string;
-            path: string[];
-            path_edges: components["schemas"]["ImpactPathEdge"][];
-            resolution: string;
-            why: string;
-        };
-        ImpactLineHunk: {
-            /** Format: int32 */
-            new_end: number;
-            /** Format: int32 */
-            new_start: number;
-            /** Format: int32 */
-            old_end: number;
-            /** Format: int32 */
-            old_start: number;
-            path: string;
-        };
-        ImpactOptionsRequest: {
-            /** Format: int32 */
-            hub_threshold: number;
-            include_documents: boolean;
-            /** Format: int32 */
-            max_depth: number;
-            /** Format: int32 */
-            max_items: number;
-        };
-        ImpactPathEdge: {
-            /** Format: float */
-            confidence: number;
-            /** Format: uuid */
-            dst: string;
-            /** Format: uuid */
-            edge_id: string;
-            evidence?: null | components["schemas"]["ImpactEvidence"];
-            relation: string;
-            resolution: string;
-            /** Format: uuid */
-            src: string;
-        };
-        ImpactRisk: {
-            factors: components["schemas"]["ImpactRiskFactor"][];
-            level: string;
-            /** Format: float */
-            score: number;
-        };
-        ImpactRiskFactor: {
-            name: string;
-            /** Format: float */
-            value: number;
-            /** Format: float */
-            weight: number;
-        };
-        ImpactSeedRequest: {
-            /** Format: uuid */
-            base_revision_id?: string | null;
-            /**
-             * @description Optional Git unified diff. When present, changed line ranges are parsed
-             *     from the patch instead of recomputing them from base/head snapshots.
-             */
-            diff_unified?: string | null;
-            entity_ids?: string[];
-            /** Format: uuid */
-            head_revision_id?: string | null;
-            kind: string;
-            paths?: string[];
-        };
-        ImpactSeedSummary: {
-            /** Format: uuid */
-            entity_id?: string | null;
-            kind: string;
-            label: string;
-            /** Format: int32 */
-            line_end?: number | null;
-            /** Format: int32 */
-            line_start?: number | null;
-            natural_key: string;
-            path?: string | null;
-            source: string;
-        };
-        ImpactStats: {
-            /** Format: int64 */
-            code: number;
-            /** Format: int64 */
-            conflict: number;
-            /** Format: int64 */
-            data: number;
-            /** Format: int64 */
-            documents: number;
-            /** Format: int64 */
-            inferred: number;
-            /** Format: int64 */
-            partial: number;
-            /** Format: int64 */
-            resolved: number;
-            /** Format: int64 */
-            screens: number;
-            /** Format: int64 */
-            total: number;
-            /** Format: int64 */
-            unresolved: number;
-        };
-        /**
-         * @description 既存テストとの照合結果。
-         *
-         *     「テストが無い」と「テストはあるが今回の影響を覆っていない」は別物なので、
-         *     両方を返す。`tests_not_available` の一本槍をやめるための器。
-         */
-        ImpactTestCoverage: {
-            covered_item_ids: string[];
-            /** @description 既存ケースのうち、今回の影響項目を 1 つ以上覆っているもの。 */
-            covering_cases: components["schemas"]["ImpactCoveringCase"][];
-            uncovered_item_ids: string[];
-        };
-        ImpactTruncation: {
-            budget: boolean;
-            depth: boolean;
-            /** Format: int64 */
-            hubs: number;
-            no_logical_change: boolean;
-        };
-        ImpactUnverifiedItem: {
-            category: string;
-            /** Format: uuid */
-            entity_id?: string | null;
-            label: string;
-            natural_key: string;
-            reason: string;
-            why: string;
-        };
-        ImportExecutionsRequest: {
-            executions: components["schemas"]["ExecutionImport"][];
-        };
-        ImportExecutionsResponse: {
-            accepted: number;
-            defect_candidates: number;
-            rejected: string[];
-            run_status: string;
-        };
         IndexBuildListResponse: {
             items: components["schemas"]["IndexBuildSummary"][];
         };
         IndexBuildSummary: {
             /** Format: int64 */
             chunk_count: number;
+            error_message?: string | null;
             /** Format: date-time */
             finished_at?: string | null;
             /** Format: uuid */
             id: string;
             is_active: boolean;
+            /** Format: uuid */
+            job_id?: string | null;
+            job_status?: null | components["schemas"]["JobStatus"];
             /** Format: uuid */
             model_id: string;
             model_name: string;
@@ -2798,151 +1307,8 @@ export interface components {
             /** Format: date-time */
             started_at?: string | null;
             status: string;
-        };
-        InquiryAcceptedResponse: {
-            /** Format: uuid */
-            impact_id?: string | null;
-            /** Format: uuid */
-            inquiry_id: string;
-            /** Format: uuid */
-            job_id?: string | null;
-            links: components["schemas"]["InquiryLinks"];
-            /** @description QUEUED / NEEDS_CLARIFICATION / FAILED */
-            status: string;
-        };
-        InquiryCandidate: {
-            /** Format: uuid */
-            entity_id: string;
-            label: string;
-            natural_key: string;
-            reason: string;
-            /** Format: double */
-            score: number;
-        };
-        InquiryCounts: {
             /** Format: int64 */
-            code: number;
-            /** Format: int64 */
-            documents: number;
-            /** Format: int64 */
-            other: number;
-            /** Format: int64 */
-            screens: number;
-            /** Format: int64 */
-            tests: number;
-        };
-        InquiryDraftCase: {
-            code: string;
-            covers_rules: number;
-            /** @description 常に DRAFT。承認は人間だけ。 */
-            status: string;
-            title: string;
-        };
-        InquiryExistingCase: {
-            /** Format: uuid */
-            case_id: string;
-            code: string;
-            status: string;
-            title: string;
-        };
-        InquiryHypothesis: {
-            basis: components["schemas"]["InquiryHypothesisBasis"][];
-            claim: string;
-            /** Format: float */
-            confidence: number;
-            /** @description 常に INFERRED。AI の出力で RESOLVED に昇格させない。 */
-            resolution: string;
-        };
-        InquiryHypothesisBasis: {
-            /** Format: uuid */
-            entity_id: string;
-            label: string;
-            locator: unknown;
-            quote: string;
-            /** @description screens / documents / code */
-            section: string;
-        };
-        InquiryInput: {
-            /** Format: uuid */
-            base_revision_id?: string | null;
-            diff_unified?: string | null;
-            doc_types?: string[];
-            entity_ids?: string[];
-            /** Format: uuid */
-            head_revision_id?: string | null;
-            /** @description NATURAL_LANGUAGE / ENTITY / DIFF */
-            kind?: string;
-            paths?: string[];
-        };
-        InquiryItem: {
-            /** Format: float */
-            confidence: number;
-            /** Format: uuid */
-            entity_id: string;
-            kind: string;
-            label: string;
-            locator: unknown;
-            natural_key: string;
-            path?: string[];
-            quote: string;
-            resolution: string;
-            why: string;
-        };
-        InquiryLinks: {
-            events: string;
-            workbench?: string | null;
-        };
-        InquiryListResponse: {
-            items: components["schemas"]["InquiryResponse"][];
-        };
-        InquiryResponse: {
-            candidates?: components["schemas"]["InquiryCandidate"][];
-            code?: null | components["schemas"]["InquirySection"];
-            /** Format: date-time */
-            created_at: string;
-            documents?: null | components["schemas"]["InquirySection"];
-            error?: unknown;
-            /** Format: date-time */
-            finished_at?: string | null;
-            /** Format: uuid */
-            impact_id?: string | null;
-            input_kind: string;
-            /** Format: uuid */
-            inquiry_id: string;
-            question: string;
-            screens?: null | components["schemas"]["InquirySection"];
-            status: string;
-            summary?: null | components["schemas"]["InquirySummary"];
-            tests?: null | components["schemas"]["InquiryTests"];
-        };
-        InquirySection: {
-            degraded?: string[];
-            items?: components["schemas"]["InquiryItem"][];
-            /** Format: int64 */
-            total: number;
-        };
-        InquirySummary: {
-            approval_state: string;
-            code_modified: boolean;
-            counts: components["schemas"]["InquiryCounts"];
-            degraded?: string[];
-            headline: string;
-            hypotheses?: components["schemas"]["InquiryHypothesis"][];
-            /** @description AI が付けた叙述。未生成なら None（空文字にしない）。 */
-            narrative?: string | null;
-            /** @description AI / null */
-            narrative_source?: string | null;
-            risk: unknown;
-            tests_executed: boolean;
-            truncated: unknown;
-        };
-        InquiryTests: {
-            data_boundaries?: string[];
-            degraded?: string[];
-            drafts?: components["schemas"]["InquiryDraftCase"][];
-            existing?: components["schemas"]["InquiryExistingCase"][];
-            not_covered?: string[];
-            steps?: string[];
+            target_chunks?: number | null;
         };
         JobErrorItem: {
             code: string;
@@ -2967,8 +1333,12 @@ export interface components {
             /** Format: int64 */
             files_done: number;
             /** Format: int64 */
+            files_failed?: number;
+            /** Format: int64 */
             files_total: number;
             phase: string;
+            /** Format: int64 */
+            skipped_duplicate?: number;
         };
         JobResponse: {
             errors: components["schemas"]["JobErrorItem"][];
@@ -2996,40 +1366,6 @@ export interface components {
             memberships: components["schemas"]["MembershipSummary"][];
             user_id: components["schemas"]["UserId"];
         };
-        McpServerListResponse: {
-            items: components["schemas"]["McpServerView"][];
-        };
-        McpServerView: {
-            enabled: boolean;
-            health_detail?: string | null;
-            health_status: string;
-            /** Format: uuid */
-            id: string;
-            /** Format: date-time */
-            last_discovery_at?: string | null;
-            name: string;
-            schema_hash?: string | null;
-            /** Format: int64 */
-            tool_count: number;
-            tools?: components["schemas"]["McpToolView"][];
-            transport: string;
-        };
-        McpToolView: {
-            approval_required: boolean;
-            capability: string;
-            description: string;
-            input_schema?: unknown;
-            name: string;
-            output_schema?: unknown;
-            server?: string | null;
-            side_effects: string;
-            /** Format: int64 */
-            timeout_ms?: number;
-        };
-        McpToolsResponse: {
-            schema_hash: string;
-            tools: components["schemas"]["McpToolView"][];
-        };
         /** @description `/me` の応答。 */
         MeResponse: {
             display_name: string;
@@ -3055,28 +1391,8 @@ export interface components {
             project_name: string;
             role: components["schemas"]["Role"];
         };
-        NarrateImpactResponse: {
-            degraded?: string[];
-            model?: string | null;
-            narrative?: string | null;
-        };
-        NarrateInquiryResponse: {
-            degraded?: string[];
-            hypotheses: components["schemas"]["InquiryHypothesis"][];
-            model?: string | null;
-            /** @description AI が未設定なら None。空文字で埋めない。 */
-            narrative?: string | null;
-        };
         NextLinks: {
             parse: string;
-        };
-        NodeRunView: {
-            /** Format: int32 */
-            attempt: number;
-            error?: unknown;
-            node_id: string;
-            output?: unknown;
-            status: string;
         };
         OidcProviderSummary: {
             provider_label: string;
@@ -3190,21 +1506,6 @@ export interface components {
             score: number;
             source: string;
         };
-        RecomputeCoverageRequest: {
-            /** Format: uuid */
-            test_run_id: string;
-        };
-        RegisterAgentRequest: {
-            approval_required?: boolean;
-            budgets?: components["schemas"]["AgentBudgets"];
-            capabilities?: string[];
-            code: string;
-            /** @description fast / reasoning / long_context */
-            model_profile?: string;
-            output_schema?: string | null;
-            prompt_body: string;
-            prompt_ref: string;
-        };
         RegisterDocumentRequest: {
             acl_groups?: string[];
             business_domain?: string | null;
@@ -3217,12 +1518,6 @@ export interface components {
         RegisterDocumentResponse: {
             document: components["schemas"]["DocumentDetail"];
             next: components["schemas"]["NextLinks"];
-        };
-        RegisterMcpServerRequest: {
-            config?: unknown;
-            name: string;
-            /** @description stdio / http */
-            transport?: string;
         };
         RegisterRevisionResponse: {
             next: components["schemas"]["NextLinks"];
@@ -3381,14 +1676,6 @@ export interface components {
          * @enum {string}
          */
         Role: "VIEWER" | "TESTER" | "DEVELOPER" | "ARCHITECT" | "OWNER";
-        RuleExtractionSource: {
-            evidence_ids?: string[];
-            field_ref: string;
-            /** @description CODE / SPEC / INFERRED */
-            kind: string;
-            /** @description Java 検証コード片、JSP 属性、設計書の記述など。 */
-            text: string;
-        };
         SearchDocumentRef: {
             doc_type: components["schemas"]["DocType"];
             id: components["schemas"]["DocumentId"];
@@ -3464,140 +1751,6 @@ export interface components {
             revision_id: components["schemas"]["RevisionId"];
             title: string;
         };
-        SyncCodeRevisionRequest: {
-            /** Format: date-time */
-            committed_at?: string | null;
-            /** Format: uuid */
-            repository_id: string;
-            revision: string;
-        };
-        SyncCodeRevisionResponse: {
-            /** Format: uuid */
-            job_id: string;
-            links: components["schemas"]["JobLinks"];
-            /** Format: uuid */
-            repository_id: string;
-            revision: string;
-            status: components["schemas"]["JobStatus"];
-        };
-        TestArtifact: {
-            /** Format: int64 */
-            bytes: number;
-            kind: string;
-            status?: string | null;
-            uri: string;
-        };
-        TestCaseDsl: {
-            case_code: string;
-            data?: string | null;
-            preconditions?: string[];
-            selector_strategy?: string;
-            steps?: components["schemas"]["DslStep"][];
-            title: string;
-            /** Format: int32 */
-            v: number;
-        };
-        TestCaseView: {
-            code: string;
-            covers_impacts: string[];
-            covers_rules: string[];
-            covers_screens: string[];
-            destructive: boolean;
-            dsl: components["schemas"]["TestCaseDsl"];
-            evidence_ids: string[];
-            /** Format: uuid */
-            id: string;
-            /** Format: uuid */
-            scenario_id: string;
-            status: string;
-            title: string;
-            /** @description DSL 保存時検証の結果。空なら検証通過。 */
-            validation_errors: string[];
-        };
-        TestDataView: {
-            /** Format: uuid */
-            case_id: string;
-            field_ref: string;
-            kind: string;
-            label: string;
-            value: string;
-        };
-        TestEnvironment: {
-            allowed_origins?: string[];
-            base_url: string;
-            /** @description LOCAL / STAGING / PRODUCTION */
-            guard_kind?: string;
-            id: string;
-            /** Format: int32 */
-            parallel?: number;
-        };
-        TestExecutionView: {
-            artifacts: components["schemas"]["TestArtifact"][];
-            /** Format: int32 */
-            attempt: number;
-            execution_source: string;
-            failure_kind?: string | null;
-            /** Format: int32 */
-            failure_step?: number | null;
-            fingerprint?: string | null;
-            /** Format: uuid */
-            id: string;
-            status: string;
-            /** Format: uuid */
-            test_case_id: string;
-            /** Format: uuid */
-            test_run_id: string;
-        };
-        TestOverviewResponse: {
-            cases: components["schemas"]["TestCaseView"][];
-            coverage?: null | components["schemas"]["CoverageView"];
-            data: components["schemas"]["TestDataView"][];
-            defects: components["schemas"]["DefectCandidateView"][];
-            degraded?: string[];
-            executions: components["schemas"]["TestExecutionView"][];
-            plans: components["schemas"]["TestPlanView"][];
-            rules: components["schemas"]["ValidationRuleView"][];
-            runs: components["schemas"]["TestRunView"][];
-        };
-        TestPlanScope: {
-            /** Format: uuid */
-            impact_id?: string | null;
-            impact_item_ids?: string[];
-            not_covered?: string[];
-            rule_ids?: string[];
-        };
-        TestPlanView: {
-            code: string;
-            /** Format: date-time */
-            created_at: string;
-            /** Format: uuid */
-            id: string;
-            /** Format: uuid */
-            impact_id?: string | null;
-            name: string;
-            origin: string;
-            scope: components["schemas"]["TestPlanScope"];
-            status: string;
-        };
-        TestRunView: {
-            /** Format: int32 */
-            case_count: number;
-            /** Format: date-time */
-            created_at: string;
-            environment_id: string;
-            /** Format: date-time */
-            finished_at?: string | null;
-            guard_kind: string;
-            /** Format: uuid */
-            id: string;
-            /** Format: uuid */
-            job_id?: string | null;
-            lock_acquired: boolean;
-            name: string;
-            /** Format: date-time */
-            started_at?: string | null;
-            status: string;
-        };
         TraceabilityResponse: {
             ancestors: components["schemas"]["GraphEntity"][];
             descendants: components["schemas"]["GraphEntity"][];
@@ -3640,90 +1793,6 @@ export interface components {
          * @description アプリユーザー。
          */
         UserId: string;
-        ValidationRuleView: {
-            condition: string;
-            /** Format: date-time */
-            created_at: string;
-            evidence_ids: string[];
-            field_ref: string;
-            /** Format: uuid */
-            id: string;
-            kind: string;
-            resolution: string;
-            source: string;
-        };
-        WorkflowDefinition: {
-            edges?: components["schemas"]["WorkflowEdge"][];
-            nodes: components["schemas"]["WorkflowNode"][];
-        };
-        WorkflowDetailResponse: {
-            code: string;
-            /** Format: date-time */
-            created_at: string;
-            definition: components["schemas"]["WorkflowDefinition"];
-            /** Format: uuid */
-            id: string;
-            status: string;
-            /** Format: int32 */
-            version: number;
-        };
-        WorkflowEdge: {
-            from: string;
-            to: string;
-        };
-        WorkflowListResponse: {
-            items: components["schemas"]["WorkflowView"][];
-        };
-        WorkflowNode: {
-            action?: string | null;
-            capability?: string | null;
-            id: string;
-            /** @description start / capability / approval / end */
-            kind: string;
-            name: string;
-            /**
-             * Format: double
-             * @description エディタの配置。実行には使わない。
-             */
-            x?: number | null;
-            /** Format: double */
-            y?: number | null;
-        };
-        WorkflowRunAcceptedResponse: {
-            /** Format: uuid */
-            job_id: string;
-            /** Format: uuid */
-            run_id: string;
-            status: string;
-        };
-        WorkflowRunListResponse: {
-            items: components["schemas"]["WorkflowRunView"][];
-        };
-        WorkflowRunView: {
-            code: string;
-            /** Format: date-time */
-            created_at: string;
-            current_node?: string | null;
-            /** Format: date-time */
-            finished_at?: string | null;
-            /** Format: uuid */
-            id: string;
-            input: unknown;
-            nodes: components["schemas"]["NodeRunView"][];
-            output?: unknown;
-            status: string;
-        };
-        WorkflowView: {
-            code: string;
-            /** Format: date-time */
-            created_at: string;
-            /** Format: uuid */
-            id: string;
-            node_count: number;
-            status: string;
-            /** Format: int32 */
-            version: number;
-        };
     };
     responses: never;
     parameters: never;
@@ -4078,95 +2147,6 @@ export interface operations {
             };
         };
     };
-    analysis_run: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Analysis run ID */
-                rid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeAnalysisRunResponse"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    source_content: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Source file ID */
-                fid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Original source bytes */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    source_text: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Source file ID */
-                fid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeFileTextResponse"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
     detail: {
         parameters: {
             query?: never;
@@ -4274,12 +2254,26 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description PDF bytes */
+            /** @description Original bytes with the stored media type */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/pdf": string;
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": string;
+                    "application/vnd.ms-excel.sheet.macroEnabled.12": string;
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": string;
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation": string;
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
             404: {
                 headers: {
@@ -4335,12 +2329,26 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Revision content */
+            /** @description Original bytes with the stored media type */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/pdf": string;
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": string;
+                    "application/vnd.ms-excel.sheet.macroEnabled.12": string;
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": string;
+                    "application/vnd.openxmlformats-officedocument.presentationml.presentation": string;
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
             404: {
                 headers: {
@@ -4378,6 +2386,14 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4456,108 +2472,6 @@ export interface operations {
             };
         };
     };
-    impact: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Impact assessment ID */
-                iid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ImpactAssessmentResponse"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    narrate_impact: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Impact assessment ID */
-                iid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["NarrateImpactResponse"];
-                };
-            };
-        };
-    };
-    impact_markdown: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Impact assessment ID */
-                iid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Impact report as Markdown */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    impact_pdf: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Impact assessment ID */
-                iid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Impact report as PDF */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
     job: {
         parameters: {
             query?: never;
@@ -4603,12 +2517,14 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Server-sent events */
+            /** @description SSE: queued, progress, done or error; resume with Last-Event-ID */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "text/event-stream": string;
+                };
             };
             404: {
                 headers: {
@@ -4658,256 +2574,6 @@ export interface operations {
             };
         };
     };
-    list_agent_runs: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AgentRunListResponse"];
-                };
-            };
-        };
-    };
-    agent_run: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Agent run ID */
-                rid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AgentRunView"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    cancel_agent_run: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Agent run ID */
-                rid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AgentRunView"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    list_agents: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AgentListResponse"];
-                };
-            };
-        };
-    };
-    register_agent: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RegisterAgentRequest"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AgentView"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    create_agent_run: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Agent code */
-                code: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateAgentRunRequest"];
-            };
-        };
-        responses: {
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AgentRunAcceptedResponse"];
-                };
-            };
-        };
-    };
-    ai_overview: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["AiOverviewResponse"];
-                };
-            };
-        };
-    };
-    list_approvals: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApprovalListResponse"];
-                };
-            };
-        };
-    };
-    decide_approval: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Approval ID */
-                aid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DecideApprovalRequest"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApprovalView"];
-                };
-            };
-        };
-    };
     audit_logs: {
         parameters: {
             query?: {
@@ -4937,526 +2603,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    list_inquiries: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InquiryListResponse"];
-                };
-            };
-        };
-    };
-    create_inquiry: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateInquiryRequest"];
-            };
-        };
-        responses: {
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InquiryAcceptedResponse"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    inquiry: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Inquiry ID */
-                iid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InquiryResponse"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    inquiry_events: {
-        parameters: {
-            query?: never;
-            header?: {
-                /** @description Resume after this SSE event ID */
-                "Last-Event-ID"?: string | null;
-            };
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Inquiry ID */
-                iid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description text/event-stream */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    narrate_inquiry: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Inquiry ID */
-                iid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["NarrateInquiryResponse"];
-                };
-            };
-        };
-    };
-    inquiry_markdown: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Inquiry ID */
-                iid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Inquiry report as Markdown */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-        };
-    };
-    inquiry_pdf: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Inquiry ID */
-                iid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Inquiry report as PDF */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    derive_inquiry_plan: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Inquiry ID */
-                iid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DeriveInquiryPlanRequest"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["DeriveTestPlanResponse"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    list_analysis_runs: {
-        parameters: {
-            query?: {
-                /** @description Page size */
-                limit?: number;
-            };
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeAnalysisRunListResponse"];
-                };
-            };
-        };
-    };
-    create_analysis_run: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateCodeAnalysisRequest"];
-            };
-        };
-        responses: {
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeAnalysisAcceptedResponse"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    list_facts: {
-        parameters: {
-            query?: {
-                /** @description Code revision ID */
-                revision_id?: string;
-                /** @description Subject or object fragment */
-                subject?: string;
-                /** @description Ontology relation */
-                relation?: string;
-                /** @description Page size */
-                limit?: number;
-            };
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeFactListResponse"];
-                };
-            };
-        };
-    };
-    list_repositories: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeRepositoryListResponse"];
-                };
-            };
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    create_repository: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateCodeRepositoryRequest"];
-            };
-        };
-        responses: {
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeRepositorySummary"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    list_revisions: {
-        parameters: {
-            query?: {
-                /** @description Repository ID */
-                repository_id?: string;
-                /** @description Page size */
-                limit?: number;
-            };
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeRevisionListResponse"];
-                };
-            };
-        };
-    };
-    list_source_files: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Code revision ID */
-                rid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeSourceFileListResponse"];
-                };
-            };
-        };
-    };
-    sync_revision: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SyncCodeRevisionRequest"];
-            };
-        };
-        responses: {
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["SyncCodeRevisionResponse"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    list_symbols: {
-        parameters: {
-            query?: {
-                /** @description Code revision ID */
-                revision_id?: string;
-                /** @description FQN fragment */
-                fqn?: string;
-                /** @description Page size */
-                limit?: number;
-            };
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CodeSymbolListResponse"];
                 };
             };
         };
@@ -6316,73 +3462,6 @@ export interface operations {
             };
         };
     };
-    list_impacts: {
-        parameters: {
-            query?: {
-                /** @description Page size */
-                limit?: number;
-            };
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ImpactAssessmentListResponse"];
-                };
-            };
-        };
-    };
-    create_impact: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateImpactAssessmentRequest"];
-            };
-        };
-        responses: {
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ImpactAssessmentAcceptedResponse"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
     list_index_builds: {
         parameters: {
             query?: never;
@@ -6567,100 +3646,6 @@ export interface operations {
             };
         };
     };
-    list_mcp_servers: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpServerListResponse"];
-                };
-            };
-        };
-    };
-    register_mcp_server: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RegisterMcpServerRequest"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpServerView"];
-                };
-            };
-        };
-    };
-    discover_mcp_server: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description MCP server name */
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpServerView"];
-                };
-            };
-        };
-    };
-    mcp_tools: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["McpToolsResponse"];
-                };
-            };
-        };
-    };
     project_me: {
         parameters: {
             query?: never;
@@ -6744,6 +3729,14 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
             403: {
                 headers: {
@@ -6837,528 +3830,6 @@ export interface operations {
             };
         };
     };
-    expire_artifacts: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ExpireArtifactsRequest"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ArtifactCleanupResponse"];
-                };
-            };
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    approve_case: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Test case ID */
-                cid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApproveTestCaseResponse"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    recompute_coverage: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RecomputeCoverageRequest"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CoverageView"];
-                };
-            };
-        };
-    };
-    create_defect: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateDefectRequest"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["DefectCandidateView"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    overview: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["TestOverviewResponse"];
-                };
-            };
-        };
-    };
-    derive_plan: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DeriveTestPlanRequest"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["DeriveTestPlanResponse"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    extract_rules: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ExtractRulesRequest"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ExtractRulesResponse"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    create_run: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateTestRunRequest"];
-            };
-        };
-        responses: {
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CreateTestRunResponse"];
-                };
-            };
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    cleanup_run_artifacts: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Test run ID */
-                rid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ArtifactCleanupResponse"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    import_executions: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Test run ID */
-                rid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ImportExecutionsRequest"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ImportExecutionsResponse"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    list_workflow_runs: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowRunListResponse"];
-                };
-            };
-        };
-    };
-    workflow_run: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Workflow run ID */
-                rid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowRunView"];
-                };
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    list_workflows: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowListResponse"];
-                };
-            };
-        };
-    };
-    create_workflow: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateWorkflowRequest"];
-            };
-        };
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowView"];
-                };
-            };
-        };
-    };
-    workflow_detail: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Workflow definition ID */
-                wid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowDetailResponse"];
-                };
-            };
-        };
-    };
-    export_workflow: {
-        parameters: {
-            query?: {
-                /** @description json | yaml（既定 json） */
-                format?: string;
-            };
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Workflow ID */
-                wid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Workflow definition file */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["Problem"];
-                };
-            };
-        };
-    };
-    create_workflow_run: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Project ID */
-                pid: string;
-                /** @description Workflow definition ID */
-                wid: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["CreateWorkflowRunRequest"];
-            };
-        };
-        responses: {
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["WorkflowRunAcceptedResponse"];
-                };
-            };
-        };
-    };
     receive: {
         parameters: {
             query?: never;
@@ -7371,7 +3842,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/octet-stream": number[];
+                "application/octet-stream": string;
             };
         };
         responses: {
@@ -7396,6 +3867,21 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["Problem"];
                 };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+            /** @description Upload too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

@@ -36,6 +36,8 @@ try {
   await page.waitForTimeout(1500);
   if ((await page.locator("tbody tr").count()) === 0) {
     await page.setInputFiles('input[type="file"]', fixture);
+    await page.selectOption("#import-doc-type", "DETAILED_DESIGN");
+    await page.locator('[role="dialog"] button[type="submit"]').click();
     await page.locator("tbody tr", { hasText: "walking_skeleton_100p" }).getByText("完了").waitFor({
       timeout: 120_000,
     });
@@ -54,7 +56,7 @@ try {
   await page.fill('input[placeholder*="住所"]', "住所チェックの桁数と文字種");
   searchRequests.length = 0;
   await page.getByRole("button", { name: "検索" }).click();
-  await page.getByText("住所チェックの桁数と文字種").first().waitFor({ timeout: 30_000 });
+  await page.getByText(/住所チェックの桁数と[文⽂]字種/).first().waitFor({ timeout: 30_000 });
   await page.waitForTimeout(300);
   const searchRequestCount = searchRequests.length;
   assert.equal(searchRequestCount, 1, `search requests must be 1, got ${searchRequestCount}`);
@@ -98,7 +100,7 @@ try {
 
   await page.setViewportSize({ width: 607, height: 900 });
   await page.reload({ waitUntil: "networkidle" });
-  await page.getByText("住所チェックの桁数と文字種").first().waitFor({ timeout: 30_000 });
+  await page.getByText(/住所チェックの桁数と[文⽂]字種/).first().waitFor({ timeout: 30_000 });
   await page.evaluate(() => window.scrollTo(0, 240));
   const scrollBefore = await page.evaluate(() => window.scrollY);
   await page.locator("article.result-card").first().getByRole("button", { name: "根拠を表示" }).click();
@@ -112,7 +114,7 @@ try {
   const scrollAfter = await page.evaluate(() => window.scrollY);
   assert.ok(Math.abs(scrollAfter - scrollBefore) <= 2, `scroll should be preserved (${scrollBefore} -> ${scrollAfter})`);
 
-  await page.getByRole("link", { name: "設計書" }).click();
+  await page.getByRole("link", { name: "文書" }).click();
   await page.waitForURL(/\/documents$/);
   await page.locator("tbody tr .row-title").first().click();
   await page.waitForURL(/\/documents\/[0-9a-f-]+/);

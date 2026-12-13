@@ -45,7 +45,10 @@ try {
   await page.waitForURL(/\/ontology$/);
   await page.locator("table.data").first().waitFor({ timeout: 30_000 });
   const typeRows = await page.locator("table.data").first().locator("tbody tr").count();
-  assert.ok(typeRows >= 50, `entity types expected, got ${typeRows}`);
+  const typeNames = await page.locator("table.data").first().locator("tbody tr td:first-child").allTextContents();
+  for (const name of ["Document", "Sheet", "Section", "Region", "Table"]) {
+    assert.ok(typeNames.includes(name), `missing KB type ${name} in ${typeRows} rows`);
+  }
   const publishVersion = `v1-ui-${Date.now()}`;
   await page.fill('input[placeholder*="v1.1"]', publishVersion);
   await page.getByRole("button", { name: "公開" }).click();

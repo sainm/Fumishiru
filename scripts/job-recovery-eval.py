@@ -10,7 +10,7 @@ DB に直接 job 行を作り、worker の回収と再実行を観察する。
   1. 心拍が途切れ、試行回数が残っている job → QUEUED に戻り、**再実行される**
   2. 心拍が途切れ、試行回数を使い切った job → FAILED（無限に再キューしない）
   3. 心拍が新しい RUNNING の job → **触らない**（生きている job を奪わない）
-  4. 24 時間を過ぎた PENDING の承認 → `EXPIRED`（新しい PENDING は残る）
+  4. 対象外の旧ジョブは再取得も再キューもしない
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import time
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-DB = os.environ.get("PGDATABASE", "systivra")
+DB = os.environ["PGDATABASE"]  # 明示した検証専用 DB のみで実施する
 PROJECT_ID = "22222222-2222-4222-8222-222222222222"
 REPORT: dict = {}
 
@@ -75,10 +75,10 @@ def wait_status(job_id: str, wanted: set[str], seconds: float) -> tuple[str, int
 
 def main() -> int:
     # 1. 心拍断 + 試行残り → 再実行される
-    recoverable = insert_job("NOOP_RECOVERY", attempt=1, max_attempts=3, stale_seconds=600)
+    recoverable = insert_job("DOCUMENT_PARSE", attempt=1, max_attempts=3, stale_seconds=600)
     status, attempt, code = wait_status(recoverable, {"FAILED", "SUCCEEDED"}, 30)
     assert status == "FAILED", (status, attempt, code)
-    # kind が未対応なので処理自体は失敗する。大事なのは**再クレームされた**ことで、
+    # テスト用の空入力なので処理自体は失敗する。大事なのは**再クレームされた**ことで、
     # それは attempt が 1 → 2 に増えたことで分かる（回収されなければ 1 のまま）。
     assert attempt == 2, (status, attempt, code)
     REPORT["recoverable"] = {"status": status, "attempt": attempt}
@@ -92,7 +92,7 @@ def main() -> int:
     REPORT["recoverable"]["events"] = recover_events.splitlines()
 
     # 2. 心拍断 + 試行を使い切り → FAILED で止まる（再クレームしない）
-    poison = insert_job("NOOP_POISON", attempt=3, max_attempts=3, stale_seconds=600)
+    poison = insert_job("DOCUMENT_PARSE", attempt=3, max_attempts=3, stale_seconds=600)
     status, attempt, code = wait_status(poison, {"FAILED"}, 30)
     assert status == "FAILED", (status, attempt, code)
     assert attempt == 3, (status, attempt, code)
@@ -113,60 +113,34 @@ def main() -> int:
     }
 
     # 3. 心拍が新しい RUNNING → 奪わない
-    alive = insert_job("NOOP_ALIVE", attempt=1, max_attempts=3, stale_seconds=0)
+    alive = insert_job("DOCUMENT_PARSE", attempt=1, max_attempts=3, stale_seconds=0)
     time.sleep(4)
     status, attempt, code = job_row(alive)
     assert status == "RUNNING", (status, attempt, code)
     assert attempt == 1, (status, attempt, code)
     REPORT["alive"] = {"status": status, "attempt": attempt}
 
-    # 4. 承認待ちは期限切れになる（EXPIRED は enum に在るだけで誰も使って
-    #    いなかった。古い依頼を後から承認できてしまう状態を直したか）。
-    old_approval = str(uuid.uuid4())
-    fresh_approval = str(uuid.uuid4())
-    for approval_id, age in ((old_approval, "25 hours"), (fresh_approval, "1 minute")):
-        psql(
-            "INSERT INTO ai.approval_request "
-            "(id, project_id, action, payload_digest, payload, status, "
-            " requested_by, created_at) VALUES "
-            f"('{approval_id}', '{PROJECT_ID}', 'expiry-probe', "
-            "sha256('{}'::text::bytea), '{}'::jsonb, 'PENDING', 'probe', "
-            f"now() - interval '{age}');"
-        )
-
-    def approval_status(approval_id: str) -> str:
-        return psql(
-            "SELECT status FROM ai.approval_request "
-            f"WHERE id = '{approval_id}';"
-        )
-
-    expired = ""
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        expired = approval_status(old_approval)
-        if expired == "EXPIRED":
-            break
-        time.sleep(0.3)
-    assert expired == "EXPIRED", expired
-    assert approval_status(fresh_approval) == "PENDING"
-    REPORT["approval_expiry"] = {
-        "old": expired,
-        "fresh": approval_status(fresh_approval),
-    }
-
-    # 片付け（検証用の行を残さない）
+    # 4. 対象外の旧ジョブはキュー内に残しても取り出さず、心拍断でも書き換えない。
+    legacy_running = insert_job("RETIRED", attempt=1, max_attempts=3, stale_seconds=600)
+    legacy_queued = str(uuid.uuid4())
     psql(
-        "DELETE FROM core.job_event WHERE job_id IN "
-        f"('{recoverable}','{poison}','{alive}');"
+        "INSERT INTO core.job (id, project_id, kind, status, priority, idempotency_key, input) "
+        f"VALUES ('{legacy_queued}', '{PROJECT_ID}', 'RETIRED', 'QUEUED', 100, "
+        f"'recovery-{legacy_queued}', '{{}}'::jsonb);"
     )
-    psql(
-        "DELETE FROM core.job WHERE id IN "
-        f"('{recoverable}','{poison}','{alive}');"
-    )
-    psql(
-        "DELETE FROM ai.approval_request WHERE id IN "
-        f"('{old_approval}','{fresh_approval}');"
-    )
+    # 同時に実行対象も投入し、worker が実際に回収と claim を行ったことを確認。
+    sentinel = insert_job("DOCUMENT_PARSE", attempt=1, max_attempts=3, stale_seconds=600)
+    assert wait_status(sentinel, {"FAILED"}, 30)[:2] == ("FAILED", 2)
+    assert job_row(legacy_running)[:2] == ("RUNNING", 1)
+    assert job_row(legacy_queued)[:2] == ("QUEUED", 0)
+    REPORT["out_of_scope"] = {"stale_unchanged": True, "queued_unchanged": True}
+
+    # この実行が作成した検証用の行だけを片付ける。
+    ids = ",".join(f"'{value}'" for value in (
+        recoverable, poison, alive, legacy_running, legacy_queued, sentinel
+    ))
+    psql(f"DELETE FROM core.job_event WHERE job_id IN ({ids});"
+         f"DELETE FROM core.job WHERE id IN ({ids});")
 
     out = ROOT / "data" / "phase8" / "job-recovery.json"
     out.parent.mkdir(parents=True, exist_ok=True)

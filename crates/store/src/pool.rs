@@ -53,12 +53,25 @@ impl Store {
         Ok(Self { pool })
     }
 
-    /// 疎通確認。`/readyz` からのみ呼ぶ。
-    pub async fn ping(&self) -> Result<(), StoreError> {
-        sqlx::query_scalar::<_, i32>("SELECT 1")
+    /// 実際の接続ロールと現行 KB スキーマの両方を要求する。
+    async fn check_runtime(&self, expected: &str) -> Result<(), StoreError> {
+        let (role, ready): (String, bool) = sqlx::query_as(include_str!("readiness.sql"))
             .fetch_one(&self.pool)
             .await?;
+        if role != expected || !ready {
+            return Err(StoreError::Pool(format!(
+                "PG16 / KB schema / permissions not ready for {expected}"
+            )));
+        }
         Ok(())
+    }
+
+    pub async fn ping(&self) -> Result<(), StoreError> {
+        self.check_runtime("systivra_app").await
+    }
+
+    pub async fn check_scheduler(&self) -> Result<(), StoreError> {
+        self.check_runtime("systivra_scheduler").await
     }
 
     /// マイグレーションを適用する。起動時ではなく `fumishiru-migrate` から呼ぶ。
@@ -74,6 +87,18 @@ impl Store {
     /// `project_id` を渡してはならない**（`detail/04` §4.2）。
     pub async fn begin_scoped(&self, project: ProjectId) -> Result<Tx<'_>, StoreError> {
         let mut tx = self.pool.begin().await?;
+        self.scope_worker_transaction(&mut tx, project).await?;
+        Ok(tx)
+    }
+
+    /// Use a single publication snapshot across retrieval stages, including
+    /// model selection, lexical hits, vector hits, evidence and graph. The
+    /// transaction also records the retrieval trace; it is not READ ONLY.
+    pub async fn begin_retrieval_snapshot(&self, project: ProjectId) -> Result<Tx<'_>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *tx)
+            .await?;
         self.scope_worker_transaction(&mut tx, project).await?;
         Ok(tx)
     }

@@ -1,7 +1,6 @@
 # 詳細設計 04：API 契約（実装直結）
 
-対象：Phase 1〜2 で Rust バックエンドとフロントが並行で動くための、決定的な契約。
-`06-API.md` の一覧を補足するもので、**この文書がリクエスト/レスポンスの正**とする。
+現行の業務契約は [OpenAPI](../../../../contracts/api/openapi.json) が正本。本書は挙動の補足と旧フェーズの設計例である。運用専用 API の境界は [API 一覧](../06-API.md) を参照する。
 
 ---
 
@@ -16,7 +15,7 @@
 | 時刻 | ISO 8601 UTC。`2026-11-05T12:00:00Z` |
 | ID | 全て UUID v4 / v5。人間可読コード（`TC-2026-0118`）は別列 |
 | ページング | **カーソルのみ**。`?limit=50&cursor=<opaque>`。最大 100 |
-| 冪等 | 書き込みは `Idempotency-Key`。重複送信は同じ `job_id` / 同一結果 |
+| 冪等 | 解析開始は `Idempotency-Key`、一括取込は固定した入力と設定で判定 |
 | 進捗 | 長い処理は `202 + {job_id}`。完了は SSE かポーリング |
 | 追跡 | 全レスポンスに `X-Trace-Id` |
 | 速度 | 一覧は `include` で列を絞る。既定はサマリのみ |
@@ -117,7 +116,7 @@ Idempotency-Key: upload:user_edit.xlsx:18422
 ```json
 201
 {
-  "upload_url": "https://minio/.../presigned",
+  "upload_url": "/api/v1/uploads/{token}",
   "object_key": "raw/8f2c.../9a1b.../user_edit.xlsx",
   "expires_at": "2026-11-05T20:30:00Z",
   "max_size_bytes": 104857600
@@ -136,7 +135,7 @@ PUT /api/v1/uploads/{token}
 Content-Type: application/octet-stream
 ```
 
-- `token` は 1.1 の署名情報。改竄・期限切れは 401、空・未対応形式・サイズ超過は 400。
+- `token` は 1.1 の署名情報。改竄・期限切れは 401、空・未対応形式は 400、本文上限超過は 413、確定済みの別内容との競合は 409。
 - 対応署名は PDF の `%PDF-` と OOXML の ZIP（`PK\x03\x04` / `PK\x05\x06`）。
 - 成功は 204。DB には document を書かない。
 - 本番は S3 presigned URL に置き換えるが、`upload_url` / `object_key` の契約は変えない。
@@ -182,36 +181,15 @@ POST /api/v1/projects/{pid}/documents
 
 **errors**：`CONFLICT_ALREADY_IMPORTED`（同一 `content_hash`）、`VALIDATION_SCHEMA`（`doc_type`）。
 
-### 1.3 一括取込（Phase 2 実装済み）
+### 1.3 一括取込
 
-`manifest_url` は `FUMISHIRU_DATA_DIR` 配下のパス（`file://` 可）。マニフェストは JSONL で、`path` はマニフェストからの相対パス。部分成功・失敗一覧・チェックポイント再開に対応する。Phase 2 のマニフェストはローカル FS のみ（S3 は未対応）。
-
-```http
-POST /api/v1/projects/{pid}/documents:bulk-import
-```
+`POST /api/v1/projects/{pid}/documents:bulk-import`。プロジェクト固有の相対パスを指定する。外部 URL や `file://` は不可。
 
 ```json
-{
-  "manifest_url": "s3://sep-manifests/2026-11-05.jsonl",
-  "mode": "FULL",
-  "on_duplicate": "SKIP"
-}
+{"manifest_url":"imports/11111111-1111-4111-8111-111111111111/manual/manifest.jsonl","mode":"INCREMENTAL","on_duplicate":"SKIP"}
 ```
 
-```json
-202
-{
-  "job_id": "j1...",
-  "status": "QUEUED",
-  "estimated_files": 60000,
-  "links": {"events": "/api/v1/jobs/j1.../events"}
-}
-```
-
-`mode`:
-- `FULL`：全ファイル
-- `INCREMENTAL`：`source_revision` が変わったものだけ
-- `REINDEX`：解析済みを再チャンク（無視される対象は `skipped_*` に計上）
+202 で `job_id`、`status`、`estimated_files`、`links.events` を返す。明細、再送・再起票、親と子の判定は [一括取込の運用手順](../../../operations/bulk-import-ja.md) を参照する。
 
 ### 1.4 文書一覧
 
@@ -276,6 +254,7 @@ GET /api/v1/documents/{did}/tree?revision_id=r9c3...&parent=ROOT&limit=100
 
 ```http
 GET /api/v1/documents/{did}/content
+GET /api/v1/documents/{did}/revisions/{rid}/content
 ```
 
 原本のバイト列を保存時の MIME で返す。認可は `document:read`。
@@ -297,7 +276,7 @@ POST /api/v1/documents/{did}/revisions/{rid}:parse
 }
 ```
 
-重複送信は `Idempotency-Key` を使えば同じ `job_id` を返す。
+同一プロジェクト・文書・版・解析世代・内容への `Idempotency-Key` 再送は同じ `job_id`。別対象に再利用すると 409（`CONFLICT_IDEMPOTENCY_KEY`）。省略時は版と世代から生成する。
 
 ---
 
@@ -447,7 +426,8 @@ GET /api/v1/projects/{pid}/index-builds
   "items": [
     {
       "id": "b1...", "model_id": "m1...", "model_name": "local-hash-1024-v2",
-      "revision": "2", "status": "READY", "chunk_count": 109,
+      "revision": "2", "status": "READY", "chunk_count": 109, "target_chunks": 109,
+      "job_id": "j1...", "job_status": "SUCCEEDED", "error_message": null,
       "started_at": "2026-11-06T15:35:58Z", "finished_at": "2026-11-06T15:36:00Z",
       "is_active": false
     }
@@ -489,15 +469,15 @@ GET /api/v1/jobs/{jid}
   "kind": "BULK_IMPORT",
   "status": "RUNNING",
   "progress": {
-    "phase": "PARSE",
-    "files_done": 1280,
+    "phase": "BULK",
+    "files_done": 1280, "files_failed": 3, "skipped_duplicate": 11,
     "files_total": 60000,
-    "cells_done": 36864000,
-    "cells_total": 1728000000,
-    "chunks_done": 256000
+    "cells_done": 0,
+    "cells_total": 0,
+    "chunks_done": 0
   },
   "started_at": "2026-11-05T12:00:00Z",
-  "eta_seconds": 36000,
+  "eta_seconds": null,
   "errors": [],
   "links": {"events": "/api/v1/jobs/j1.../events"}
 }
@@ -516,20 +496,16 @@ Last-Event-ID: 42
 ```text
 id: 43
 event: progress
-data: {"phase":"PARSE","files_done":1281,"chunks_done":256200}
+data: {"phase":"BULK","files_done":1281,"files_total":60000,"files_failed":3,"skipped_duplicate":11}
 
 id: 44
-event: partial
-data: {"failed":[{"path":"/design/01/a.xlsx","code":"E-XLSX-003"}]}
-
-id: 45
 event: done
-data: {"status":"SUCCEEDED_WITH_ERRORS","files_failed":3,"eta_seconds":0}
+data: {"status":"SUCCEEDED","progress":{"phase":"DONE","files_done":1,"files_total":1},"errors":[]}
 ```
 
-- `id` は単調増加。再接続時は `Last-Event-ID` から再送する。
-- ハートビート：20 秒ごとに空行 `: ping`。プロキシの切断を防ぐ。
-- `done` / `error` で終了。以降は接続を閉じる。
+- 上記はイベントごとの形式例。`id` は単調増加。再接続時は `Last-Event-ID` **より後**を再送する。
+- 無通信時は 20 秒間隔のコメント。終端まで送った後は接続を閉じる。切断時はジョブ照会で終端状態を確認する。
+- 一括取込は判定行数と解析成功数を区別する。索引一覧では `chunk_count / target_chunks` と `job_status` を併記する。旧データで分母が不明な場合は完了を推測しない。
 
 ### 3.3 監査照会（Phase 1 追加）
 
@@ -563,272 +539,7 @@ GET /api/v1/projects/{pid}/audit-logs?limit=50
 
 ---
 
-## 4. Impact
+## 現行 API の正本
 
-### 4.1 実行
-
-```http
-POST /api/v1/projects/{pid}/impacts
-Idempotency-Key: impact:abc123..def456
-```
-
-```json
-{
-  "change_set": {"kind":"DIFF","base_revision":"abc123","head_revision":"def456"},
-  "options": {"max_depth":6,"include_tests":true,"include_docs":true,"hub_threshold":200}
-}
-```
-
-```json
-202
-{
-  "impact_id": "i3d7...",
-  "job_id": "j3...",
-  "status": "QUEUED",
-  "links": {
-    "self": "/api/v1/impacts/i3d7...",
-    "events": "/api/v1/jobs/j3.../events"
-  }
-}
-```
-
-### 4.2 結果サマリ
-
-```http
-GET /api/v1/impacts/{iid}
-```
-
-```json
-200
-{
-  "impact_id": "i3d7...",
-  "status": "SUCCEEDED",
-  "base_revision": "abc123",
-  "head_revision": "def456",
-  "stats": {
-    "total": 37,
-    "by_level": {"L1":4,"L2":18,"L3":9,"L4":4,"L5":2},
-    "resolved": 31, "inferred": 5, "unresolved": 1
-  },
-  "risk": {
-    "score": 0.62,
-    "level": "MEDIUM",
-    "factors": [
-      {"name":"impact_breadth","weight":0.20,"value":0.74},
-      {"name":"uncertainty_ratio","weight":0.10,"value":0.16}
-    ]
-  },
-  "truncated": {"hubs":1,"depth":false,"budget":false},
-  "engine_version": "impact-0.3.1",
-  "ontology_version": "v1.4"
-}
-```
-
-### 4.3 影響項目
-
-```http
-GET /api/v1/impacts/{iid}/items?level=L2&resolution=INFERRED&limit=50&cursor=...
-```
-
-```json
-200
-{
-  "items": [
-    {
-      "item_id": "ii01...",
-      "level": "L2",
-      "type": "CALLER",
-      "direction": "upstream",
-      "entity": {"id":"e009...","kind":"Class","name":"UserBatchService"},
-      "path": ["e001...","e005...","e009..."],
-      "path_edges": [
-        {"rel":"CALLS","resolution":"RESOLVED","evidence":"e011..."},
-        {"rel":"CALLS","resolution":"INFERRED","evidence":"e012..."}
-      ],
-      "confidence": 0.92,
-      "reason": "間接呼び出し：Batch が CommonValidator 経由で再利用",
-      "risk": "medium",
-      "related_tests": ["tc01...","tc18..."]
-    }
-  ],
-  "next_cursor": null,
-  "has_more": false
-}
-```
-
-`path` は短い順。`path_edges` は `path` の隣接関係と 1 対 1。
-
-### 4.4 変更影響の単独問合せ
-
-`POST /api/v1/projects/{pid}/change-inquiries` は、`POST /impacts` と同じ ImpactReport を **5 セクションに投影**して返す。`impact_id` を返すので、掘り下げは `/impacts/{iid}` と同一。
-
-| 項目 | 契約 |
-|---|---|
-| 入力 | `question`（原文、≤2,000 字）+ `input.kind`（`NATURAL_LANGUAGE` / `DIFF` / `ENTITY`）+ `mode`（`QUICK` / `FULL`） |
-| 応答 | `202 + {inquiry_id, impact_id, job_id, links}` |
-| 進捗 | `202` のジョブ SSE。`partial` の `section` は `summary → screens → documents → code → tests` の順 |
-| 取得 | `GET /change-inquiries/{qid}?section=…&cursor=&limit=20`。`documents` は必ずカーソル |
-| 冪等 | `Idempotency-Key` 内容ハッシュ。重複送信は同一 `inquiry_id` / `impact_id` |
-| 曖昧 | シード確度 < 0.7 は `NEEDS_CLARIFICATION`（200 で候補を返す）。実行しない |
-| 失敗 | シード 0 件は `NOT_FOUND_SEED`（404）。未索引・未解析は 200 + `degraded[]` |
-| 速度 | `summary` まで受入 8s / 目標 3s。全体は受入 120s / 目標 90s。`QUICK` は受入 15s |
-
-**セクションの必須フィールド**：`items[].why`（なぜ影響するか 1 文）と `quote` + `locator` + `evidence_id`。証拠のない項目は主表に入れず、`unverified` に分ける。
-
-2026-11-07 実装差分：
-
-- `input` に `base_revision_id` / `head_revision_id` / `paths` / `diff_unified` を持つ。
-  `diff_unified` は Git 標準 hunk の変更行を seed に使う。
-- `/events` は `text/event-stream`。event id は 1 始まり、`Last-Event-ID` で再開する。
-- `report.md`（Impact / Q-01）と `report.pdf` を返す。PDF は日本語フォントを
-  サブセット埋め込みし、帳票内容は API の report と同じ値から生成する。
-
-> 完全な契約・4 分類の投影規則・降格・受入 14 ケースは `detail/08-change-inquiry.md`。
-
----
-
-## 5. Test
-
-### 5.1 実行
-
-```http
-POST /api/v1/projects/{pid}/test-runs
-```
-
-```json
-{
-  "name": "影響分析 i3d7 の回帰",
-  "case_ids": ["tc18...","tc19..."],
-  "environment": {"id":"env-stg-01","base_url":"https://stg.example.internal"},
-  "runner": {"type":"playwright","browser":"chromium","headless":true},
-  "retry": {"max":1,"on":["TIMEOUT","NETWORK"]}
-}
-```
-
-> `case_ids` は **UUID**。`TC-2026-0118` のような `test.test_case.code` は UI 表示用で、API の参照には使わない（§0.2）。`case_count` は `case_ids` の件数と一致しなければならない。`environment.id` は jsonb 内の論理名で UUID ではない（§0.2 の例外）。
-
-```json
-202
-{
-  "test_run_id": "t5e6...",
-  "status": "QUEUED",
-  "case_count": 2,
-  "estimated_duration_sec": 40,
-  "links": {"events": "/api/v1/jobs/j4.../events"}
-}
-```
-
-### 5.2 実行結果
-
-```http
-GET /api/v1/test-executions/{eid}
-```
-
-```json
-200
-{
-  "execution_id": "x8e2...",
-  "test_case_id": "tc18...",
-  "status": "FAILED",
-  "failure_kind": "ASSERTION",
-  "duration_ms": 8420,
-  "step_results": [
-    {"index":1,"action":"goto","status":"PASSED"},
-    {"index":4,"action":"assert_text","status":"FAILED",
-     "expected":"住所は全角20文字以内で入力してください",
-     "actual":"住所を入力してください"}
-  ],
-  "artifacts": {
-    "screenshot": "s3://sep-artifacts/.../failure.png",
-    "trace": "s3://sep-artifacts/.../trace.zip",
-    "console_log": "s3://sep-artifacts/.../console.log"
-  }
-}
-```
-
----
-
-## 6. Agent / Provider
-
-### 6.1 Agent 実行
-
-```http
-POST /api/v1/agents/{aid}/runs
-```
-
-```json
-{
-  "input": {"impact_id":"i3d7..."},
-  "budgets": {"max_tool_calls":40,"max_wall_time_sec":300}
-}
-```
-
-```json
-202
-{
-  "run_id": "ar01...",
-  "status": "RUNNING",
-  "links": {"events": "/api/v1/jobs/j5.../events"}
-}
-```
-
-`done` イベントで `output` を返す。`output` は `output_schema` に適合する。不適合なら `SCHEMA_VIOLATION`。
-
-### 6.2 Provider 切替
-
-```http
-PATCH /api/v1/providers/{id}
-```
-
-```json
-{"enabled": false, "priority": 20}
-```
-
-```json
-200
-{
-  "provider": {"id":"p7c2...","impl_name":"native-rag","enabled":false,"priority":20},
-  "effective_after": "2026-11-05T12:00:05Z",
-  "in_flight_requests": 3
-}
-```
-
-`in_flight_requests` は切替時に処理中リクエストが残っていることを示す。即時切断はしない。
-
----
-
-## 7. 実装メモ（速度と安全）
-
-| 約定 | 理由 |
-|---|---|
-| 一覧は `include` で絞る | 60,000 件の詳細を一度に返さない |
-| カーソルは不透明 | 実装変更でクライアントを壊さない |
-| `Idempotency-Key` は内容ハッシュ + キー | 重複送信で 2 度解析しない |
-| SSE は `id` 付き | 途中切断から再開できる |
-| `quote` は常に検証 | AI の引用捏造を防ぐ（P2） |
-| 202 + job を標準に | 長い処理で HTTP 接続を握らせない |
-| `X-Trace-Id` は全レスポンス | 遅いときの第一歩（`detail/03` §7） |
-| `project_id` は**リクエスト本文・クエリで受けず** ctx から注入 | 越権防止（04.7）。パスの `{pid}` は「スコープ宣言」であり、セッションの許可範囲と一致しない場合は 404。一致して初めて ctx の `project_id` として採用する。本文に `project_id` があれば破棄し、乖離していれば `VALIDATION_SCHEMA` |
-
-### 7.1 未確定フィールド
-
-実装時に決めるが、契約として固定してよい：
-
-| 項目 | 候補 |
-|---|---|
-| カーソル符号化 | base64(JSON `{"t":<created_at>,"id":<uuid>}`) |
-| `latency_ms` の定義 | サーバー側処理時間（キュー待ちを除く） |
-| `degraded` の値 | Phase 2: `embedding_local_fallback` / `bbox_unavailable` / `graph_assist_off` / `rerank_local_heuristic`。pg_bigm 不在は全文検索の内部フォールバック（bigram）として扱い、応答には出さない |
-| 429 の `Retry-After` | 秒。上流 429 をそのまま転送しない |
-
----
-
-## 8. チェックリスト（実装前に確認）
-
-- [ ] 1.4 の `include` でレスポンスサイズを制御できる
-- [ ] 1.5 はノード単位で遅延読み込み。1 呼び出しで 1,000 ノード超を返さない
-- [ ] 2.1 は `latency_ms` を返し、P95 をログに残す
-- [ ] 3.2 は `Last-Event-ID` で再開できる
-- [ ] 4.1 / 5.1 は 202 で返し、完了はイベントで知らせる
-- [ ] 全エンドポイントで 404 と 403 を混同しない
-- [ ] `quote` の部分文字列検証が 2.3 で動く（Phase 1 は生成時、Phase 2 は外部入力）
+文書の版追加、版指定の原本、検索・関係、認証や管理を含め、入出力・エラーの最終契約は
+[生成 OpenAPI](../../../../contracts/api/openapi.json) とする。

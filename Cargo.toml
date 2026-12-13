@@ -8,10 +8,6 @@ members = [
   "crates/engine-rag",
   "crates/engine-retrieval",
   "crates/engine-graph",
-  "crates/engine-code",
-  "crates/engine-impact",
-  "crates/engine-test",
-  "crates/runtime",
   "crates/app",
   "crates/api",
   "crates/worker",
@@ -32,14 +28,9 @@ providers = { path = "crates/providers" }
 engine-rag = { path = "crates/engine-rag" }
 engine-retrieval = { path = "crates/engine-retrieval" }
 engine-graph = { path = "crates/engine-graph" }
-engine-code = { path = "crates/engine-code" }
-engine-impact = { path = "crates/engine-impact" }
-engine-test = { path = "crates/engine-test" }
-runtime = { path = "crates/runtime" }
 app = { path = "crates/app" }
 
 # ── 外部 ──
-async-trait = "0.1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -59,16 +50,9 @@ argon2 = "0.5"
 base64 = "0.22"
 hmac = "0.12"
 sha2 = "0.10"
-chardetng = "0.1"
-encoding_rs = "0.8"
-tree-sitter = "0.25"
-tree-sitter-java = "0.23"
-tree-sitter-html = "0.23"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 quick-xml = "0.37"
 neo4j = "0.2"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-printpdf = { version = "0.7.0", features = ["font_subsetting"] }
 jsonwebtoken = { version = "11", features = ["rust_crypto"] }
 lindera = { version = "6.2.0", default-features = false, features = ["embed-ipadic"] }
 lindera-analysis = { version = "6.2.0", default-features = false, features = ["embed-ipadic"] }

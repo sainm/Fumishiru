@@ -248,11 +248,7 @@ pub fn chunk_page(revision_id: Uuid, page: i32, text: &str, base_ordinal: i32) -
             page_end: page,
             ordinal,
             text: slice.to_string(),
-            tokenized: tokens[start..end]
-                .iter()
-                .map(|t| t.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" "),
+            tokenized: tokenized_text(slice),
             token_count: (end - start) as i32,
             char_range: [byte_start, byte_end],
         });
@@ -546,6 +542,16 @@ mod tests {
         let texts: Vec<&str> = tokens.iter().map(|t| t.text.as_str()).collect();
         assert_eq!(texts, vec!["第", "37", "章"]);
         assert_eq!(tokens[0].start, 0);
+    }
+
+    #[test]
+    fn evidence_preserves_compatibility_characters_while_index_normalizes() {
+        let text = "住所① ＡＢＣ";
+        let chunks = chunk_page(Uuid::nil(), 1, text, 0);
+        assert_eq!(chunks[0].text, text);
+        assert_eq!(chunks[0].tokenized, tokenized_text(text));
+        assert!(chunks[0].tokenized.contains("abc"));
+        assert_ne!(quote_hash(text), quote_hash(&normalize_nfkc(text)));
     }
 
     #[test]

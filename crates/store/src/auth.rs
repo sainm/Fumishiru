@@ -56,6 +56,7 @@ pub struct UserRow {
 /// PAT（不透明トークン）。生の値は保存しない。`sha256` の結果だけを持つ。
 #[derive(Debug, Clone)]
 pub struct TokenRow {
+    pub id: Uuid,
     pub user_id: UserId,
     pub scopes: Vec<String>,
     pub expires_at: Option<DateTime<Utc>>,
@@ -74,7 +75,10 @@ pub struct MembershipRow {
 impl TokenRow {
     /// 有効期限切れ・失効済みでないか。
     pub fn is_live(&self, now: DateTime<Utc>) -> bool {
-        self.revoked_at.is_none() && self.expires_at.map(|e| e > now).unwrap_or(true)
+        // 限定 scope は未実装。アカウントの全権限に読み替えない。
+        self.scopes.is_empty()
+            && self.revoked_at.is_none()
+            && self.expires_at.is_none_or(|e| e > now)
     }
 }
 
@@ -133,6 +137,11 @@ impl Store {
         tx: &mut Tx<'_>,
         session: &NewSession<'_>,
     ) -> Result<(), StoreError> {
+        // アカウント停止と発行の順序を確定する。
+        sqlx::query("SELECT id FROM core.app_user WHERE id = $1 AND is_active FOR SHARE")
+            .bind(session.user.0)
+            .fetch_one(&mut **tx)
+            .await?;
         sqlx::query(
             "INSERT INTO core.session
                (id, user_id, expires_at, ip_hash, user_agent, provider, subject, idp_sid)
@@ -161,9 +170,10 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let live: bool = sqlx::query_scalar(
             "SELECT EXISTS(
-               SELECT 1 FROM core.session
-                WHERE id = $1 AND user_id = $2
-                  AND revoked_at IS NULL AND expires_at > now()
+               SELECT 1 FROM core.session s
+                JOIN core.app_user u ON u.id = s.user_id
+                WHERE s.id = $1 AND s.user_id = $2 AND u.is_active
+                  AND s.revoked_at IS NULL AND s.expires_at > now()
                   AND ($3::bigint IS NULL
                        OR last_seen_at > now() - ($3 * interval '1 second'))
              )",
@@ -407,7 +417,7 @@ impl Store {
         token_hash: &[u8],
     ) -> Result<Option<TokenRow>, StoreError> {
         let row = sqlx::query(
-            "SELECT user_id, scopes, expires_at, revoked_at
+            "SELECT id, user_id, scopes, expires_at, revoked_at
                FROM core.api_token
               WHERE token_hash = $1",
         )
@@ -416,11 +426,48 @@ impl Store {
         .await?;
 
         Ok(row.map(|r| TokenRow {
+            id: r.get("id"),
             user_id: UserId(r.get("user_id")),
             scopes: r.get("scopes"),
             expires_at: r.get("expires_at"),
             revoked_at: r.get("revoked_at"),
         }))
+    }
+
+    /// SSE には生トークンを保持せず、認証済みの ID の現況だけを確認する。
+    pub async fn token_is_live(
+        &self,
+        tx: &mut Tx<'_>,
+        id: Uuid,
+        user: UserId,
+    ) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM core.api_token t
+              JOIN core.app_user u ON u.id = t.user_id
+              WHERE t.id = $1 AND t.user_id = $2 AND u.is_active
+                AND cardinality(t.scopes) = 0 AND t.revoked_at IS NULL
+                AND (t.expires_at IS NULL OR t.expires_at > now()))",
+        )
+        .bind(id)
+        .bind(user.0)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
+    pub async fn revoke_credentials(
+        &self,
+        tx: &mut Tx<'_>,
+        user: UserId,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE core.session SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(user.0)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query("UPDATE core.api_token SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL")
+            .bind(user.0).execute(&mut **tx).await?;
+        Ok(())
     }
 
     /// ユーザーの全所属。ログイン直後の画面がこれで決まる。
@@ -482,5 +529,28 @@ impl Store {
             let s: String = r.get("role");
             Role::parse(&s)
         }))
+    }
+}
+
+#[cfg(test)]
+mod credential_policy_tests {
+    use super::*;
+
+    #[test]
+    fn active_legacy_token_has_account_access_only_without_scope_claims() {
+        let mut token = TokenRow {
+            id: Uuid::new_v4(),
+            user_id: UserId::new(),
+            scopes: Vec::new(),
+            expires_at: None,
+            revoked_at: None,
+        };
+        let now = Utc::now();
+        assert!(token.is_live(now));
+        token.scopes.push("read".into());
+        assert!(!token.is_live(now));
+        token.scopes.clear();
+        token.revoked_at = Some(now);
+        assert!(!token.is_live(now));
     }
 }

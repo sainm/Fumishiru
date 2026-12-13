@@ -29,9 +29,9 @@ impl App {
         let mut tx = self.store().begin_scoped(project).await?;
         let model = self
             .store()
-            .embedding_model_by_name(&mut tx, &req.model)
+            .resolve_embedding_model(&mut tx, &req.model, req.model_id)
             .await?
-            .ok_or_else(|| AppError::Validation("embedding model がありません".into()))?;
+            .ok_or_else(|| AppError::Validation("有効な埋め込みモデルを一意に特定できません。モデル名と model_id を確認してください".into()))?;
         let build_id = self
             .store()
             .create_index_build(&mut tx, project.0, model.0)
@@ -108,6 +108,32 @@ impl App {
         })
     }
 
+    /// Bridge the interval between READY and activation. Callers hold
+    /// lock_index_publication; a concurrent parse must use the new model after commit.
+    pub(crate) async fn fill_missing_embeddings(
+        &self,
+        tx: &mut store::Tx<'_>,
+        project: ProjectId,
+        model: Uuid,
+        revision: &str,
+    ) -> Result<(), AppError> {
+        loop {
+            let batch = self
+                .store()
+                .chunks_pending_embedding(tx, project.0, model, 200)
+                .await?;
+            if batch.is_empty() {
+                return Ok(());
+            }
+            for (chunk_id, text) in batch {
+                let vector = engine_rag::embed_for_revision(&text, revision);
+                self.store()
+                    .upsert_embedding(tx, chunk_id, project.0, model, &vector)
+                    .await?;
+            }
+        }
+    }
+
     pub async fn activate_index_build(
         &self,
         auth: &Authenticated,
@@ -123,6 +149,9 @@ impl App {
             return Err(AppError::Forbidden("provider:manage がありません".into()));
         }
         let mut tx = self.store().begin_scoped(project).await?;
+        self.store()
+            .lock_index_publication(&mut tx, project.0)
+            .await?;
         let build = self
             .store()
             .index_build(&mut tx, build_id)
@@ -133,6 +162,8 @@ impl App {
                 "READY の索引だけを有効化できます".into(),
             ));
         }
+        self.fill_missing_embeddings(&mut tx, project, build.model_id, &build.revision)
+            .await?;
         let activated = self
             .store()
             .activate_index_build(&mut tx, project.0, build_id)
@@ -166,41 +197,52 @@ impl App {
         Ok(summary(row))
     }
 
-    pub async fn fail_index_build(
+    pub(crate) async fn fail_index_build_in(
         &self,
-        project: ProjectId,
+        tx: &mut store::Tx<'_>,
         build_id: Uuid,
         message: &str,
     ) -> Result<(), AppError> {
-        let mut tx = self.store().begin_scoped(project).await?;
-        let count = self
-            .store()
-            .index_build(&mut tx, build_id)
-            .await?
-            .map(|row| row.chunk_count)
-            .unwrap_or(0);
-        self.store()
-            .update_index_build(
-                &mut tx,
-                build_id,
-                "FAILED",
-                count,
-                Some(&json!({"message": message})),
-            )
-            .await?;
-        store::commit(tx).await?;
+        if let Some(row) = self.store().index_build(tx, build_id).await? {
+            if row.status == "BUILDING" {
+                self.store()
+                    .update_index_build(
+                        tx,
+                        build_id,
+                        "FAILED",
+                        row.chunk_count,
+                        Some(&json!({"message": message})),
+                    )
+                    .await?;
+            }
+        }
         Ok(())
     }
 
     pub async fn build_index_batch(
         &self,
         project: ProjectId,
+        claim: crate::job::JobClaim,
         build_id: Uuid,
         model_id: Uuid,
         revision: &str,
         limit: i64,
     ) -> Result<(usize, i64), AppError> {
         let mut tx = self.store().begin_scoped(project).await?;
+        let build = self
+            .store()
+            .index_build(&mut tx, build_id)
+            .await?
+            .ok_or(AppError::NotFound(contracts::ErrorCode::NotFound))?;
+        if build.project_id != project.0
+            || build.status != "BUILDING"
+            || build.model_id != model_id
+            || build.revision != revision
+        {
+            return Err(AppError::Validation(
+                "索引の対象または状態が一致しません".into(),
+            ));
+        }
         let batch = self
             .store()
             .chunks_pending_embedding(&mut tx, project.0, model_id, limit)
@@ -216,33 +258,89 @@ impl App {
             .store()
             .embedding_count(&mut tx, project.0, model_id)
             .await?;
+        // Fence the whole batch just before publication. No worker lock is held
+        // while computing embeddings, so cancellation and heartbeat can progress.
+        if self.store().lock_job_claim(&mut tx, claim).await? {
+            return Err(AppError::Validation("索引作成を中止しました".into()));
+        }
         self.store()
             .update_index_build(&mut tx, build_id, "BUILDING", total, None)
             .await?;
-        store::commit(tx).await?;
-        Ok((processed, total))
-    }
-
-    pub async fn finish_index_build(
-        &self,
-        project: ProjectId,
-        build_id: Uuid,
-    ) -> Result<i64, AppError> {
-        let mut tx = self.store().begin_scoped(project).await?;
-        let build = self
+        let row = self
             .store()
             .index_build(&mut tx, build_id)
             .await?
             .ok_or(AppError::NotFound(contracts::ErrorCode::NotFound))?;
-        let total = self
-            .store()
-            .embedding_count(&mut tx, project.0, build.model_id)
-            .await?;
-        self.store()
-            .update_index_build(&mut tx, build_id, "READY", total, None)
-            .await?;
+        self.store().update_progress(&mut tx, claim, &json!({
+            "phase": "INDEX", "files_done": total, "files_total": row.target_chunks.unwrap_or(total),
+            "chunks_done": total
+        }), "progress").await?;
         store::commit(tx).await?;
-        Ok(total)
+        Ok((processed, total))
+    }
+
+    /// Resolve late cancellation under the same lock and commit the index,
+    /// terminal job state and completion event together.
+    pub async fn finish_index_build(
+        &self,
+        project: ProjectId,
+        claim: crate::job::JobClaim,
+        build_id: Uuid,
+        failure: Option<&str>,
+    ) -> Result<(), AppError> {
+        use contracts::{JobErrorItem, JobStatus};
+
+        let mut tx = self.store().begin_scoped(project).await?;
+        let cancelled = self.store().lock_job_claim(&mut tx, claim).await?;
+        let (status, phase, errors) = if cancelled {
+            self.fail_index_build_in(&mut tx, build_id, "cancelled by user")
+                .await?;
+            (JobStatus::Cancelled, "CANCELLED", vec![])
+        } else if let Some(message) = failure {
+            self.fail_index_build_in(&mut tx, build_id, message).await?;
+            (
+                JobStatus::Failed,
+                "FAILED",
+                vec![JobErrorItem {
+                    path: None,
+                    code: "INDEX_BUILD_FAILED".into(),
+                    message: message.into(),
+                }],
+            )
+        } else {
+            let build = self
+                .store()
+                .index_build(&mut tx, build_id)
+                .await?
+                .ok_or(AppError::NotFound(contracts::ErrorCode::NotFound))?;
+            if build.project_id != project.0 || build.status != "BUILDING" {
+                return Err(AppError::Validation("作成中の索引ではありません".into()));
+            }
+            let total = self
+                .store()
+                .embedding_count(&mut tx, project.0, build.model_id)
+                .await?;
+            self.store()
+                .update_index_build(&mut tx, build_id, "READY", total, None)
+                .await?;
+            (JobStatus::Succeeded, "DONE", vec![])
+        };
+        let row = self.store().index_build(&mut tx, build_id).await?;
+        let total = row.as_ref().map_or(0, |b| b.chunk_count);
+        let target = row.and_then(|b| b.target_chunks).unwrap_or(total);
+        self.finish_claim_in(
+            &mut tx,
+            claim,
+            status,
+            errors,
+            json!({
+                "phase": phase, "files_done": total, "files_total": target,
+                "cells_done": 0, "cells_total": 0, "chunks_done": total
+            }),
+        )
+        .await?;
+        store::commit(tx).await?;
+        Ok(())
     }
 }
 
@@ -257,5 +355,12 @@ fn summary(row: store::IndexBuildRow) -> IndexBuildSummary {
         started_at: row.started_at,
         finished_at: row.finished_at,
         is_active: row.is_active,
+        target_chunks: row.target_chunks,
+        job_id: row.job_id,
+        job_status: row
+            .job_status
+            .as_deref()
+            .and_then(contracts::JobStatus::parse),
+        error_message: row.error_message,
     }
 }

@@ -17,23 +17,21 @@ Fumishiru の PostgreSQL を **Azure Database for PostgreSQL Flexible Server**�
 | `CREATE DATABASE` | 動く（ただし検証はローカルで。下記 §6） |
 | `vector`（pgvector）+ `pg_trgm` | 動く。**`vector` は許可リストへの登録が要先**（§2） |
 | `sha256()` | PG 11+ 組み込み。`pgcrypto` は不要 |
-| パーティション / HNSW 索引 | 未使用（設計に無い） |
+| パーティション / HNSW 索引 | 検索索引・監査ログで使用。拡張と運用権限を確認する |
 | `postgresql.conf` の調参 | 設計は依存しない。Azure の「サーバー パラメーター」制約は無影響 |
 
-**主バージョンは 16 以上を選ぶ。** §1 の横断閲覧は方針（RLS policy）方式に改めたので
-16 未満でも動くが、PG16 以上が Azure の推奨かつ長期サポート対象。
+**主バージョンは PostgreSQL 16 を指定する。** 検証対象外のメジャーへは自動で変更しない。
+既存の他メジャーから移行するときは、[DB 移行手順](../postgres/README.md) に従い、別サーバーで検証する。
 
 ## 1. ロールは `BYPASSRLS` を使わない
 
 `deployment/postgres/roles.sql` は `systivra_scheduler` を**属性なし**で作り、
 横断閲覧を RLS 方針 `scheduler_scope`（`FOR ALL TO systivra_scheduler USING (true)`）
-で表現する。対象は許可リストの 4 表:
+で表現する。対象はジョブ処理とドリフト確認に必要な 2 表:
 
 ```
 core.job              claim / requeue / heartbeat
 core.project          drift 監視のプロジェクト一覧
-ai.approval_request   期限切れ承認の一括 close
-test.test_execution   artifact の保持期限掃き
 ```
 
 Azure PG では PG16 未満、`azure_pg_admin` が非管理者ロールに `BYPASSRLS` を
@@ -97,13 +95,24 @@ DATABASE_URL=postgres://systivra_scheduler@my-pg-server.postgres.database.azure.
 
 ### 論理バックアップ（`scripts/backup.sh`）
 
-**そのまま使える。** Azure からでも `pg_dump --format=custom` は動く。
-オフサイト / 論理エクスポートは Azure バックアップでは代替できないので、
-これが唯一の手段。`BACKUP_UPLOAD_CMD` に Azure Blob を宛先にすると永続化できる:
+PG16 のクライアントを使い、原本文書も含む 1 世代をまとめて保存する。
+[Azure CLI の Blob 操作](https://learn.microsoft.com/en-us/cli/azure/storage/blob) を使う例:
+実行環境の ID で対象コンテナーへの書込み・読取りが可能なことを確認し、
+暗号鍵、PG 接続情報、原本ディレクトリは別途安全に設定する。
 
 ```bash
-BACKUP_UPLOAD_CMD='az storage blob upload --account-name "$ACCT" -c backups -f "$1" -n "$(basename "$1")"'
+export BACKUP_AZURE_ACCOUNT=myaccount BACKUP_AZURE_CONTAINER=backups
+export BACKUP_UPLOAD_CMD="$PWD/scripts/upload-azure-backup.sh"
+./scripts/backup.sh
 ```
+
+フックはシェル文字列ではなく、完了したディレクトリを引数に 1 個だけ取る実行ファイル。
+暗号化していない世代は拒否する。UTC 世代名を接頭辞にして暗号化ダンプ、暗号化原本、件数表を
+転送し、各ファイルを再取得してバイト照合してから manifest を最後に転送・照合する。
+照合用の一時容量を 1 世代分確保する。失敗した場合はローカル世代を保全し、部分転送の世代を
+復旧候補から外す。既存オブジェクトは上書きしない。定期的に 1 世代を別環境へ再取得し、
+[復旧訓練](../../docs/phase8/operations.md#2-復旧訓練) を実施する。テスト用の転送先での
+照合は実際の Azure 認証・ネットワーク・保持設定の検証を代替しない。
 
 ### 物理バックアップ / PITR
 
@@ -126,12 +135,11 @@ az postgres flexible-server restore \
 
 | 対象 | RPO |
 |---|---|
-| Azure プラットフォーム PITR | **最大 5 分**（WAL アーカイブ遅延） |
-| `scripts/backup.sh` の論理バックアップ | **実行間隔**（毎日なら最大 24 時間） |
+| Azure プラットフォーム PITR | DB のみ。復元可能時刻と運用実績で判断 |
+| `scripts/backup.sh` の論理バックアップ | 正常終了し、原本と照合できた最終世代 |
 
-「RPO = スナップショット時点」という表現はローカル構成の話で、Azure では
-**もっと良い**（5 分）。ただし論理バックアップのほうは 24 時間のままなので、
-復旧手順を選ぶときはどちらの RPO を使うかを明記する。
+DB だけが新しい時点へ戻っても、対応する原本がなければ復旧できない。サービス全体の復旧点は
+DB・原本・必要な設定がそろい、照合できる時点。未確認のまま受付を再開しない。
 
 ## 5. HA と複数プロセス
 

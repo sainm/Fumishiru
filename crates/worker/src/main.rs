@@ -10,6 +10,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "postgres://systivra_scheduler@localhost:5432/systivra".to_owned());
     let app = App::from_database_url(&database_url)?;
 
+    // 旧スキーマへの書き込みや誤ロールでのジョブ取得を防ぐ。
+    app.store().check_scheduler().await?;
+
     let interval = Duration::from_secs(
         std::env::var("WORKER_TICK_SEC")
             .ok()
@@ -20,9 +23,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("fumishiru-worker starting");
     let mut ticker = tokio::time::interval(interval);
     let mut last_session_cleanup = std::time::Instant::now();
-    let mut last_artifact_cleanup = std::time::Instant::now()
-        .checked_sub(Duration::from_secs(86_400))
-        .unwrap_or_else(std::time::Instant::now);
     let mut last_drift_check = std::time::Instant::now()
         .checked_sub(Duration::from_secs(86_400))
         .unwrap_or_else(std::time::Instant::now);
@@ -40,14 +40,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
     });
-    let retention_days = std::env::var("ARTIFACT_RETENTION_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(90);
-    let trace_retention_days = std::env::var("TRACE_RETENTION_DAYS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30);
     // 0 は「消さない」。既定で過去を消し始めるのは危険なので opt-in。
     let audit_retention_months: i32 = std::env::var("AUDIT_RETENTION_MONTHS")
         .ok()
@@ -83,19 +75,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Err(error) => tracing::warn!(error = %error, "audit partition maintenance failed"),
                     }
                     last_audit_maintenance = std::time::Instant::now();
-                }
-                if last_artifact_cleanup.elapsed() >= Duration::from_secs(86_400) {
-                    match app.expire_test_artifacts(None, retention_days, trace_retention_days).await {
-                        Ok(report) => tracing::info!(
-                            scanned = report.scanned,
-                            expired = report.expired,
-                            deleted_files = report.deleted_files,
-                            bytes_reclaimed = report.bytes_reclaimed,
-                            "test artifacts retention applied"
-                        ),
-                        Err(error) => tracing::warn!(error = %error, "artifact retention failed"),
-                    }
-                    last_artifact_cleanup = std::time::Instant::now();
                 }
                 if !neo4j_disabled && last_drift_check.elapsed() >= Duration::from_secs(86_400) {
                     match app.store().begin_unscoped().await {

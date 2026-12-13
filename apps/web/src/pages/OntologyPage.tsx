@@ -19,6 +19,7 @@ import type {
   OntologyResponse,
   OntologyVersionListResponse,
 } from "../lib/types";
+import { PROJECTED_TYPES } from "../lib/types";
 import { useT } from "../i18n";
 
 export function OntologyPage({
@@ -261,14 +262,15 @@ export function OntologyPage({
             </>
           ) : null}
         </div>
-        <div className="filters">
+        <p className="muted">{t("ontology.projection")}</p>
+        {membership.role === "OWNER" && <div className="filters">
           <input
             className="input"
             placeholder={t("ontology.publishVersion")}
             value={version}
             onChange={(event) => setVersion(event.target.value)}
           />
-          <button className="btn btn-primary" onClick={() => void publish()} disabled={busy}>
+          <button className="btn btn-primary" onClick={() => void publish()} disabled={busy || !!draft || !version.trim()}>
             {t("ontology.publish")}
           </button>
           <select
@@ -288,7 +290,7 @@ export function OntologyPage({
             {t("ontology.editDraft")}
           </button>
           {notice ? <span className="chip">{notice}</span> : null}
-        </div>
+        </div>}
         {draft ? (
           <div className="stack-sm">
             <div className="row row-wrap">
@@ -449,21 +451,23 @@ export function OntologyPage({
                   {(draft ?? ontology).entity_types.map((type) => (
                     <tr key={type.name}>
                       <td className="mono">{type.name}</td>
-                      <td>{type.display_name_ja}</td>
+                      <td>{type.display_name_ja} <span className="chip">
+                        {t(PROJECTED_TYPES.has(type.name) ? "ontology.projected" : "ontology.definition")}
+                      </span></td>
                       <td>{type.parent_type ?? "-"}</td>
                       {draft ? (
                         <td>
                           <button
                             className="btn btn-ghost btn-sm"
                             onClick={() => editType(type)}
-                            disabled={busy}
+                            disabled={busy || PROJECTED_TYPES.has(type.name)}
                           >
                             {t("ontology.edit")}
                           </button>
                           <button
                             className="btn btn-ghost btn-sm"
                             onClick={() => void removeType(type.name)}
-                            disabled={busy}
+                            disabled={busy || PROJECTED_TYPES.has(type.name)}
                           >
                             {t("ontology.deleteType")}
                           </button>
@@ -496,7 +500,9 @@ export function OntologyPage({
                   {(draft ?? ontology).relation_types.map((type) => (
                     <tr key={type.name}>
                       <td className="mono">{type.name}</td>
-                      <td>{type.display_name_ja}</td>
+                      <td>{type.display_name_ja} <span className="chip">
+                        {t(type.name === "CONTAINS" ? "ontology.projected" : "ontology.definition")}
+                      </span></td>
                       <td>{type.cardinality}</td>
                       <td className="mono">
                         {type.source_types.join(",")} → {type.target_types.join(",")}
@@ -506,14 +512,14 @@ export function OntologyPage({
                           <button
                             className="btn btn-ghost btn-sm"
                             onClick={() => editRelation(type)}
-                            disabled={busy}
+                            disabled={busy || ["CONTAINS", "REFERENCES"].includes(type.name)}
                           >
                             {t("ontology.edit")}
                           </button>
                           <button
                             className="btn btn-ghost btn-sm"
                             onClick={() => void removeRelation(type.name)}
-                            disabled={busy}
+                            disabled={busy || ["CONTAINS", "REFERENCES"].includes(type.name)}
                           >
                             {t("ontology.deleteType")}
                           </button>

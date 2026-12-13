@@ -1,23 +1,42 @@
 import { useCallback, useEffect, useState } from "react";
+import { Navigate, useSearchParams } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice } from "../components/ui";
 import { useT, type MessageKey } from "../i18n";
 import { listMembers, updateMemberRole } from "../lib/api";
-import type { Me, MemberSummary } from "../lib/types";
+import type { Me, MemberSummary, Membership } from "../lib/types";
 
 const ROLES = ["OWNER", "ARCHITECT", "DEVELOPER", "TESTER", "VIEWER"] as const;
 
 export function UsersPage({ me, onLoggedOut }: { me: Me; onLoggedOut: () => void }) {
+  const [params, setParams] = useSearchParams();
+  const projects = me.memberships.filter(({ role }) => role === "OWNER" || role === "ARCHITECT");
+  const selected = params.get("project") ?? projects[0]?.project_id;
+  const project = projects.find((item) => item.project_id === selected);
+  if (!project) return <Navigate to="/" replace />;
+  return (
+    <AppShell me={me} project={project} active="users" onLoggedOut={onLoggedOut}>
+      <ProjectMembers key={project.project_id} projects={projects} project={project}
+        onSelect={(id) => setParams({ project: id })} />
+    </AppShell>
+  );
+}
+
+function ProjectMembers({
+  projects, project, onSelect,
+}: {
+  projects: Membership[];
+  project: Membership;
+  onSelect: (id: string) => void;
+}) {
   const { t } = useT();
-  const project = me.memberships[0];
-  const canEdit = project?.role === "OWNER";
+  const canEdit = project.role === "OWNER";
   const [members, setMembers] = useState<MemberSummary[]>([]);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    if (!project) return;
     try {
       const response = await listMembers(project.project_id);
       setMembers(response.members);
@@ -32,7 +51,6 @@ export function UsersPage({ me, onLoggedOut }: { me: Me; onLoggedOut: () => void
   }, [load]);
 
   async function changeRole(member: MemberSummary, role: string) {
-    if (!project) return;
     setBusy(member.user_id);
     setNotice(null);
     try {
@@ -47,16 +65,31 @@ export function UsersPage({ me, onLoggedOut }: { me: Me; onLoggedOut: () => void
   }
 
   return (
-    <AppShell me={me} active="users" onLoggedOut={onLoggedOut}>
+    <>
       <div className="page-head">
         <div>
           <h1 className="page-title">{t("users.title")}</h1>
           <p className="page-subtitle">{t("users.subtitle")}</p>
         </div>
-        <span className="chip">{members.length}</span>
+        <div className="row">
+          <select
+            className="select"
+            aria-label={t("nav.projects")}
+            disabled={!!busy}
+            value={project.project_id}
+            onChange={(event) => onSelect(event.target.value)}
+          >
+            {projects.map((item) => (
+              <option key={item.project_id} value={item.project_id}>
+                {item.project_code} / {item.project_name}
+              </option>
+            ))}
+          </select>
+          <span className="chip">{members.length}</span>
+        </div>
       </div>
 
-      {notice ? <div className="test-notice">{notice}</div> : null}
+      {notice ? <div className="page-notice">{notice}</div> : null}
       {error ? <ErrorNotice error={error} /> : null}
 
       <div className="panel">
@@ -88,7 +121,8 @@ export function UsersPage({ me, onLoggedOut }: { me: Me; onLoggedOut: () => void
                       <select
                         className="select"
                         value={member.role}
-                        disabled={!canEdit || busy === member.user_id}
+                        aria-label={member.display_name + " " + t("users.role")}
+                        disabled={!canEdit || !!busy}
                         onChange={(event) => changeRole(member, event.target.value)}
                       >
                         {ROLES.map((role) => (
@@ -105,6 +139,6 @@ export function UsersPage({ me, onLoggedOut }: { me: Me; onLoggedOut: () => void
           </div>
         )}
       </div>
-    </AppShell>
+    </>
   );
 }

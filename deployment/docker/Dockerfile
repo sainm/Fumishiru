@@ -14,20 +14,15 @@ COPY crates/providers/Cargo.toml    crates/providers/Cargo.toml
 COPY crates/engine-rag/Cargo.toml   crates/engine-rag/Cargo.toml
 COPY crates/engine-retrieval/Cargo.toml crates/engine-retrieval/Cargo.toml
 COPY crates/engine-graph/Cargo.toml crates/engine-graph/Cargo.toml
-COPY crates/engine-code/Cargo.toml  crates/engine-code/Cargo.toml
-COPY crates/engine-impact/Cargo.toml crates/engine-impact/Cargo.toml
-COPY crates/engine-test/Cargo.toml  crates/engine-test/Cargo.toml
-COPY crates/runtime/Cargo.toml      crates/runtime/Cargo.toml
 COPY crates/app/Cargo.toml          crates/app/Cargo.toml
 COPY crates/api/Cargo.toml          crates/api/Cargo.toml
 COPY crates/worker/Cargo.toml       crates/worker/Cargo.toml
 
 RUN mkdir -p crates/domain/src crates/contracts/src crates/store/src crates/providers/src \
-             crates/engine-rag/src crates/engine-retrieval/src crates/engine-graph/src crates/engine-code/src \
-             crates/engine-impact/src crates/engine-test/src crates/runtime/src \
+             crates/engine-rag/src crates/engine-retrieval/src crates/engine-graph/src \
              crates/app/src crates/api/src crates/worker/src \
- && for d in domain contracts store providers engine-rag engine-retrieval engine-graph engine-code \
-             engine-impact engine-test runtime app; do \
+ && for d in domain contracts store providers engine-rag engine-retrieval engine-graph \
+             app; do \
       echo "" > crates/$d/src/lib.rs; \
     done \
  && echo "fn main() {}" > crates/api/src/main.rs \
@@ -41,6 +36,8 @@ COPY crates ./crates
 RUN touch crates/*/src/lib.rs crates/*/src/main.rs \
  && cargo build --locked --release --bin fumishiru-api --bin fumishiru-worker
 
+RUN cargo build --locked --release -p app --example hash_password
+
 FROM debian:bookworm-slim
 
 RUN apt-get update \
@@ -49,6 +46,8 @@ RUN apt-get update \
 
 COPY --from=builder /src/target/release/fumishiru-api    /usr/local/bin/fumishiru-api
 COPY --from=builder /src/target/release/fumishiru-worker /usr/local/bin/fumishiru-worker
+
+COPY --from=builder /src/target/release/examples/hash_password /usr/local/bin/fumishiru-hash-password
 
 # Old compose/entrypoint overrides continue working during rollout.
 RUN ln -s fumishiru-api /usr/local/bin/systivra-api \

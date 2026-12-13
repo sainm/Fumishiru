@@ -480,7 +480,16 @@ pub(crate) async fn oidc_callback(
         .sync_group_roles(authed.user_id, &provider, &identity.groups)
         .await
     {
-        tracing::warn!(error = %e, "group role sync failed");
+        tracing::error!(error = %e, "group role sync failed");
+        audit_failure(
+            &state,
+            &trace,
+            &provider,
+            Some(&identity.subject),
+            "role_sync_failed",
+        )
+        .await;
+        return error_redirect("internal");
     }
 
     let memberships = match state.app.memberships(authed.user_id).await {

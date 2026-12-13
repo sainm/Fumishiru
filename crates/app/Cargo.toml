@@ -10,8 +10,6 @@ description = "ユースケース編成。トランザクション境界・冪�
 domain.workspace = true
 contracts.workspace = true
 store.workspace = true
-runtime.workspace = true
-async-trait.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -24,12 +22,3 @@ base64.workspace = true
 engine-rag.workspace = true
 engine-retrieval.workspace = true
 engine-graph.workspace = true
-engine-code.workspace = true
-engine-impact.workspace = true
-engine-test.workspace = true
-providers.workspace = true
-printpdf.workspace = true
-reqwest.workspace = true
-
-[dev-dependencies]
-pdf-extract = "0.12.1"

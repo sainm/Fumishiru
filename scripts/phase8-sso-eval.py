@@ -209,9 +209,11 @@ def seed_identity():
         INSERT INTO core.app_user (id, login_id, display_name)
         VALUES ('{USER_ID}', 'sso-eval', 'SSO Eval')
         ON CONFLICT (id) DO NOTHING;
-        INSERT INTO core.project_member (project_id, user_id, role)
-        SELECT id, '{USER_ID}', 'OWNER' FROM core.project ORDER BY code LIMIT 1
-        ON CONFLICT (project_id, user_id) DO UPDATE SET role = EXCLUDED.role;
+        -- Start from managed membership; directory sync must not overwrite manual grants.
+        INSERT INTO core.project_member (project_id, user_id, role, role_source)
+        SELECT id, '{USER_ID}', 'VIEWER', 'SCIM' FROM core.project ORDER BY code LIMIT 1
+        ON CONFLICT (project_id, user_id) DO UPDATE
+          SET role = EXCLUDED.role, role_source = EXCLUDED.role_source;
         INSERT INTO core.external_identity (user_id, provider, subject)
         VALUES ('{USER_ID}', '{ISSUER}', '{SUBJECT}')
         ON CONFLICT (provider, subject) DO UPDATE SET user_id = EXCLUDED.user_id;

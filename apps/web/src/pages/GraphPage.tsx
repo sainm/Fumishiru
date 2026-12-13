@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice } from "../components/ui";
@@ -19,6 +19,7 @@ import type {
   OntologyResponse,
   TraceabilityResponse,
 } from "../lib/types";
+import { PROJECTED_TYPES } from "../lib/types";
 import { useT } from "../i18n";
 
 const WIDTH = 900;
@@ -47,73 +48,59 @@ export function GraphPage({
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [graphStats, published, results] = await Promise.all([
-        getGraphStats(pid),
-        getOntology(pid),
-        searchGraphEntities(pid, { limit: 50 }),
-      ]);
-      setStats(graphStats);
-      setOntology(published);
-      setEntities(results.items);
-      if (results.items[0]) {
-        await selectEntity(results.items[0]);
-      }
-    } catch (cause) {
-      setError(cause);
-    } finally {
-      setLoading(false);
-    }
-  }, [pid]);
+  const selection = useRef(0);
+  const listing = useRef(0);
 
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  async function search() {
-    setError(null);
-    try {
-      const results = await searchGraphEntities(pid, {
-        q: query.trim(),
-        entityType: entityType || undefined,
-        limit: 50,
-      });
-      setEntities(results.items);
-      if (results.items[0]) await selectEntity(results.items[0]);
-    } catch (cause) {
-      setError(cause);
-    }
-  }
-
-  async function rebuild() {
-    setError(null);
-    try {
-      await rebuildGraph(pid);
-      await load();
-    } catch (cause) {
-      setError(cause);
-    }
-  }
-
-  async function selectEntity(entity: GraphEntity) {
+  const selectEntity = useCallback(async (entity: GraphEntity | null) => {
+    const id = ++selection.current;
     setSelected(entity);
-    setDetailLoading(true);
+    setGraph(null);
+    setTrace(null);
+    setError(null);
+    setDetailLoading(!!entity);
+    if (!entity) return;
     try {
       const [subgraph, traceability] = await Promise.all([
         getGraphSubgraph(pid, entity.id, 2),
         getTraceability(pid, entity.id),
       ]);
+      if (id !== selection.current) return;
       setGraph(subgraph);
       setTrace(traceability);
     } catch (cause) {
-      setError(cause);
+      if (id === selection.current) setError(cause);
     } finally {
-      setDetailLoading(false);
+      if (id === selection.current) setDetailLoading(false);
     }
-  }
+  }, [pid]);
+
+  const load = useCallback(async (q = "", type = "", rebuild = false) => {
+    const id = ++listing.current;
+    setLoading(true);
+    setEntities([]);
+    void selectEntity(null);
+    try {
+      if (rebuild) await rebuildGraph(pid);
+      const [graphStats, published, results] = await Promise.all([
+        getGraphStats(pid),
+        getOntology(pid),
+        searchGraphEntities(pid, { q, entityType: type || undefined, limit: 50 }),
+      ]);
+      if (id !== listing.current) return;
+      setStats(graphStats);
+      setOntology(published);
+      setEntities(results.items);
+      if (results.items[0]) void selectEntity(results.items[0]);
+    } catch (cause) {
+      if (id === listing.current) setError(cause);
+    } finally {
+      if (id === listing.current) setLoading(false);
+    }
+  }, [pid, selectEntity]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   const positions = layout(graph?.nodes ?? []);
 
@@ -153,19 +140,21 @@ export function GraphPage({
           <Link className="btn btn-sm" to={`/projects/${membership.project_id}/ontology`}>
             {t("graph.openOntology")}
           </Link>
-          <button className="btn btn-sm" onClick={() => void rebuild()}>
-            {t("graph.rebuild")}
-          </button>
+          {membership.role === "OWNER" && (
+            <button className="btn btn-sm" disabled={loading} onClick={() => void load(query.trim(), entityType, true)}>
+              {t("graph.rebuild")}
+            </button>
+          )}
         </div>
       </div>
 
-      {error ? <div className="page-error"><ErrorNotice error={error} onRetry={() => void load()} /></div> : null}
+      {error ? <div className="page-error"><ErrorNotice error={error} onRetry={() => void load(query.trim(), entityType)} /></div> : null}
 
       <form
         className="panel panel-body filters section-gap"
         onSubmit={(event) => {
           event.preventDefault();
-          void search();
+          void load(query.trim(), entityType);
         }}
       >
         <input
@@ -181,7 +170,7 @@ export function GraphPage({
           aria-label={t("graph.entityType")}
         >
           <option value="">{t("common.all")}</option>
-          {ontology?.entity_types.map((type) => (
+          {ontology?.entity_types.filter((type) => PROJECTED_TYPES.has(type.name)).map((type) => (
             <option key={type.name} value={type.name}>
               {type.display_name_ja}
             </option>
@@ -235,7 +224,7 @@ export function GraphPage({
                   <svg
                     className="graph-canvas"
                     viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
-                    role="img"
+                    role="group"
                     aria-label={t("graph.subgraph")}
                   >
                     {graph.edges.map((edge) => {
@@ -269,6 +258,15 @@ export function GraphPage({
                           key={node.id}
                           className="graph-node"
                           data-selected={selected?.id === node.id}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={node.name}
+                          aria-pressed={selected?.id === node.id}
+                          onKeyDown={(event) => {
+                            if (event.key !== "Enter" && event.key !== " ") return;
+                            event.preventDefault();
+                            void selectEntity(node);
+                          }}
                           onClick={() => void selectEntity(node)}
                         >
                           <circle cx={point.x} cy={point.y} r={point.root ? 26 : 18} />

@@ -3,19 +3,60 @@
 対象: 単一 API / worker / PostgreSQL / Neo4j の開発・検証環境。  
 正本の受入値は [`acceptance.md`](acceptance.md)。
 
+## 初回 OWNER 登録
+
+本番はマイグレーションと権限設定を完了した空の PG16 に管理者が 1 回だけ登録する。
+接続先を明示し、TLS と DB 認証は組織の秘密管理設定を使う。API の公開前に実行する。
+登録端末には psql と `fumishiru-hash-password`（API イメージ同梱、または
+`cargo build --locked --release -p app --example hash_password` の成果物をこの名前で配置）
+が必要。開発時のみ未配置なら cargo でビルドする。
+
+```sh
+export PGHOST=db.example.internal PGPORT=5432 PGUSER=manager PGDATABASE=systivra
+./scripts/bootstrap-owner.sh --database initial-owner MAIN KB01
+```
+
+末尾の 3 項目はログイン ID、ワークスペースコード、プロジェクトコード。英数字から始め、
+英数字・ピリオド・ハイフン・アンダースコア・@・+ の 96 文字以内で指定する。
+パスワードは対話入力（12 文字以上・256 バイト以内）。非対話実行では秘密管理から標準入力で
+1 行渡し、コマンド引数やファイルには書き込まない。処理は 1 トランザクションで行い、
+利用者・ワークスペース・プロジェクト・所属が既にあれば全体を取り消す。パスワード変更には使えない。
+登録後にログインし、対象の所属が OWNER であることを確認する。必要に応じて下記の OIDC 紐付けを行う。
+
 ## 1. バックアップ
 
 ```bash
-PGHOST=<host> PGUSER=<admin> PGDATABASE=systivra ./scripts/backup.sh
+# 接続先と専用ユーザーを設定して実行する。原本は API と同じディレクトリを参照する。
+export PGHOST=db.example.internal PGUSER=backup PGDATABASE=systivra
+export FUMISHIRU_DATA_DIR=/srv/fumishiru/data BACKUP_ROOT=/srv/backup/fumishiru
+./scripts/backup.sh
 ```
 
-出力（`backups/<UTC>/`）:
+実行条件: PostgreSQL 16 サーバーと同じ 16 系の `pg_dump` / `psql`、Python 3.12 以上、
+tar、OpenSSL。専用のバックアップユーザーを使い、全プロジェクトの読み取りを確認する。
+`FUMISHIRU_DATA_DIR` は API / worker が実際に使う原本領域を指定する。Compose の
+`appdata` はホストの `./data` とは別物である。原本と `BACKUP_ROOT` を重ねない。
+PG18 の既存データを PG16 のサーバーで直接起動しない。
+
+出力（`backups/<UTC>/`、manifest v2）:
 
 | ファイル | 内容 |
 |---|---|
 | `db.pgdump` | `pg_dump --format=custom --no-owner --no-privileges` |
 | `originals.tar.gz` | `FUMISHIRU_DATA_DIR` の原本 |
-| `manifest.json` | 件数・内容ハッシュ・SHA-256・最終監査/ジョブ時刻・git rev |
+| `counts.tsv` | 保存時点に存在する対象表ごとの件数 |
+| `manifest.json` | DB スキーマの確認結果と適用台帳、件数・内容ハッシュ・SHA-256・最終監査/ジョブ時刻・git rev |
+
+ダンプは旧機能の表を含む DB 全体を保存する。件数・主要 9 表の全行ハッシュは
+`pg_export_snapshot()` でダンプと同じ時点から取得する。原本の tar は同時点の全版の
+object_key / サイズ / SHA-256 と照合する。更新と競合して欠落・不一致がある場合は、
+書き込みを止めて再実行する。途中世代は公開しない。旧形式は自動保持整理から除外する。
+SHA-256 は破損検知用であり、manifest の真正性を保証しない。信頼できる保管先を使用する。
+
+031 以降の旧版は、作成済みの表だけを版別に照合する。例: 033 には検索実行表と
+チャンク関係表はまだない。片方だけの検索実行表、台帳に記録された DDL の欠落、
+既知の版の飛び越しは成功扱いにしない。`verified_through` は代表オブジェクトを確認した範囲であり、
+欠けている適用台帳の自動補完には使わない。
 
 Neo4j は PG からの導出物なので含めない。復旧時に `graph/rebuild` で作り直す。
 
@@ -23,11 +64,15 @@ Neo4j は PG からの導出物なので含めない。復旧時に `graph/rebui
 
 | 対象 | RPO | 手段 |
 |---|---|---|
-| 論理バックアップ | **実行間隔**（毎日なら最大 24 時間） | この `backup.sh` |
-| 物理 / PITR | **最大 5 分** | Azure PG の自動バックアップ（WAL アーカイブ） |
+| 論理バックアップ | 原本照合済みの最終成功世代 | この `backup.sh` |
+| 物理 / PITR | DB 単体の復元可能時刻 | Azure PG の自動バックアップ（WAL アーカイブ） |
 
 `BACKUP_ENCRYPTION_KEY` で AES-256-CBC 暗号化、`BACKUP_RETENTION_DAYS` で保持、
-`BACKUP_UPLOAD_CMD` でオフサイトへ渡せる。定期実行は `deployment/systemd/` /
+`BACKUP_UPLOAD_CMD` でオフサイトへ渡せる。値は世代ディレクトリを引数に 1 個取る
+実行ファイルの絶対パス。従来の引数付きコマンド文字列はラッパーに移す。転送・再取得・
+照合の失敗を監視し、ローカル成功だけでオフサイトへの保管完了としない。
+DB 単体の PITR が成功しても、原本や設定が欠ける時点はサービスの復旧点にできない。
+定期実行は `deployment/systemd/` /
 `deployment/launchd/` のテンプレートを使う。
 
 **Azure Database for PostgreSQL を使う場合**（[`deployment/azure/README.md`](../../deployment/azure/README.md)）:
@@ -44,30 +89,92 @@ Neo4j は PG からの導出物なので含めない。復旧時に `graph/rebui
 
 ## 2. 復旧訓練
 
+Docker、curl、Python 3.12 以上、OpenSSL と信頼できる v2 世代を使用する。
+暗号化時は `BACKUP_ENCRYPTION_KEY` を秘密管理から渡す。本番アカウントや SSO は使わない。
+旧形式の世代は保全して別環境で手動復元する。
+
 ```bash
-PGHOST=<host> PGUSER=<admin> ./scripts/restore-drill.sh
-KEEP=1 PGHOST=<host> PGUSER=<admin> ./scripts/restore-drill.sh
+./scripts/restore-drill.sh "$BACKUP_ROOT/20261213T040000Z"   # 実際の世代名に置換
+# 旧環境が台帳未記録、かつ 033 までの適用記録を別に確認した場合だけ:
+RESTORE_ADOPT_LEGACY_THROUGH=033 ./scripts/restore-drill.sh "$BACKUP_ROOT/20261213T040000Z"
 ```
 
-1. 別 DB `systivra_restore_<pid>` を作る。
-2. `pg_restore` → `roles.sql` → **全セッションを失効**。
-3. 29 表の件数、9 表の内容ハッシュ、RLS、`core.project_of`、FTS、evidence 結合、
-   live Fact 重複、原本 SHA-256 を照合する。
-4. 復元 DB で API を起動し、ログイン → `graph/rebuild` → `graph/stats` の
-   Pg/Neo4j 一致と drift 0 を確認する。
-5. 終了時に DB を削除する（`KEEP=1` で残す）。
+1. DB ダンプと原本アーカイブのファイル名、バイト数、SHA-256 を復号前に確認する。
+2. 新しい Docker ネットワークと PG16、Neo4j、API を使用する。既存の PGHOST、
+   NEO4J_URI や稼働中 API は使わない。API はローカルの一時ポートのみ公開する。
+   現行ソースをビルドするか、現行の初期登録用ハッシュツールを含む検証済みイメージを
+   `RESTORE_API_IMAGE` で指定する。
+3. ロールを先に用意し、旧版のまま DB と全原本を復元・照合する。照合後に限り隔離したコピーを
+   現行版へ移行し、権限の再適用と API・scheduler の互換性を確認する。台帳未記録時の
+   採用可能な版は 031/033/035/036。履歴不明なら止める。全セッションを失効し、
+   RLS、文書帰属、FTS、根拠との結合を確認後、訓練先だけに一時 OWNER を作成する。
+4. ログイン後、全有効プロジェクトごとに graph/rebuild の切替完了、ノード・関係の件数と
+   drift 0 を確認する。失敗時は直ちに停止する。既存の投影を削除する操作はない。
+5. 既定では作成物を終了時に破棄する。調査時の `KEEP=1` は API 以外のコンテナ、展開済み
+   平文データとネットワークを残すため、表示された識別子を記録し調査後に必ず片付ける。
+   成功時の `data/phase8/restore-drill.json` には DB 起動から検証までの秒数を記録する。
+   旧方式の 5.20 秒は現行の復旧目標値ではない。準備・復号を含む総時間は別途測定する。
 
-**実測 RTO**: 5.20 秒（暗号化解除 + clean-room rebuild。暗号化・clean-room なしは 2.5 秒台）。
+### 本番の復旧手順
 
-本番の復旧手順:
+1. 受付・API・worker・管理ジョブを停止し、元環境を保全する。切替前に上記の隔離訓練に合格する。
+   本番でも**別の新規 PG16 環境**を用意する。既存 DB への上書き、未確認世代の利用は禁止。
+2. 接続先（PGHOST・PGPORT・PGUSER・PGDATABASE）を新しい空 DB に設定し、`BACKUP_DIR` を
+   信頼できる 1 世代の絶対パス、`RESTORE_STAGE` を新規で作成する保護領域の絶対パスに指定する。
+   暗号鍵は秘密管理から渡す。次の各処理が失敗した場合は作業を止め、対象 DB を切り替えない。
 
-1. 書込みを止める（API / worker 停止）。
-2. 新 DB に `pg_restore --no-owner --no-privileges`。
-3. `roles.sql` を適用し、`core.session` の live 行を 0 にする。
-4. 原本データを展開し、`FUMISHIRU_DATA_DIR` に置く。
-5. API を起動し、`POST /projects/{pid}/graph/rebuild`。
-6. `graph/stats` の `drift_rate=0` を確認してから受付を再開する。
-7. 利用者に再ログインを求める（復元で全セッションを失効済み）。
+```bash
+set -euo pipefail
+umask 077
+: "${PGHOST:?}" "${PGPORT:?}" "${PGUSER:?}" "${PGDATABASE:?}" "${BACKUP_DIR:?}" "${RESTORE_STAGE:?}"
+./scripts/verify-pg16.sh "$PGDATABASE"
+mkdir -m 700 "$RESTORE_STAGE"
+encrypted="$(python3 scripts/backup_integrity.py preflight "$BACKUP_DIR")"
+for part in db.pgdump originals.tar.gz; do
+  if [ "$encrypted" = 1 ]; then
+    openssl enc -d -aes-256-cbc -pbkdf2 -pass env:BACKUP_ENCRYPTION_KEY \
+      -in "$BACKUP_DIR/$part" -out "$RESTORE_STAGE/$part"
+  else
+    cp "$BACKUP_DIR/$part" "$RESTORE_STAGE/$part"
+  fi
+done
+# scheduler_scope 等の RLS 方針が参照するロールを、復元前に作成する。
+psql -X -v ON_ERROR_STOP=1 -1 -f deployment/postgres/roles.sql
+pg_restore --exit-on-error --no-owner --no-privileges -d "$PGDATABASE" "$RESTORE_STAGE/db.pgdump"
+psql -X -v ON_ERROR_STOP=1 -1 -f deployment/postgres/roles.sql
+python3 scripts/backup_integrity.py compare "$BACKUP_DIR" --database "$PGDATABASE" \
+  --originals "$RESTORE_STAGE/originals.tar.gz"
+# 台帳未記録のときだけ、隔離訓練で確認した --adopt-legacy-through=... を末尾へ加える。
+./scripts/migrate-catchup.sh "$PGDATABASE"
+psql -X -v ON_ERROR_STOP=1 -c 'UPDATE core.session SET revoked_at=now() WHERE revoked_at IS NULL'
+mkdir -m 700 "$RESTORE_STAGE/data"
+python3 -m tarfile --filter data -e "$RESTORE_STAGE/originals.tar.gz" "$RESTORE_STAGE/data"
+```
+
+3. 復元した原本を API・worker の実行ユーザーだけが必要な範囲で読書きできるように設定し、
+   新環境の `FUMISHIRU_DATA_DIR` をその場所に設定する。DB 認証情報と署名鍵を新環境向けに設定し、
+   API・scheduler の各接続で `psql -XqAt -v ON_ERROR_STOP=1 -f crates/store/src/readiness.sql` の
+   結果がそれぞれ `systivra_app|t`、`systivra_scheduler|t` であることを確認する。
+4. 外部受付を閉じたまま新しい Neo4j と API を起動し、正規の管理者が再ログインする。
+   各有効プロジェクトで `POST /api/v1/projects/{pid}/graph/rebuild` の SWITCHED と
+   `GET /api/v1/projects/{pid}/graph/stats` のノード数・関係数の一致、drift_rate=0 を確認する。
+   プロジェクト境界、検索、現行版と旧版の根拠・原本を確認し、保留ジョブを点検する。
+5. 承認後に worker と受付を再開し、利用者に再ログインを依頼する。復号済みダンプや一時ファイルは
+   規程に従い廃棄する。訓練専用の一時 OWNER を本番環境に登録しない。
+
+### 自動検査
+
+専用の非 root 環境で PostgreSQL 16 のサーバー・クライアント、pgvector、pg_trgm、Python、
+OpenSSL を用意する。バックアップ検査は 033/036/現行の暗号化取得・転送先の模擬照合・
+復元・移行、旧版と現行版の原本、欠損、改変、旧データ保全を確認する。実 Azure 転送とは別の検証。
+PITR は専用クラスタでの DB 検査であり、文書ストレージ込みの復旧時間ではない。
+
+```sh
+python3 scripts/test_backup_integrity.py -v
+./scripts/pitr-drill.sh
+# Docker 対応環境では 036 世代からの Neo4j・API 連携も実施
+FUMISHIRU_DOCKER_DRILL=1 python3 scripts/test_backup_integrity.py -v
+```
 
 ## 3. SSO（OIDC）
 
@@ -152,9 +259,44 @@ SELECT occurred_at, action, result, detail->>'reason'
 
 失敗の `project_id` は NULL（プロジェクト確定前）。既存の監査照会は
 プロジェクト単位のため、ログイン監査は DB / 運用ツールで参照する。
-監査は追記専用。SIEM 転送は `scripts/audit-forward.py`（カーソル付き NDJSON、
-HMAC 署名）を `deployment/systemd/fumishiru-audit-forward.timer` などで定期実行する。
-保持期間は DB の運用で決める（自動削除は未実装）。
+監査は追記専用。SIEM 転送は `scripts/audit-forward.py`（NDJSON）を
+`deployment/systemd/fumishiru-audit-forward.timer` などで定期実行する。
+送信には HTTPS と `AUDIT_WEBHOOK_SECRET`（本文の HMAC-SHA256）が必要。
+HTTP はローカル試験用の 127.0.0.1 / ::1 のみ。リダイレクトには追従しない。
+受信側で `X-Systivra-Signature` を検証し、永続化後に 2xx を返す。
+
+**転送状況の確認**：送信先 URL と DB 接続設定を指定し、
+`python3 scripts/audit-forward.py --status` を実行する。送信・配信確認の
+書き込みなしで、送信先別の `pending`（保有ログの未確認件数）、
+`oldest_pending_at`（最古の発生日時）、`oldest_pending_seconds`（経過秒）を返す。
+未確認がなければ後二者は null。これは DB に残る行だけの集計で、削除後の
+ログは確認できない。転送実行時も終了時点の同じ指標と `forwarded`、`batches`、
+`cursor` を返す。失敗時は終了コードと標準エラーを確認する。
+
+systemd / launchd の例は 5 分ごとに `--max-batches 10` を実行する。
+`AUDIT_BATCH_SIZE` の既定は 100 件なので、1 回の上限は 1,000 件。
+`--once` は 1 バッチ、上限を省略すると空になるまで実行する。最古の経過秒が
+連続して増える場合は送信先の処理能力を確認し、転送頻度・上限を調整する。
+月次削除は配信状態を自動判定しない。すべての送信先で転送が完了するまでは
+`AUDIT_RETENTION_MONTHS=0`（既定、削除しない）のまま運用する。
+
+**037 への更新手順**：タイマーを停止し、`037_identity_delivery.sql` と
+`deployment/postgres/roles.sql` を適用する。転送用ロールにはログの SELECT と
+`core.audit_delivery_receipt` の SELECT / INSERT、一時表の作成権限が必要。
+配信先は URL の SHA-256 で区別する。**受信側で (id, occurred_at) の重複排除**
+を有効にする。旧カーソルがある場合は送信先と再送範囲を確認し、最初の 1 回のみ
+`python3 scripts/audit-forward.py --once --replay-existing` を実行してから
+タイマーを再開する。旧カーソルだけでは取りこぼしを証明できないため、
+DB に残る未確認の履歴も送信対象となる。配信確認がある DB で新しい URL を
+使う場合、カーソルがなくても明示的な再送指定が必要。確認もカーソルもない
+新規構築時は、最初の転送先へ保有ログを送る。別の受信先に履歴を
+送れない場合はタイマーを再開せず、保持範囲を管理者と調整する。
+
+正常受信後に (送信先, id, occurred_at) ごとに配信確認を記録する。採番順と
+コミット順が異なる場合も未確認行を取得し、カーソルファイルは表示にのみ使う。
+受信直後の停止や並列実行では再送がありうる（少なくとも 1 回の配信を目指す方式）。
+転送の遅延を監視し、未確認行が残る月は保持期限前に保全する。配信確認の
+自動削除はないため、元ログの削除後に管理者が保存方針に従い整理する。
 
 ### SCIM（ユーザー / グループ）
 
@@ -170,9 +312,41 @@ HMAC 署名）を `deployment/systemd/fumishiru-audit-forward.timer` などで�
 }
 ```
 
-グループのメンバーと、OIDC の `groups` claim が一致すると、最も強いロールを
-`core.project_member` に付与する。グループから外しても自動降格しない。
-管理画面 `/users` でロールを変更できる（Owner のみ）。
+**044 への更新**：ディレクトリ同期を停止し、`044_directory_guard.sql` 適用後に
+新 API へ切り替える。Users / Groups とも旧 ETag は引き継がない。GET で最新版を
+読み直し、更新・削除には `If-Match`、Bulk の各操作には `version` を渡す。
+先行更新があれば 412。内容を再取得して変更を照合し、再送する。条件指定がなくても
+サーバーが読み取った版と保存時の版を比較するが、利用者が読む前後の変更までは
+検出できない。Bulk は操作単位で確定し、一括ロールバックはしない。
+
+ユーザーの `userName`、グループの `externalId` は更新時に変更しない。
+グループを改称する場合は既存の ID に対し `displayName` を更新する。作成済みの
+グループへの重複 POST は 409。対象プロジェクトを自動で決められるのは、
+削除されていないプロジェクトが全体で 1 件の場合のみ。0 件・複数件の場合は
+グループ更新（作成・削除を含む）を 409 で止め、OIDC のロール同期も停止する。
+グループごとの複数プロジェクト割り当ては未対応。アカウント停止は全体に適用する。
+
+`active=false` またはユーザー DELETE で、アカウント停止と同時にセッションと
+個人アクセストークン（PAT）を失効させる。再有効化しても失効は取り消さない。
+PAT は空の `scopes` のみ従来のユーザー権限で利用できる。限定スコープは
+未対応なので、指定済み PAT の利用は拒否する。限定利用が必要な場合、空の
+スコープに置き換えず、必要なロールだけを持つアカウントを用意する。
+ジョブの SSE は配信バッチごとに所属と認証状態を再確認し、失効時に終了する。
+受信だけではセッションのアイドル期限を延長しない。送信開始済みのバッチを
+取り消すことはできない。
+
+グループ更新と削除時は、残る SCIM 所属からロールを同一トランザクションで
+再計算する。最後のグループが消えても、SCIM 由来の一般メンバーは VIEWER
+に戻る（閲覧権限は残る。完全停止にはアカウントの無効化が必要）。
+ログイン時は OIDC の `groups` と明示的な SCIM 所属を合わせて再評価し、
+同期に失敗した場合はセッションを発行しない。OIDC のみに由来する権限は
+次回ログインで再評価する。自動同期は手動付与と既存 OWNER を上書きしない。
+OWNER の異動は事前に別の有効な OWNER を確保してから明示的に行う。
+
+管理画面 `/users` からの手動変更は有効な OWNER のみ。最後の有効な OWNER を
+降格する操作は拒否する。変更と同時に `project.member.role_changed` として
+実行者・対象・変更前後のロール・trace_id を記録する。IdP 側でのアカウント
+無効化はこの手動変更の保護と別のため、緊急用の管理者を確保しておく。
 
 ### PITR
 
@@ -243,11 +417,12 @@ SELECT id, kind, attempt, max_attempts, heartbeat_at
 
 | 状態 | 動作 |
 |---|---|
+| 心拍切れ + 取消要求あり | 残り回数によらず `CANCELLED`。再実行しない |
 | 心拍切れ + `attempt < max_attempts` | `QUEUED` に戻して再実行（`attempt` はクレーム時に +1） |
 | 心拍切れ + `attempt >= max_attempts` | `FAILED` / `error.code = WORKER_HEARTBEAT_LOST` で**止める** |
 | 心拍が新しい | 触らない（生きている job を奪わない） |
 
-回収は `core.job_event` にも残る。`/jobs/{id}/events` を見れば、状態だけが
+回収は `core.job_event` にも残る。`/api/v1/jobs/{id}/events` を見れば、状態だけが
 変わった理由まで追える（静かな状態書換えにしない）:
 
 | 回収種別 | イベント |
@@ -255,56 +430,16 @@ SELECT id, kind, attempt, max_attempts, heartbeat_at
 | `QUEUED` に戻す | `progress` / `status=QUEUED`, `phase=RECOVERED`, `reason=stalled_heartbeat` |
 | `FAILED` で止める | `error` / `status=FAILED`, `code=WORKER_HEARTBEAT_LOST`, `attempt` / `max_attempts` |
 
-実測: `PGDATABASE=<db> python3 scripts/job-recovery-eval.py`。結果は
-`data/phase8/job-recovery.json`。
-
-worker のログにも回収が出る:
-
-```text
-WARN worker::job: stalled jobs recovered requeued=1 failed=0
-INFO worker::job: job claimed job_id=1a592e0a-… kind=NOOP_RECOVERY
-ERROR worker::job: job failed … unsupported job kind: NOOP_RECOVERY
-WARN worker::job: stalled jobs recovered requeued=0 failed=1
-```
-
-```json
-{"recoverable":{"status":"FAILED","attempt":2},
- "poison":{"status":"FAILED","attempt":3,"code":"WORKER_HEARTBEAT_LOST"},
- "alive":{"status":"RUNNING","attempt":1}}
-```
-
-- `recoverable`: 回収されて再クレームされた（`attempt` 1 → 2）。kind が未対応なので
-  処理自体は失敗するが、**回収が効いたこと**は試行回数の増加で分かる。
-- `poison`: 試行を使い切っているので再キューされない。ここを `QUEUED` に戻すと、
-  プロセスごと落とす job が永久に回り続ける。
-- `alive`: 心拍が新しいので奪われない。
+回収の対象は `DOCUMENT_PARSE`、`BULK_IMPORT`、`INDEX_BUILD` に限定する。旧機能のジョブは再取得・再キューしない。
+隔離した評価用 DB でのみ `PGDATABASE=<db> python3 scripts/job-recovery-eval.py` を実行する。空入力の解析ジョブは再取得後に失敗するため、回収の成否は試行回数とイベントで判定する。実データを使った手動での状態変更はしない。
+一括取込の再開点と旧受付の移行は [運用手順](../operations/bulk-import-ja.md) を参照する。
 
 処理中は worker が `WORKER_STALE_SEC / 3` 間隔で心拍を打つ。これが無いと、
 `WORKER_STALE_SEC` を超える長い job を別 worker が「落ちた」と見なして
 **同じ job を二重に実行**する。
 
-処理中の心拍は**実測した**。`phase7-agent-loop-eval.py` が mock LLM に 4 秒の遅延を
-入れて `AGENT_RUN` をわざと長くし、`WORKER_STALE_SEC=3`（心拍 1 秒間隔）の
-worker を 2 台起動する:
-
-```json
-{"heartbeat_during_processing":{"beats":10,"status":"SUCCEEDED_WITH_ERRORS",
- "attempt":1,"workers":2}}
-```
-
-- `beats=10`: RUNNING の間に `heartbeat_at` が 10 回更新された。
-- `attempt=1`: 2 台目が「落ちた」と誤判定して再キューしなかった。
-  心拍が無ければ stale 3 秒で奪われ、`attempt=2` になっていたはず。
-- 回収側が本当に効くことは `job-recovery-eval.py` で別に実測済み。
-  2 つの実測を合わせて「心拍が新しければ奪われない／途切れれば回収される」
-  が成立する。
-
-同じティックで**承認待ちの期限切れ**も処理する。`APPROVAL_TTL_SEC`
-（既定 86400 = 24 時間）を過ぎた `PENDING` は `EXPIRED` に閉じる。
-承認は「その時点の diff を見て判断する」ものなので、古い依頼をいつまでも
-承認可能なまま置かない。`EXPIRED` への決定は 409 で拒否される。
-`PGDATABASE=<db> python3 scripts/job-recovery-eval.py` の
-`approval_expiry` で実測（`old=EXPIRED` / `fresh=PENDING`）。
+監視対象は、知識庫の取り込み・解析・索引ジョブ。旧機能のジョブは新 worker で実行しない。
+既存データを維持する更新方法は [PG16 の運用手順](../../deployment/postgres/README.md) を参照する。
 
 ## 10. 既知の制約
 
@@ -313,10 +448,6 @@ worker を 2 台起動する:
   マネージド PG（Azure / RDS）では設定権限が無く、プラットフォームの PITR を使う
   （[`deployment/azure/README.md`](../../deployment/azure/README.md) §4）。
 - Neo4j Community はオンラインバックアップを持たない。復旧は PG からの再構築。
-  clean-room はプロジェクト投影単位で検証済み（DB 全体ではない）。
-- SAML、フロントチャネル logout、SCIM の Bulk / 全属性 PATCH は未実装。
-- SCIM のグループ解除は自動降格しない（明示変更のみ）。
+  新しい隔離環境での全件グラフ再構築は、現行版の訓練結果で判定する。
+- SAML は未実装。SCIM の Bulk / PATCH は実装済みの操作・属性の範囲で利用する。
 - パスワードログインの無効化（OIDC 専用強制）は未実装。
-- 処理中の心拍は **2 worker で実測済み**。`scripts/phase7-agent-loop-eval.py` の
-  `heartbeat_during_processing` を参照（下記）。
-  実案件の 90 秒/ケース規模での多重度は未検証。

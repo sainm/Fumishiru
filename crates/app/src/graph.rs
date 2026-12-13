@@ -212,13 +212,7 @@ impl App {
             Some((nodes, relationships)) => (Some(nodes), Some(relationships)),
             None => (None, None),
         };
-        let drift_rate = match counts {
-            Some((nodes, _)) if pg_nodes > 0 => {
-                Some((pg_nodes - nodes).unsigned_abs() as f64 / pg_nodes as f64)
-            }
-            Some(_) => Some(0.0),
-            None => None,
-        };
+        let drift_rate = counts.map(|counts| graph_drift((pg_nodes, pg_relationships), counts));
         Ok(GraphStatsResponse {
             pg_nodes,
             pg_relationships,
@@ -255,6 +249,7 @@ impl App {
     ) -> Result<contracts::OntologyResponse, AppError> {
         self.require_ontology_write(auth, project).await?;
         let mut tx = self.store().begin_scoped(project).await?;
+        self.store().lock_ontology(&mut tx).await?;
         if let Some(base) = base_version_id {
             if !self.store().ontology_version_exists(&mut tx, base).await? {
                 return Err(AppError::Validation(format!(
@@ -262,7 +257,11 @@ impl App {
                 )));
             }
         }
-        let version = format!("draft-{}", Utc::now().format("%Y%m%d%H%M%S"));
+        let version = format!(
+            "draft-{}-{}",
+            Utc::now().format("%Y%m%d%H%M%S"),
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
         let (id, label) = self
             .store()
             .create_ontology_draft(&mut tx, &version, base_version_id)
@@ -345,6 +344,7 @@ impl App {
     ) -> Result<(), AppError> {
         self.require_ontology_write(auth, project).await?;
         let mut tx = self.store().begin_scoped(project).await?;
+        self.store().lock_ontology(&mut tx).await?;
         let removed = self.store().discard_ontology_draft(&mut tx).await?;
         store::commit(tx).await?;
         if !removed {
@@ -361,7 +361,16 @@ impl App {
         entity_type: contracts::OntologyEntityType,
     ) -> Result<contracts::OntologyResponse, AppError> {
         self.require_ontology_write(auth, project).await?;
+        if matches!(
+            entity_type.name.as_str(),
+            "Document" | "Sheet" | "Section" | "Region" | "Table"
+        ) {
+            return Err(AppError::Validation(
+                "文書構造の標準型は変更できません".into(),
+            ));
+        }
         let mut tx = self.store().begin_scoped(project).await?;
+        self.store().lock_ontology(&mut tx).await?;
         let Some((version_id, _label, _based_on)) = self.store().ontology_draft(&mut tx).await?
         else {
             return Err(AppError::Validation(
@@ -411,7 +420,13 @@ impl App {
         name: &str,
     ) -> Result<contracts::OntologyResponse, AppError> {
         self.require_ontology_write(auth, project).await?;
+        if matches!(name, "Document" | "Sheet" | "Section" | "Region" | "Table") {
+            return Err(AppError::Validation(
+                "文書構造の標準型は削除できません".into(),
+            ));
+        }
         let mut tx = self.store().begin_scoped(project).await?;
+        self.store().lock_ontology(&mut tx).await?;
         let Some((version_id, label, _based_on)) = self.store().ontology_draft(&mut tx).await?
         else {
             return Err(AppError::Validation(
@@ -477,7 +492,13 @@ impl App {
         relation: contracts::OntologyRelationType,
     ) -> Result<contracts::OntologyResponse, AppError> {
         self.require_ontology_write(auth, project).await?;
+        if matches!(relation.name.as_str(), "CONTAINS" | "REFERENCES") {
+            return Err(AppError::Validation(
+                "文書構造の標準型は変更できません".into(),
+            ));
+        }
         let mut tx = self.store().begin_scoped(project).await?;
+        self.store().lock_ontology(&mut tx).await?;
         let Some((version_id, label, _based_on)) = self.store().ontology_draft(&mut tx).await?
         else {
             return Err(AppError::Validation(
@@ -527,7 +548,13 @@ impl App {
         name: &str,
     ) -> Result<contracts::OntologyResponse, AppError> {
         self.require_ontology_write(auth, project).await?;
+        if matches!(name, "CONTAINS" | "REFERENCES") {
+            return Err(AppError::Validation(
+                "文書構造の標準型は削除できません".into(),
+            ));
+        }
         let mut tx = self.store().begin_scoped(project).await?;
+        self.store().lock_ontology(&mut tx).await?;
         let Some((version_id, label, _based_on)) = self.store().ontology_draft(&mut tx).await?
         else {
             return Err(AppError::Validation(
@@ -580,49 +607,58 @@ impl App {
         version: &str,
         draft: bool,
     ) -> Result<contracts::PublishOntologyResponse, AppError> {
-        let role = self
-            .role_in(auth.user_id, project)
-            .await?
-            .ok_or(AppError::NotFound(ErrorCode::NotFound))?;
-        if !Permission::OntologyPublish.access_for(role).can_write() {
-            return Err(AppError::Forbidden("ontology:publish がありません".into()));
-        }
+        self.require_ontology_write(auth, project).await?;
         let mut tx = self.store().begin_scoped(project).await?;
-        if draft {
-            // 編集した DRAFT をそのまま公開する（型編集の成果を反映）。
-            let Some((version_id, label, _based_on)) = self.store().ontology_draft(&mut tx).await?
-            else {
-                return Err(AppError::Validation("編集中の版がありません".into()));
-            };
-            let (entity_types, relation_types) =
-                self.store().ontology_types(&mut tx, version_id).await?;
+        self.store().lock_ontology(&mut tx).await?;
+        let current = self.store().ontology_draft(&mut tx).await?;
+        let (id, label) = if draft {
+            let (id, label, _) =
+                current.ok_or_else(|| AppError::Validation("編集中の版がありません".into()))?;
+            (id, label)
+        } else {
+            if current.is_some() {
+                return Err(AppError::Validation(
+                    "下書きを先に公開するか破棄してください".into(),
+                ));
+            }
+            let version = version.trim();
+            if version.is_empty() || version.chars().count() > 40 {
+                return Err(AppError::Validation("version は 1〜40 文字です".into()));
+            }
+            if self.store().ontology_label_exists(&mut tx, version).await? {
+                return Err(AppError::Validation("同じ版名が既にあります".into()));
+            }
             self.store()
-                .promote_ontology_draft(&mut tx, version_id, auth.user_id.0)
-                .await?;
-            store::commit(tx).await?;
-            let entity_count = entity_types.as_array().map_or(0, Vec::len) as i64;
-            let relation_count = relation_types.as_array().map_or(0, Vec::len) as i64;
-            return Ok(contracts::PublishOntologyResponse {
-                version: label,
-                status: "PUBLISHED".into(),
-                entity_types: entity_count,
-                relation_types: relation_count,
-            });
-        }
-        let version = version.trim();
-        if version.is_empty() || version.chars().count() > 40 {
-            return Err(AppError::Validation("version は 1〜40 文字です".into()));
-        }
-        let (entity_types, relation_types) = self
-            .store()
-            .publish_ontology(&mut tx, version, auth.user_id.0)
+                .create_ontology_draft(&mut tx, version, None)
+                .await?
+        };
+        let (entities, relations) = self.store().ontology_types(&mut tx, id).await?;
+        self.store()
+            .promote_ontology_draft(&mut tx, id, auth.user_id.0)
+            .await?;
+        self.store()
+            .append_audit(
+                &mut tx,
+                &store::AuditDraft {
+                    project_id: Some(project.0),
+                    actor_type: "USER".into(),
+                    actor_id: auth.user_id.to_string(),
+                    action: "graph.ontology.publish".into(),
+                    target_type: Some("ontology_version".into()),
+                    target_id: Some(id.to_string()),
+                    result: "SUCCESS".into(),
+                    input_digest: None,
+                    detail: serde_json::json!({"version": label, "draft": draft}),
+                    trace_id: None,
+                },
+            )
             .await?;
         store::commit(tx).await?;
         Ok(contracts::PublishOntologyResponse {
-            version: version.to_string(),
+            version: label,
             status: "PUBLISHED".into(),
-            entity_types,
-            relation_types,
+            entity_types: entities.as_array().map_or(0, Vec::len) as i64,
+            relation_types: relations.as_array().map_or(0, Vec::len) as i64,
         })
     }
 
@@ -638,20 +674,6 @@ impl App {
         if !Permission::ProviderManage.access_for(role).can_write() {
             return Err(AppError::Forbidden("provider:manage がありません".into()));
         }
-        let mut tx = self.store().begin_scoped(project).await?;
-        let base_seq = self.store().graph_outbox_head_seq(&mut tx).await?;
-        let (pg_nodes, pg_relationships) = self
-            .store()
-            .graph_project_counts(&mut tx, project.0)
-            .await?;
-        let build_id = Uuid::new_v4();
-        let short = build_id.simple().to_string()[..8].to_owned();
-        let shadow_label = format!("Entity__{short}");
-        self.store()
-            .create_projection_build(&mut tx, build_id, project.0, &shadow_label, base_seq)
-            .await?;
-        store::commit(tx).await?;
-
         let projector = neo4j_projector().ok_or_else(|| {
             AppError::CapabilityUnsupported("Neo4j projector が設定されていません".into())
         })?;
@@ -659,148 +681,241 @@ impl App {
             .ensure_schema()
             .await
             .map_err(|e| AppError::Validation(e.to_string()))?;
-        let batch = std::env::var("GRAPH_REBUILD_BATCH")
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(1_000)
-            .clamp(1, 5_000);
-        let delay_ms = std::env::var("GRAPH_REBUILD_STEP_DELAY_MS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
-
-        let mut entity_count = 0i64;
-        let mut after_id = Uuid::nil();
-        loop {
-            if self.rebuild_aborted(project, build_id).await? {
-                let _ = projector
-                    .delete_label(&project.0.to_string(), &shadow_label)
-                    .await;
-                return Ok(contracts::GraphRebuildResponse {
-                    entities: entity_count,
-                    relationships: 0,
-                    build_id,
-                    status: "ABORTED".into(),
-                    drift_rate: 0.0,
-                    previous_entities: pg_nodes,
-                    previous_relationships: pg_relationships,
-                });
-            }
-            let mut tx = self.store().begin_scoped(project).await?;
-            let page = self
-                .store()
-                .graph_entities_page(&mut tx, project.0, after_id, batch)
-                .await?;
-            store::commit(tx).await?;
-            if page.is_empty() {
-                break;
-            }
-            let rows = page
-                .iter()
-                .map(|entity| engine_graph::EntityProjection {
-                    entity_id: entity.id,
-                    uid: format!("{}:{}", project.0, entity.id),
-                    project_id: project.0,
-                    entity_type: entity.entity_type.clone(),
-                    natural_key: entity.natural_key.clone(),
-                    name: entity.name.clone(),
-                    qualified_name: entity.qualified_name.clone(),
-                    revision: entity.revision.clone(),
-                    resolution: entity.resolution.clone(),
-                    seq: entity.projection_seq,
-                })
-                .collect::<Vec<_>>();
-            projector
-                .apply_entities_as(&shadow_label, &rows)
-                .await
-                .map_err(|e| AppError::Validation(e.to_string()))?;
-            entity_count += page.len() as i64;
-            after_id = page.last().map(|entity| entity.id).unwrap_or(after_id);
-            if delay_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            }
+        let mut guard = self.store().begin_scoped(project).await?;
+        if !self
+            .store()
+            .try_projection_lock(&mut guard, project.0)
+            .await?
+        {
+            return Err(AppError::Validation(
+                "このプロジェクトは投影中です。完了後に再試行してください".into(),
+            ));
         }
-
-        let mut relationship_count = 0i64;
-        after_id = Uuid::nil();
-        loop {
-            if self.rebuild_aborted(project, build_id).await? {
-                let _ = projector
-                    .delete_label(&project.0.to_string(), &shadow_label)
-                    .await;
-                return Ok(contracts::GraphRebuildResponse {
-                    entities: entity_count,
-                    relationships: relationship_count,
-                    build_id,
-                    status: "ABORTED".into(),
-                    drift_rate: 0.0,
-                    previous_entities: pg_nodes,
-                    previous_relationships: pg_relationships,
-                });
-            }
-            let mut tx = self.store().begin_scoped(project).await?;
-            let page = self
-                .store()
-                .graph_relationships_page(&mut tx, project.0, after_id, batch)
-                .await?;
-            store::commit(tx).await?;
-            if page.is_empty() {
-                break;
-            }
-            let mut by_type: BTreeMap<String, Vec<engine_graph::RelationshipProjection>> =
-                BTreeMap::new();
-            for relationship in &page {
-                by_type
-                    .entry(relationship.rel_type.clone())
-                    .or_default()
-                    .push(engine_graph::RelationshipProjection {
-                        rel_id: relationship.id,
-                        src_uid: format!("{}:{}", project.0, relationship.src_id),
-                        dst_uid: format!("{}:{}", project.0, relationship.dst_id),
-                        project_id: project.0,
-                        resolution: relationship.resolution.clone(),
-                        confidence: relationship.confidence,
-                        revision: relationship.revision.clone(),
-                        seq: relationship.projection_seq,
-                    });
-            }
-            for (rel_type, rows) in by_type {
-                projector
-                    .apply_relationships_as(&shadow_label, &rel_type, &rows)
-                    .await
-                    .map_err(|e| AppError::Validation(e.to_string()))?;
-            }
-            relationship_count += page.len() as i64;
-            after_id = page
-                .last()
-                .map(|relationship| relationship.id)
-                .unwrap_or(after_id);
-            if delay_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-            }
-        }
-
+        let mut snapshot = self.store().begin_graph_snapshot(project).await?;
+        let base_seq = self
+            .store()
+            .graph_outbox_head_seq(&mut snapshot, project.0)
+            .await?;
+        let (pg_nodes, pg_relationships) = self
+            .store()
+            .graph_project_counts(&mut snapshot, project.0)
+            .await?;
+        let build_id = Uuid::new_v4();
+        let shadow_label = format!("Entity__{}", build_id.simple());
+        let old_label = format!("Entity__old_{}", build_id.simple());
         let mut tx = self.store().begin_scoped(project).await?;
         self.store()
-            .update_projection_build(
-                &mut tx,
-                build_id,
-                "VERIFYING",
-                entity_count,
-                relationship_count,
-                None,
-            )
+            .create_projection_build(&mut tx, build_id, project.0, &shadow_label, base_seq)
             .await?;
         store::commit(tx).await?;
 
-        let (shadow_nodes, shadow_relationships) = projector
-            .count_label(&project.0.to_string(), &shadow_label)
-            .await
-            .map_err(|e| AppError::Validation(e.to_string()))?;
-        let diff =
-            (pg_nodes - shadow_nodes).abs() + (pg_relationships - shadow_relationships).abs();
-        let drift_rate = diff as f64 / 1_000.0;
-        if diff > 0 || drift_rate > 0.001 {
+        let mut entity_count = 0i64;
+        let mut relationship_count = 0i64;
+        let mut observed_drift = None;
+        let aborted = |entities, relationships| contracts::GraphRebuildResponse {
+            entities,
+            relationships,
+            build_id,
+            status: "ABORTED".into(),
+            drift_rate: 0.0,
+            previous_entities: pg_nodes,
+            previous_relationships: pg_relationships,
+        };
+        let result: Result<contracts::GraphRebuildResponse, AppError> = async {
+            let batch = std::env::var("GRAPH_REBUILD_BATCH")
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+                .unwrap_or(1_000)
+                .clamp(1, 5_000);
+            let delay_ms = std::env::var("GRAPH_REBUILD_STEP_DELAY_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+
+            let mut after_id = Uuid::nil();
+            loop {
+                if self.rebuild_aborted(project, build_id).await? {
+                    return Ok(aborted(entity_count, relationship_count));
+                }
+                let page = self
+                    .store()
+                    .graph_entities_page(&mut snapshot, project.0, after_id, batch)
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
+                let rows = page
+                    .iter()
+                    .map(|entity| engine_graph::EntityProjection {
+                        entity_id: entity.id,
+                        uid: format!("{}:{}", project.0, entity.id),
+                        project_id: project.0,
+                        entity_type: entity.entity_type.clone(),
+                        natural_key: entity.natural_key.clone(),
+                        name: entity.name.clone(),
+                        qualified_name: entity.qualified_name.clone(),
+                        revision: entity.revision.clone(),
+                        resolution: entity.resolution.clone(),
+                        seq: entity.projection_seq,
+                    })
+                    .collect::<Vec<_>>();
+                projector
+                    .apply_entities_as(&shadow_label, &rows)
+                    .await
+                    .map_err(|e| AppError::Validation(e.to_string()))?;
+                entity_count += page.len() as i64;
+                after_id = page.last().map(|entity| entity.id).unwrap_or(after_id);
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+            }
+
+            after_id = Uuid::nil();
+            loop {
+                if self.rebuild_aborted(project, build_id).await? {
+                    return Ok(aborted(entity_count, relationship_count));
+                }
+                let page = self
+                    .store()
+                    .graph_relationships_page(&mut snapshot, project.0, after_id, batch)
+                    .await?;
+                if page.is_empty() {
+                    break;
+                }
+                let mut by_type: BTreeMap<String, Vec<engine_graph::RelationshipProjection>> =
+                    BTreeMap::new();
+                for relationship in &page {
+                    by_type
+                        .entry(relationship.rel_type.clone())
+                        .or_default()
+                        .push(engine_graph::RelationshipProjection {
+                            rel_id: relationship.id,
+                            src_uid: format!("{}:{}", project.0, relationship.src_id),
+                            dst_uid: format!("{}:{}", project.0, relationship.dst_id),
+                            project_id: project.0,
+                            resolution: relationship.resolution.clone(),
+                            confidence: relationship.confidence,
+                            revision: relationship.revision.clone(),
+                            seq: relationship.projection_seq,
+                        });
+                }
+                for (rel_type, rows) in by_type {
+                    projector
+                        .apply_relationships_as(&shadow_label, &rel_type, &rows)
+                        .await
+                        .map_err(|e| AppError::Validation(e.to_string()))?;
+                }
+                relationship_count += page.len() as i64;
+                after_id = page
+                    .last()
+                    .map(|relationship| relationship.id)
+                    .unwrap_or(after_id);
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+            }
+
+            store::commit(snapshot).await?;
+            let mut tx = self.store().begin_scoped(project).await?;
+            if !self
+                .store()
+                .update_projection_build(
+                    &mut tx,
+                    build_id,
+                    "VERIFYING",
+                    entity_count,
+                    relationship_count,
+                    None,
+                )
+                .await?
+            {
+                return Ok(aborted(entity_count, relationship_count));
+            }
+            store::commit(tx).await?;
+            let expected = (pg_nodes, pg_relationships);
+            let project_key = project.0.to_string();
+            let shadow = projector
+                .count_label(&project_key, &shadow_label)
+                .await
+                .map_err(|e| AppError::Validation(e.to_string()))?;
+            let drift_rate = graph_drift(expected, shadow);
+            observed_drift = Some(drift_rate);
+            // 切替直前に公開と競合させない。取消は READY の行ロックを待ち、
+            // 先に ABORTED が確定した場合には一切切り替えない。
+            let mut tx = self.store().begin_scoped(project).await?;
+            self.store()
+                .lock_index_publication(&mut tx, project.0)
+                .await?;
+            if !self
+                .store()
+                .update_projection_build(
+                    &mut tx,
+                    build_id,
+                    "READY",
+                    entity_count,
+                    relationship_count,
+                    observed_drift,
+                )
+                .await?
+            {
+                return Ok(aborted(entity_count, relationship_count));
+            }
+            if shadow != expected
+                || self
+                    .store()
+                    .graph_outbox_head_seq(&mut tx, project.0)
+                    .await?
+                    != base_seq
+                || self
+                    .store()
+                    .graph_project_counts(&mut tx, project.0)
+                    .await?
+                    != expected
+            {
+                return Err(AppError::Validation("構築中に正本が更新されたか、検証件数が一致しません。旧投影を維持しました。再試行してください".into()));
+            }
+            projector
+                .switch_label(&project_key, &shadow_label, &old_label, expected)
+                .await
+                .map_err(|e| AppError::Validation(e.to_string()))?;
+            let live = projector
+                .count_label(&project_key, "Entity")
+                .await
+                .map_err(|e| AppError::Validation(e.to_string()))?;
+            if live != expected {
+                observed_drift = Some(graph_drift(expected, live));
+                return Err(AppError::Validation(format!(
+                    "切替後の件数が一致しません。旧投影 {old_label} を保持しています"
+                )));
+            }
+            if !self
+                .store()
+                .update_projection_build(
+                    &mut tx,
+                    build_id,
+                    "SWITCHED",
+                    entity_count,
+                    relationship_count,
+                    observed_drift,
+                )
+                .await?
+            {
+                return Err(AppError::Validation("投影状態を確定できません".into()));
+            }
+            store::commit(tx).await?;
+            // 更新は通常の Outbox でのみ反映。再構築中に別経路で再生しない。
+            let _ = projector.delete_label(&project_key, &old_label).await;
+            Ok(contracts::GraphRebuildResponse {
+                entities: entity_count,
+                relationships: relationship_count,
+                build_id,
+                status: "SWITCHED".into(),
+                drift_rate,
+                previous_entities: pg_nodes,
+                previous_relationships: pg_relationships,
+            })
+        }.await;
+        if !matches!(&result, Ok(r) if r.status == "SWITCHED") {
             let _ = projector
                 .delete_label(&project.0.to_string(), &shadow_label)
                 .await;
@@ -812,71 +927,13 @@ impl App {
                     "FAILED",
                     entity_count,
                     relationship_count,
-                    Some(drift_rate),
+                    observed_drift,
                 )
                 .await?;
             store::commit(tx).await?;
-            return Err(AppError::Validation(format!(
-                "検証で差分 {diff} 件（drift {drift_rate:.5}）。切替を中止しました"
-            )));
         }
-
-        let old_label = format!("Entity__old_{short}");
-        projector
-            .switch_label(&project.0.to_string(), &shadow_label, &old_label)
-            .await
-            .map_err(|e| AppError::Validation(e.to_string()))?;
-        let _ = projector
-            .delete_label(&project.0.to_string(), &old_label)
-            .await;
-
-        let mut replay_seq = base_seq;
-        loop {
-            let mut tx = self.store().begin_scoped(project).await?;
-            let events = self
-                .store()
-                .graph_events_after(&mut tx, project.0, replay_seq, 500)
-                .await?;
-            store::commit(tx).await?;
-            if events.is_empty() {
-                break;
-            }
-            for event in &events {
-                projector
-                    .apply(&event.event_type, &event.payload, event.seq, event.event_id)
-                    .await
-                    .map_err(|e| AppError::Validation(e.to_string()))?;
-                replay_seq = event.seq;
-            }
-        }
-
-        let mut tx = self.store().begin_scoped(project).await?;
-        let head_seq = self.store().graph_outbox_head_seq(&mut tx).await?;
-        self.store()
-            .update_projection_build(
-                &mut tx,
-                build_id,
-                "SWITCHED",
-                entity_count,
-                relationship_count,
-                Some(drift_rate),
-            )
-            .await?;
-        store::commit(tx).await?;
-        projector
-            .apply_projection_state(project.0, head_seq, build_id)
-            .await
-            .map_err(|e| AppError::Validation(e.to_string()))?;
-
-        Ok(contracts::GraphRebuildResponse {
-            entities: entity_count,
-            relationships: relationship_count,
-            build_id,
-            status: "SWITCHED".into(),
-            drift_rate,
-            previous_entities: pg_nodes,
-            previous_relationships: pg_relationships,
-        })
+        store::commit(guard).await?;
+        result
     }
 
     async fn rebuild_aborted(&self, project: ProjectId, build_id: Uuid) -> Result<bool, AppError> {
@@ -942,9 +999,11 @@ impl App {
             .count_project(&project.0.to_string())
             .await
             .map_err(|e| AppError::Validation(e.to_string()))?;
-        let diff = (pg_nodes - neo4j_nodes).abs() + (pg_relationships - neo4j_relationships).abs();
-        let drift_rate = diff as f64 / 1_000.0;
-        let degraded = diff > 0 || drift_rate > 0.001;
+        let drift_rate = graph_drift(
+            (pg_nodes, pg_relationships),
+            (neo4j_nodes, neo4j_relationships),
+        );
+        let degraded = drift_rate > 0.0;
         let mut tx = self.store().begin_scoped(project).await?;
         self.store()
             .insert_projection_drift(
@@ -1013,6 +1072,11 @@ impl App {
     }
 }
 
+fn graph_drift(pg: (i64, i64), neo: (i64, i64)) -> f64 {
+    let total = pg.0.max(neo.0) as f64 + pg.1.max(neo.1) as f64;
+    (pg.0.abs_diff(neo.0) as f64 + pg.1.abs_diff(neo.1) as f64) / total.max(1.0)
+}
+
 fn entity(row: store::GraphEntityRow) -> GraphEntity {
     GraphEntity {
         id: row.id,
@@ -1047,7 +1111,9 @@ fn neo4j_projector() -> Option<engine_graph::Neo4jProjector> {
     }
     let uri = std::env::var("NEO4J_URI").unwrap_or_else(|_| "bolt://localhost:7687".to_string());
     let user = std::env::var("NEO4J_USER").unwrap_or_else(|_| "neo4j".to_string());
-    let password = std::env::var("NEO4J_PASSWORD").unwrap_or_else(|_| "neo4j".to_string());
+    let password = std::env::var("NEO4J_PASSWORD")
+        .ok()
+        .filter(|v| !v.is_empty())?;
     let database = std::env::var("NEO4J_DATABASE").unwrap_or_else(|_| "neo4j".to_string());
     engine_graph::Neo4jProjector::new(&uri, &user, &password, &database).ok()
 }
@@ -1300,4 +1366,12 @@ mod relation_tests {
         )
         .is_err());
     }
+}
+
+#[test]
+fn drift_accounts_for_missing_edges_and_empty_graphs() {
+    assert_eq!(graph_drift((0, 0), (0, 0)), 0.0);
+    assert_eq!(graph_drift((0, 0), (2, 1)), 1.0);
+    assert_eq!(graph_drift((9_000, 1_000), (9_000, 999)), 0.0001);
+    assert_eq!(graph_drift((1, 1), (2, 0)), 2.0 / 3.0);
 }

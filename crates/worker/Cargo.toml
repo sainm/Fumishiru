@@ -10,16 +10,10 @@ description = "ジョブ取得、実行、再試行、心拍。"
 domain.workspace = true
 contracts.workspace = true
 app.workspace = true
-runtime.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 thiserror.workspace = true
-chardetng.workspace = true
-encoding_rs.workspace = true
-tree-sitter.workspace = true
-tree-sitter-java.workspace = true
-tree-sitter-html.workspace = true
 zip.workspace = true
 quick-xml.workspace = true
 sha2.workspace = true
@@ -32,7 +26,6 @@ serde_json.workspace = true
 base64.workspace = true
 engine-rag.workspace = true
 engine-graph.workspace = true
-engine-code.workspace = true
 
 [[bin]]
 name = "fumishiru-worker"

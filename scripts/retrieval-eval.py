@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Retrieval Engine（Phase 2）の受入。
 
-  FUMISHIRU_BASE_URL=http://127.0.0.1:18086 PGDATABASE=systivra_phase6_verify \
+  FUMISHIRU_BASE_URL=http://127.0.0.1:18086 PGDATABASE=fumishiru_verify \
     python3 scripts/retrieval-eval.py
 
 確かめること:
@@ -166,19 +166,19 @@ def main() -> int:
     assert retrieval["strategy_reason"], "理由が空"
     report["auto_strategy"] = retrieval["selected_strategy"]
 
-    # ── 3a. 影響を問う質問は CROSS_DOCUMENT で実行される（Phase 3 で実装済み）
-    status, impact = call(
+    # ── 3a. 文書比較の質問は CROSS_DOCUMENT で実行される（Phase 3 で実装済み）
+    status, compared = call(
         "POST",
         f"/projects/{PROJECT}/retrieval:query",
-        {"query": "入力チェックを変えたら影響は？", "top_k": 3},
+        {"query": "入力チェックを文書間で比較", "top_k": 3},
     )
     assert status == 200, status
-    assert impact["selected_strategy"] == "CROSS_DOCUMENT", impact["selected_strategy"]
+    assert compared["selected_strategy"] == "CROSS_DOCUMENT", compared["selected_strategy"]
     assert not any(
         item.startswith("strategy_not_implemented:CROSS_DOCUMENT")
-        for item in impact["degraded"]
-    ), impact["degraded"]
-    assert any(stage["stage"] == "graph" for stage in impact["stages"]), impact["stages"]
+        for item in compared["degraded"]
+    ), compared["degraded"]
+    assert any(stage["stage"] == "graph" for stage in compared["stages"]), compared["stages"]
     report["cross_document_selected"] = True
 
     # ── 3b. 未実装の戦略（HIERARCHICAL）は別物を返さず明示する
@@ -216,7 +216,7 @@ def main() -> int:
     assert retrieval["context"]["tokens"] > 0
     report["trace"] = {"runs": len(runs["items"]), "stages": [s["stage"] for s in stages]}
 
-    database = os.environ.get("PGDATABASE", "systivra_phase6_verify")
+    database = os.environ.get("PGDATABASE", "fumishiru_verify")
     report["cross_document"] = phase3(database)
 
     report["degraded"] = retrieval["degraded"]

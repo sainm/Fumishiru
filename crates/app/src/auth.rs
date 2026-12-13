@@ -22,6 +22,7 @@ pub struct Authenticated {
     pub via: Credential,
     /// Cookie セッションの ID。PAT は `None`。
     pub session_id: Option<Uuid>,
+    token_id: Option<Uuid>,
 }
 
 /// 認証手段。監査ログの `actor_type` とは別物（どちらも `USER`）。
@@ -43,6 +44,7 @@ impl Authenticated {
             display_name: String::new(),
             via: Credential::Session,
             session_id: None,
+            token_id: None,
         }
     }
 }
@@ -61,6 +63,12 @@ pub struct AuthAudit<'a> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
+    #[error("directory synchronization requires exactly one active project")]
+    DirectoryScope,
+    #[error("resource version changed")]
+    VersionChanged,
+    #[error("directory resource already exists")]
+    Duplicate,
     #[error("store error: {0}")]
     Store(#[from] store::StoreError),
 }
@@ -105,6 +113,7 @@ impl App {
             display_name: user.display_name,
             via: Credential::Session,
             session_id: None,
+            token_id: None,
         }))
     }
 
@@ -250,6 +259,7 @@ impl App {
                     display_name: u.display_name,
                     via: Credential::Session,
                     session_id: Some(session),
+                    token_id: None,
                 })
             }
             _ => None,
@@ -294,7 +304,32 @@ impl App {
             display_name: user.display_name,
             via: Credential::Token,
             session_id: None,
+            token_id: Some(token.id),
         }))
+    }
+
+    /// 長時間接続は本人の認証状態を更新するが、受信だけで idle 期限を延長しない。
+    pub async fn stream_credential_live(
+        &self,
+        auth: &Authenticated,
+        idle_seconds: Option<i64>,
+    ) -> Result<bool, AuthError> {
+        let mut tx = self.store().begin_unscoped().await?;
+        let live = match (auth.via, auth.session_id, auth.token_id) {
+            (Credential::Session, Some(id), None) => {
+                self.store()
+                    .session_is_live(&mut tx, id, auth.user_id, idle_seconds)
+                    .await?
+            }
+            (Credential::Token, None, Some(id)) => {
+                self.store()
+                    .token_is_live(&mut tx, id, auth.user_id)
+                    .await?
+            }
+            _ => false,
+        };
+        store::commit(tx).await?;
+        Ok(live)
     }
 
     /// OIDC の (issuer, subject) から身元を組み立てる。
@@ -325,6 +360,7 @@ impl App {
             display_name: u.display_name,
             via: Credential::Session,
             session_id: None,
+            token_id: None,
         }))
     }
 

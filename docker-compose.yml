@@ -4,7 +4,7 @@
 
 services:
   db:
-    image: pgvector/pgvector:pg18
+    image: pgvector/pgvector:pg16
     environment:
       POSTGRES_DB: systivra
       POSTGRES_USER: postgres
@@ -14,6 +14,7 @@ services:
     ports:
       - "127.0.0.1:15432:5432"
     volumes:
+      # PostgreSQL 16 専用。別メジャーのボリュームを割り当てない。
       - pgdata:/var/lib/postgresql/data
       # 初回起動時だけ流れる。順序はファイル名順。
       # **roles.sql は必ず最後**：DDL の後で権限を設定する。
@@ -24,14 +25,16 @@ services:
       - ./migrations:/migrations:ro
       - ./deployment/postgres/init/10-apply-migrations.sh:/docker-entrypoint-initdb.d/10-apply-migrations.sh:ro
       - ./deployment/postgres/roles.sql:/docker-entrypoint-initdb.d/90_roles.sql:ro
+      - ./crates/store/src/readiness.sql:/readiness.sql:ro
     healthcheck:
       # 一時 init サーバー（Unix ソケットのみ）や旧スキーマを ready にしない。
       test:
         - CMD-SHELL
         - >-
-          psql -h 127.0.0.1 -U systivra_app -d systivra -v ON_ERROR_STOP=1 -q
-          -c 'SELECT 1 FROM corpus.retrieval_run LIMIT 0'
-          -c 'SELECT 1 FROM corpus.chunk_relation LIMIT 0'
+          for role in systivra_app systivra_scheduler; do
+            result=$$(psql -XqAt -h 127.0.0.1 -U "$$role" -d systivra -v ON_ERROR_STOP=1 -f /readiness.sql) || exit 1;
+            [ "$$result" = "$$role|t" ] || exit 1;
+          done
       interval: 3s
       timeout: 3s
       retries: 20

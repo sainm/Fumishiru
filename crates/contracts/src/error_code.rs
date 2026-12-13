@@ -22,6 +22,7 @@ pub enum ErrorCode {
     NotFoundJob,
     ConflictRevisionSuperseded,
     ConflictAlreadyImported,
+    ConflictIdempotencyKey,
     ConflictJobTerminal,
     CapabilityUnsupported,
     ProviderTimeout,
@@ -30,8 +31,6 @@ pub enum ErrorCode {
     JobCancelled,
     EvidenceQuoteMismatch,
     SchemaViolation,
-    AgentCapabilityDenied,
-    PolicyApprovalRequired,
     Internal,
 }
 
@@ -51,6 +50,7 @@ impl ErrorCode {
             Self::NotFoundJob => "NOT_FOUND_JOB",
             Self::ConflictRevisionSuperseded => "CONFLICT_REVISION_SUPERSEDED",
             Self::ConflictAlreadyImported => "CONFLICT_ALREADY_IMPORTED",
+            Self::ConflictIdempotencyKey => "CONFLICT_IDEMPOTENCY_KEY",
             Self::ConflictJobTerminal => "CONFLICT_JOB_TERMINAL",
             Self::CapabilityUnsupported => "CAPABILITY_UNSUPPORTED",
             Self::ProviderTimeout => "PROVIDER_TIMEOUT",
@@ -59,8 +59,6 @@ impl ErrorCode {
             Self::JobCancelled => "JOB_CANCELLED",
             Self::EvidenceQuoteMismatch => "EVIDENCE_QUOTE_MISMATCH",
             Self::SchemaViolation => "SCHEMA_VIOLATION",
-            Self::AgentCapabilityDenied => "AGENT_CAPABILITY_DENIED",
-            Self::PolicyApprovalRequired => "POLICY_APPROVAL_REQUIRED",
             Self::Internal => "INTERNAL",
         }
     }
@@ -74,7 +72,6 @@ impl ErrorCode {
             Self::AuthRateLimited => 429,
             Self::AuthLogoutTokenInvalid => 400,
             Self::ForbiddenProjectScope => 403,
-            Self::AgentCapabilityDenied => 403,
             Self::NotFound
             | Self::NotFoundDocument
             | Self::NotFoundChunk
@@ -82,13 +79,13 @@ impl ErrorCode {
             | Self::NotFoundJob => 404,
             Self::ConflictRevisionSuperseded => 409,
             Self::ConflictAlreadyImported => 409,
+            Self::ConflictIdempotencyKey => 409,
             Self::ConflictJobTerminal => 409,
             Self::CapabilityUnsupported => 409,
             Self::JobCancelled => 410,
             Self::BudgetExceeded => 422,
             Self::EvidenceQuoteMismatch => 422,
             Self::SchemaViolation => 422,
-            Self::PolicyApprovalRequired => 423,
             Self::ProviderRateLimited => 429,
             Self::ProviderTimeout => 503,
             Self::Internal => 500,
@@ -119,6 +116,7 @@ impl ErrorCode {
             Self::NotFoundJob => "Job not found",
             Self::ConflictRevisionSuperseded => "Conflict",
             Self::ConflictAlreadyImported => "Already imported",
+            Self::ConflictIdempotencyKey => "Idempotency key belongs to a different request",
             Self::ConflictJobTerminal => "Job already finished",
             Self::CapabilityUnsupported => "Capability unsupported",
             Self::ProviderTimeout => "Upstream timeout",
@@ -127,8 +125,6 @@ impl ErrorCode {
             Self::JobCancelled => "Job cancelled",
             Self::EvidenceQuoteMismatch => "Evidence quote mismatch",
             Self::SchemaViolation => "Schema violation",
-            Self::AgentCapabilityDenied => "Capability denied",
-            Self::PolicyApprovalRequired => "Approval required",
             Self::Internal => "Internal error",
         }
     }
@@ -156,7 +152,6 @@ mod tests {
         assert_eq!(ErrorCode::JobCancelled.status(), 410);
         assert_eq!(ErrorCode::ConflictJobTerminal.status(), 409);
         assert_eq!(ErrorCode::EvidenceQuoteMismatch.status(), 422);
-        assert_eq!(ErrorCode::PolicyApprovalRequired.status(), 423);
         assert_eq!(ErrorCode::ProviderRateLimited.status(), 429);
         assert_eq!(ErrorCode::ProviderTimeout.status(), 503);
     }

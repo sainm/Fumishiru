@@ -176,7 +176,13 @@ pub(crate) async fn list_document_revisions(
         ("did" = uuid::Uuid, Path, description = "Document ID"),
         ("rid" = uuid::Uuid, Path, description = "Revision ID")
     ),
-    responses((status = 200, description = "Revision content"), (status = 404, body = contracts::Problem))
+    responses((status = 200, description = "Original bytes with the stored media type", content(
+        (inline(crate::openapi::Binary) = "application/pdf"),
+        (inline(crate::openapi::Binary) = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        (inline(crate::openapi::Binary) = "application/vnd.ms-excel.sheet.macroEnabled.12"),
+        (inline(crate::openapi::Binary) = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        (inline(crate::openapi::Binary) = "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+    )), (status = 400, body = contracts::Problem), (status = 404, body = contracts::Problem))
 )]
 pub(crate) async fn revision_content(
     State(state): State<ApiState>,
@@ -357,7 +363,13 @@ pub(crate) async fn detail(
     get,
     path = "/api/v1/documents/{did}/content",
     params(("did" = uuid::Uuid, Path, description = "Document ID")),
-    responses((status = 200, description = "PDF bytes"), (status = 404, body = contracts::Problem))
+    responses((status = 200, description = "Original bytes with the stored media type", content(
+        (inline(crate::openapi::Binary) = "application/pdf"),
+        (inline(crate::openapi::Binary) = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        (inline(crate::openapi::Binary) = "application/vnd.ms-excel.sheet.macroEnabled.12"),
+        (inline(crate::openapi::Binary) = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        (inline(crate::openapi::Binary) = "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+    )), (status = 400, body = contracts::Problem), (status = 404, body = contracts::Problem))
 )]
 pub(crate) async fn content(
     State(state): State<ApiState>,
@@ -468,7 +480,7 @@ pub(crate) async fn chunks(
         ("rid" = uuid::Uuid, Path, description = "Revision ID"),
         ("Idempotency-Key" = Option<String>, Header, description = "Idempotency key")
     ),
-    responses((status = 202, body = contracts::ParseAcceptedResponse), (status = 404, body = contracts::Problem))
+    responses((status = 202, body = contracts::ParseAcceptedResponse), (status = 409, body = contracts::Problem), (status = 404, body = contracts::Problem))
 )]
 pub(crate) async fn parse(
     State(state): State<ApiState>,

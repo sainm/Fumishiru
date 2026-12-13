@@ -47,8 +47,8 @@ impl App {
             .find_job(&mut tx, job_id.0)
             .await?
             .ok_or(AppError::NotFound(ErrorCode::NotFoundJob))?;
-        let permission = if job.kind == "AGENT_RUN" {
-            Permission::AgentRun
+        let permission = if job.kind == "INDEX_BUILD" {
+            Permission::ProviderManage
         } else {
             Permission::DocumentIngest
         };
@@ -61,12 +61,13 @@ impl App {
             .await?
             .ok_or(AppError::Conflict(ErrorCode::ConflictJobTerminal))?;
         if outcome == store::CancelOutcome::Immediate && job.kind == "DOCUMENT_PARSE" {
-            if let Some(run_id) = job
-                .input
-                .get("parse_run_id")
-                .and_then(Value::as_str)
-                .and_then(|value| Uuid::parse_str(value).ok())
-            {
+            if let Ok(target) = crate::ParseTarget::from_job(&job) {
+                // A recovered attempt can be queued *after* staging pages. No
+                // worker will run again to release its ownership after cancel.
+                let run_id = target.parse_run_id.0;
+                self.store()
+                    .discard_parse_stage(&mut tx, target.revision_id.0, run_id)
+                    .await?;
                 self.store()
                     .update_parse_run(
                         &mut tx,
@@ -100,27 +101,13 @@ impl App {
             .find_job(&mut tx, job_id.0)
             .await?
             .ok_or(AppError::NotFound(ErrorCode::NotFoundJob))?;
-        store::commit(tx).await?;
-        if outcome == store::CancelOutcome::Immediate {
-            let input_uuid = |key: &str| {
-                job.input
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .and_then(|value| Uuid::parse_str(value).ok())
-            };
-            if job.kind == "INDEX_BUILD" {
-                if let Some(build_id) = input_uuid("build_id") {
-                    let _ = self
-                        .fail_index_build(project, build_id, "cancelled by user")
-                        .await;
-                }
-            }
-            if job.kind == "AGENT_RUN" {
-                if let Some(run_id) = input_uuid("run_id") {
-                    let _ = self.cancel_agent_run_from_job(project, run_id).await;
-                }
+        if outcome == store::CancelOutcome::Immediate && job.kind == "INDEX_BUILD" {
+            if let Some(build_id) = index_build_id(&job) {
+                self.fail_index_build_in(&mut tx, build_id, "cancelled by user")
+                    .await?;
             }
         }
+        store::commit(tx).await?;
         Ok(job_response(&job))
     }
 
@@ -138,6 +125,10 @@ impl App {
             return Err(AppError::NotFound(ErrorCode::NotFoundJob));
         }
         let mut tx = self.store().begin_scoped(project).await?;
+        self.store()
+            .find_job(&mut tx, job_id.0)
+            .await?
+            .ok_or(AppError::NotFound(ErrorCode::NotFoundJob))?;
         let events = self
             .store()
             .events_since(&mut tx, job_id.0, after_id, limit.clamp(1, 500))
@@ -165,6 +156,10 @@ impl App {
             return Err(AppError::NotFound(ErrorCode::NotFoundJob));
         }
         let mut tx = self.store().begin_scoped(project).await?;
+        self.store()
+            .find_job(&mut tx, job_id.0)
+            .await?
+            .ok_or(AppError::NotFound(ErrorCode::NotFoundJob))?;
         let id = self.store().last_event_id(&mut tx, job_id.0).await?;
         store::commit(tx).await?;
         Ok(id)
@@ -198,6 +193,19 @@ impl App {
         let mut failed = 0;
         for job in terminal {
             failed += u64::from(job.status == "FAILED");
+            if job.kind == "INDEX_BUILD" {
+                if let Some(build_id) = index_build_id(&job) {
+                    self.store()
+                        .scope_worker_transaction(&mut tx, ProjectId(job.project_id))
+                        .await?;
+                    let reason = if job.status == "CANCELLED" {
+                        "cancelled by user"
+                    } else {
+                        "worker heartbeat lost"
+                    };
+                    self.fail_index_build_in(&mut tx, build_id, reason).await?;
+                }
+            }
             if job.kind != "DOCUMENT_PARSE" {
                 continue;
             }
@@ -393,6 +401,10 @@ impl App {
     }
 }
 
+fn index_build_id(job: &store::JobRow) -> Option<Uuid> {
+    job.input.get("build_id")?.as_str()?.parse().ok()
+}
+
 pub fn job_response(job: &store::JobRow) -> JobResponse {
     JobResponse {
         job_id: JobId(job.id),
@@ -428,6 +440,14 @@ pub fn progress_from_value(value: &Value) -> JobProgress {
         phase,
         files_done,
         files_total,
+        files_failed: value
+            .get("files_failed")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        skipped_duplicate: value
+            .get("skipped_duplicate")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
         cells_done: value.get("cells_done").and_then(Value::as_i64).unwrap_or(0),
         cells_total: value
             .get("cells_total")
@@ -444,5 +464,17 @@ fn errors_from_value(value: Option<&Value>) -> Vec<JobErrorItem> {
     let Some(value) = value else {
         return Vec::new();
     };
+    if let Some(code) = value.get("code").and_then(Value::as_str) {
+        return vec![JobErrorItem {
+            path: None,
+            code: code.to_owned(),
+            message: value
+                .get("message")
+                .or_else(|| value.get("detail"))
+                .and_then(Value::as_str)
+                .unwrap_or(code)
+                .to_owned(),
+        }];
+    }
     serde_json::from_value::<Vec<JobErrorItem>>(value.clone()).unwrap_or_default()
 }

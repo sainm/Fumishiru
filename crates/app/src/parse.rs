@@ -70,15 +70,17 @@ impl ParseTarget {
 }
 
 impl App {
-    pub async fn begin_parse(&self, target: &ParseTarget, resume: bool) -> Result<(), AppError> {
+    pub async fn begin_parse(&self, target: &ParseTarget, _resume: bool) -> Result<(), AppError> {
         let mut tx = self.store().begin_scoped(target.project_id).await?;
         if self.store().lock_job_claim(&mut tx, target.claim).await? {
             return Err(AppError::Validation("parse cancellation requested".into()));
         }
-        if !resume {
-            self.store()
-                .purge_revision(&mut tx, target.revision_id.0)
-                .await?;
+        if !self
+            .store()
+            .own_parse_generation(&mut tx, target.revision_id.0, target.parse_run_id.0)
+            .await?
+        {
+            return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
         }
         self.store()
             .update_parse_run(
@@ -99,33 +101,19 @@ impl App {
         page: &ParsePage<'_>,
     ) -> Result<(), AppError> {
         let mut tx = self.store().begin_scoped(target.project_id).await?;
-        let (model_id, _model_name, revision) = self
-            .store()
-            .active_embedding_model(&mut tx, target.project_id.0)
-            .await?;
-        let mut chunks: Vec<store::ChunkDraft> = page.chunks.to_vec();
-        for chunk in &mut chunks {
-            chunk.embedding = engine_rag::embed_for_revision(&chunk.text, &revision);
-        }
         if self.store().lock_job_claim(&mut tx, target.claim).await? {
             return Err(AppError::Validation("parse cancellation requested".into()));
         }
-        self.store().insert_nodes(&mut tx, page.nodes).await?;
+        let payload = json!({"nodes":page.nodes, "chunks":page.chunks, "evidence":page.evidence});
         self.store()
-            .sync_document_nodes(
+            .stage_parse_page(
                 &mut tx,
                 target.project_id.0,
-                target.document_id.0,
-                target.revision_id.0,
-                page.nodes,
+                target.parse_run_id.0,
+                page.page,
+                &payload,
             )
             .await?;
-        self.store()
-            .insert_chunks(&mut tx, model_id, &chunks)
-            .await?;
-        for item in page.evidence {
-            self.store().insert_evidence(&mut tx, item).await?;
-        }
         let progress = json!({
             "phase": "PARSE",
             "files_done": page.page,
@@ -149,6 +137,96 @@ impl App {
             )
             .await?;
         store::commit(tx).await?;
+        Ok(())
+    }
+
+    /// The entire generation becomes visible together with the terminal job event.
+    /// No DELETE of live chunks: manual links remain attached to stable identities.
+    async fn publish_parse(
+        &self,
+        tx: &mut store::Tx<'_>,
+        target: &ParseTarget,
+        pages: i64,
+        expected: i64,
+    ) -> Result<(), AppError> {
+        let db = self.store();
+        let project = target.project_id.0;
+        let document = target.document_id.0;
+        let revision = target.revision_id.0;
+        let run = target.parse_run_id.0;
+        db.lock_index_publication(tx, project).await?;
+        if !db.lock_document(tx, document).await?
+            || !db.is_current_parse_generation(tx, revision, run).await?
+        {
+            return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
+        }
+        let rev = db
+            .find_revision(tx, revision)
+            .await?
+            .ok_or_else(Self::not_found_document)?;
+        let previous = db.current_revision_of(tx, document).await?;
+        if rev.document_id != document || (rev.status != "PENDING" && previous != Some(revision)) {
+            return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
+        }
+        if pages < 1 || expected < 1 {
+            return Err(AppError::Validation(
+                "検索できる本文がないため、公開しません".into(),
+            ));
+        }
+        if !db.preserves_parse_identity(tx, revision, run).await? {
+            return Err(AppError::Validation(
+                "再解析で既存の位置が変わります。関係の対応付けを確認してください".into(),
+            ));
+        }
+        if rev.status == "PENDING" {
+            db.activate_revision(tx, document, revision).await?;
+            if let Some(old) = previous {
+                db.supersede_document_revision(tx, project, document, old, revision)
+                    .await?;
+            }
+        }
+        let (model, _, model_revision) = db.active_embedding_model(tx, project).await?;
+        let mut count = 0;
+        for page in 1..=pages {
+            let mut staged = db
+                .staged_parse_page(tx, run, page as i32)
+                .await?
+                .ok_or_else(|| {
+                    AppError::Validation("解析ページが不足しています。再解析してください".into())
+                })?;
+            let invalid = |_| AppError::Validation("解析ページの形式が不正です".into());
+            let nodes: Vec<store::NodeDraft> =
+                serde_json::from_value(staged["nodes"].take()).map_err(invalid)?;
+            let mut chunks: Vec<store::ChunkDraft> =
+                serde_json::from_value(staged["chunks"].take()).map_err(invalid)?;
+            let items: Vec<store::EvidenceDraft> =
+                serde_json::from_value(staged["evidence"].take()).map_err(invalid)?;
+            if nodes.iter().any(|n| n.revision_id != revision)
+                || chunks.iter().any(|c| {
+                    (c.project_id, c.document_id, c.revision_id) != (project, document, revision)
+                })
+                || items.iter().any(|e| {
+                    (e.project_id, e.document_id, e.revision_id)
+                        != (project, Some(document), Some(revision))
+                })
+            {
+                return Err(AppError::Validation("解析ページの版が一致しません".into()));
+            }
+            for chunk in &mut chunks {
+                chunk.embedding = engine_rag::embed_for_revision(&chunk.text, &model_revision);
+            }
+            count += chunks.len() as i64;
+            db.insert_nodes(tx, &nodes).await?;
+            db.sync_document_nodes(tx, project, document, revision, &nodes)
+                .await?;
+            db.insert_chunks(tx, model, &chunks).await?;
+            for item in &items {
+                db.insert_evidence(tx, item).await?;
+            }
+        }
+        if count != expected {
+            return Err(AppError::Validation("解析件数が一致しません".into()));
+        }
         Ok(())
     }
 
@@ -222,6 +300,10 @@ impl App {
         } else {
             (page_count, chunk_count)
         };
+        if status == JobStatus::Succeeded {
+            self.publish_parse(&mut tx, target, page_count, chunk_count)
+                .await?;
+        }
         let errors = self
             .finish_parse_domain(&mut tx, target, status, (page_count, chunk_count), failure)
             .await?;
@@ -300,6 +382,9 @@ impl App {
             })
             .collect();
         let error = (!errors.is_empty()).then(|| json!(errors));
+        self.store()
+            .discard_parse_stage(tx, target.revision_id.0, target.parse_run_id.0)
+            .await?;
         let stats = json!({"page_count": page_count, "chunk_count": chunk_count});
         self.store()
             .update_parse_run(

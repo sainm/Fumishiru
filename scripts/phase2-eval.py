@@ -372,12 +372,12 @@ def main() -> None:
         parser.error("set FUMISHIRU_PASSWORD or supply --password")
 
     data_dir = Path(args.data_dir).resolve()
-    corpus_dir = data_dir / f"phase2-eval-{RUN}"
+    corpus_dir = data_dir / "imports" / args.project_id / f"phase2-eval-{RUN}"
     queries, cells = generate(corpus_dir)
     client = Client(args.base_url)
     client.login(args.login, args.password)
 
-    manifest_key = f"{corpus_dir.name}/manifest.jsonl"
+    manifest_key = (corpus_dir / "manifest.jsonl").relative_to(data_dir).as_posix()
     if not args.skip_ingest:
         batch = client.bulk_import(args.project_id, manifest_key)
         job = wait_job(client, batch["job_id"], timeout=180)

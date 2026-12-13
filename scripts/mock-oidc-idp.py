@@ -19,7 +19,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 PORT = int(os.environ.get("MOCK_IDP_PORT", "11540"))
 ISSUER = os.environ.get("MOCK_IDP_ISSUER", f"http://localhost:{PORT}")
 CLIENT_ID = os.environ.get("MOCK_IDP_CLIENT_ID", "systivra-eval")
-CLIENT_SECRET = os.environ.get("MOCK_IDP_CLIENT_SECRET", "eval-secret")
+CLIENT_SECRET = os.environ.get("MOCK_IDP_CLIENT_SECRET")
+if not CLIENT_SECRET:
+    raise SystemExit("Set MOCK_IDP_CLIENT_SECRET to a disposable local test credential.")
 SUBJECT = os.environ.get("MOCK_IDP_SUBJECT", "sso-eval-subject")
 EMAIL = os.environ.get("MOCK_IDP_EMAIL", "sso-eval@example.test")
 BAD_NONCE = os.environ.get("MOCK_IDP_BAD_NONCE") == "1"

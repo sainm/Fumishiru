@@ -1,62 +1,23 @@
 import type {
-  AgentRunView,
-  AgentView,
-  AiOverviewResponse,
-  ApprovalView,
-  ApproveTestCaseResponse,
-  ArtifactCleanupResponse,
   AuthConfigResponse,
-  CodeAnalysisAcceptedResponse,
-  CodeAnalysisRunListResponse,
-  CodeFactListResponse,
-  CodeFileTextResponse,
-  CodeRepositoryListResponse,
-  CodeRepositorySummary,
-  CodeRevisionListResponse,
-  CodeSourceFileListResponse,
-  CodeSymbolListResponse,
-  CoverageView,
-  CreateAgentRunRequest,
-  CreateCodeRepositoryRequest,
-  CreateImpactAssessmentRequest,
   CreateIndexBuildResponse,
-  CreateInquiryRequest,
-  CreateTestRunRequest,
-  CreateTestRunResponse,
-  CreateWorkflowRequest,
-  DecideApprovalRequest,
-  DeriveInquiryPlanRequest,
-  DeriveTestPlanRequest,
-  DeriveTestPlanResponse,
   DocumentChunkListResponse,
   DocumentDetail,
   DocumentListResponse,
   EmbeddingModelListResponse,
   EvidenceResponse,
-  ExpireArtifactsRequest,
-  ExtractRulesRequest,
-  ExtractRulesResponse,
   GraphEntitySearchResponse,
   GraphNeighborsResponse,
   GraphPathResponse,
   GraphRebuildResponse,
   GraphStatsResponse,
   GraphSubgraphResponse,
-  ImpactAssessmentAcceptedResponse,
-  ImpactAssessmentListResponse,
-  ImpactAssessmentResponse,
   IndexBuildListResponse,
   IndexBuildSummary,
-  InquiryAcceptedResponse,
-  InquiryResponse,
   JobResponse,
   LoginResponse,
-  McpServerView,
-  McpToolsResponse,
   Me,
   MemberListResponse,
-  NarrateImpactResponse,
-  NarrateInquiryResponse,
   OntologyEntityType,
   OntologyRelationType,
   OntologyResponse,
@@ -64,25 +25,19 @@ import type {
   ParseAcceptedResponse,
   Problem,
   PublishOntologyResponse,
-  RecomputeCoverageRequest,
-  RegisterAgentRequest,
   RegisterDocumentRequest,
   RegisterDocumentResponse,
-  RegisterMcpServerRequest,
+  RegisterRevisionResponse,
   RevisionListResponse,
   RevokeOtherSessionsResponse,
   SearchRequest,
   SearchResponse,
   SessionListResponse,
-  SyncCodeRevisionRequest,
-  SyncCodeRevisionResponse,
-  TestOverviewResponse,
   TraceabilityResponse,
   TreeResponse,
   UploadUrlRequest,
   UploadUrlResponse,
-  WorkflowDetailResponse,
-  WorkflowView,} from "./types";
+} from "./types";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -231,6 +186,17 @@ export function registerDocument(
   });
 }
 
+export function registerDocumentRevision(
+  projectId: string,
+  documentId: string,
+  body: RegisterDocumentRequest,
+): Promise<RegisterRevisionResponse> {
+  return request<RegisterRevisionResponse>(`/projects/${projectId}/documents/${documentId}/revisions`, {
+    method: "POST",
+    body,
+  });
+}
+
 export function getDocument(documentId: string): Promise<DocumentDetail> {
   return request<DocumentDetail>(`/documents/${documentId}`);
 }
@@ -256,12 +222,6 @@ export function getJob(jobId: string): Promise<JobResponse> {
 
 export function cancelJob(jobId: string): Promise<JobResponse> {
   return request<JobResponse>(`/jobs/${jobId}:cancel`, { method: "POST" });
-}
-
-export function cancelAgentRun(projectId: string, runId: string): Promise<AgentRunView> {
-  return request<AgentRunView>(`/projects/${projectId}/agent-runs/${runId}:cancel`, {
-    method: "POST",
-  });
 }
 
 export function search(projectId: string, body: SearchRequest): Promise<SearchResponse> {
@@ -343,10 +303,11 @@ export function listEmbeddingModels(projectId: string): Promise<EmbeddingModelLi
 export function createIndexBuild(
   projectId: string,
   model: string,
+  modelId: string,
 ): Promise<CreateIndexBuildResponse> {
   return request<CreateIndexBuildResponse>(`/projects/${projectId}/index-builds`, {
     method: "POST",
-    body: { model },
+    body: { model, model_id: modelId },
   });
 }
 
@@ -489,362 +450,6 @@ export function getGraphStats(projectId: string): Promise<GraphStatsResponse> {
 
 export function rebuildGraph(projectId: string): Promise<GraphRebuildResponse> {
   return request<GraphRebuildResponse>(`/projects/${projectId}/graph/rebuild`, {
-    method: "POST",
-  });
-}
-
-export function listCodeRepositories(projectId: string): Promise<CodeRepositoryListResponse> {
-  return request<CodeRepositoryListResponse>(`/projects/${projectId}/code/repositories`);
-}
-
-export function createCodeRepository(
-  projectId: string,
-  body: CreateCodeRepositoryRequest,
-): Promise<CodeRepositorySummary> {
-  return request<CodeRepositorySummary>(`/projects/${projectId}/code/repositories`, {
-    method: "POST",
-    body,
-  });
-}
-
-export function syncCodeRevision(
-  projectId: string,
-  body: SyncCodeRevisionRequest,
-): Promise<SyncCodeRevisionResponse> {
-  return request<SyncCodeRevisionResponse>(`/projects/${projectId}/code/revisions:sync`, {
-    method: "POST",
-    body,
-  });
-}
-
-export function listCodeRevisions(
-  projectId: string,
-  repositoryId?: string,
-): Promise<CodeRevisionListResponse> {
-  const params = new URLSearchParams();
-  if (repositoryId) params.set("repository_id", repositoryId);
-  params.set("limit", "50");
-  return request<CodeRevisionListResponse>(
-    `/projects/${projectId}/code/revisions?${params.toString()}`,
-  );
-}
-
-export function listCodeAnalysisRuns(projectId: string): Promise<CodeAnalysisRunListResponse> {
-  return request<CodeAnalysisRunListResponse>(
-    `/projects/${projectId}/code/analysis-runs?limit=20`,
-  );
-}
-
-export function createCodeAnalysis(
-  projectId: string,
-  revisionId: string,
-): Promise<CodeAnalysisAcceptedResponse> {
-  return request<CodeAnalysisAcceptedResponse>(`/projects/${projectId}/code/analysis-runs`, {
-    method: "POST",
-    body: { revision_id: revisionId },
-  });
-}
-
-export function listCodeSymbols(
-  projectId: string,
-  revisionId: string,
-  fqn = "",
-): Promise<CodeSymbolListResponse> {
-  const params = new URLSearchParams({ revision_id: revisionId, fqn, limit: "100" });
-  return request<CodeSymbolListResponse>(
-    `/projects/${projectId}/code/symbols?${params.toString()}`,
-  );
-}
-
-export function listCodeFacts(
-  projectId: string,
-  revisionId: string,
-  subject = "",
-  relation = "",
-): Promise<CodeFactListResponse> {
-  const params = new URLSearchParams({
-    revision_id: revisionId,
-    subject,
-    relation,
-    limit: "100",
-  });
-  return request<CodeFactListResponse>(`/projects/${projectId}/code/facts?${params.toString()}`);
-}
-
-export function listCodeFiles(
-  projectId: string,
-  revisionId: string,
-): Promise<CodeSourceFileListResponse> {
-  return request<CodeSourceFileListResponse>(
-    `/projects/${projectId}/code/revisions/${revisionId}/files`,
-  );
-}
-
-export function codeFileText(fileId: string): Promise<CodeFileTextResponse> {
-  return request<CodeFileTextResponse>(`/code/files/${fileId}/text`);
-}
-
-export function codeFileContentUrl(fileId: string): string {
-  return `/api/v1/code/files/${fileId}/content`;
-}
-
-export function createImpactAssessment(
-  projectId: string,
-  body: CreateImpactAssessmentRequest,
-): Promise<ImpactAssessmentAcceptedResponse> {
-  return request<ImpactAssessmentAcceptedResponse>(`/projects/${projectId}/impacts`, {
-    method: "POST",
-    body,
-  });
-}
-
-export function getImpactAssessment(impactId: string): Promise<ImpactAssessmentResponse> {
-  return request<ImpactAssessmentResponse>(`/impacts/${impactId}`);
-}
-
-export function listImpactAssessments(projectId: string): Promise<ImpactAssessmentListResponse> {
-  return request<ImpactAssessmentListResponse>(`/projects/${projectId}/impacts?limit=20`);
-}
-
-
-// ── Phase 6: Test Engineering ──────────────────────────────
-
-export function getTestOverview(projectId: string): Promise<TestOverviewResponse> {
-  return request<TestOverviewResponse>(`/projects/${projectId}/test/overview`);
-}
-
-export function extractTestRules(
-  projectId: string,
-  body: ExtractRulesRequest,
-): Promise<ExtractRulesResponse> {
-  return request<ExtractRulesResponse>(`/projects/${projectId}/test/rules:extract`, {
-    method: "POST",
-    body,
-  });
-}
-
-export function deriveTestPlan(
-  projectId: string,
-  body: DeriveTestPlanRequest,
-): Promise<DeriveTestPlanResponse> {
-  return request<DeriveTestPlanResponse>(`/projects/${projectId}/test/plans:derive`, {
-    method: "POST",
-    body,
-  });
-}
-
-export function approveTestCase(
-  projectId: string,
-  caseId: string,
-): Promise<ApproveTestCaseResponse> {
-  return request<ApproveTestCaseResponse>(
-    `/projects/${projectId}/test/cases/${caseId}/approve`,
-    { method: "POST" },
-  );
-}
-
-export function createTestRun(
-  projectId: string,
-  body: CreateTestRunRequest,
-): Promise<CreateTestRunResponse> {
-  return request<CreateTestRunResponse>(`/projects/${projectId}/test/runs`, {
-    method: "POST",
-    body,
-  });
-}
-
-export function recomputeTestCoverage(
-  projectId: string,
-  body: RecomputeCoverageRequest,
-): Promise<CoverageView> {
-  return request<CoverageView>(`/projects/${projectId}/test/coverage:recompute`, {
-    method: "POST",
-    body,
-  });
-}
-
-export function expireTestArtifacts(
-  projectId: string,
-  body: ExpireArtifactsRequest,
-): Promise<ArtifactCleanupResponse> {
-  return request<ArtifactCleanupResponse>(`/projects/${projectId}/test/artifacts:expire`, {
-    method: "POST",
-    body,
-  });
-}
-
-export function cleanupRunArtifacts(
-  projectId: string,
-  runId: string,
-): Promise<ArtifactCleanupResponse> {
-  return request<ArtifactCleanupResponse>(
-    `/projects/${projectId}/test/runs/${runId}/artifacts:cleanup`,
-    { method: "POST" },
-  );
-}
-
-// ── Phase 7: Agent / MCP / Workflow ────────────────────────
-
-export function getAiOverview(projectId: string): Promise<AiOverviewResponse> {
-  return request<AiOverviewResponse>(`/projects/${projectId}/ai/overview`);
-}
-
-export function registerAgent(
-  projectId: string,
-  body: RegisterAgentRequest,
-): Promise<AgentView> {
-  return request<AgentView>(`/projects/${projectId}/agents`, { method: "POST", body });
-}
-
-export function createAgentRun(
-  projectId: string,
-  code: string,
-  body: CreateAgentRunRequest,
-): Promise<{ run_id: string; job_id: string; status: string }> {
-  return request(`/projects/${projectId}/agents/${code}/runs`, { method: "POST", body });
-}
-
-export function listAgentRuns(projectId: string): Promise<{ items: AgentRunView[] }> {
-  return request(`/projects/${projectId}/agent-runs`);
-}
-
-export function registerMcpServer(
-  projectId: string,
-  body: RegisterMcpServerRequest,
-): Promise<McpServerView> {
-  return request<McpServerView>(`/projects/${projectId}/mcp/servers`, {
-    method: "POST",
-    body,
-  });
-}
-
-export function discoverMcpServer(
-  projectId: string,
-  name: string,
-): Promise<McpServerView> {
-  return request<McpServerView>(
-    `/projects/${projectId}/mcp/servers/${encodeURIComponent(name)}/discover`,
-    { method: "POST" },
-  );
-}
-
-export function getMcpTools(projectId: string): Promise<McpToolsResponse> {
-  return request<McpToolsResponse>(`/projects/${projectId}/mcp/tools`);
-}
-
-export function createWorkflow(
-  projectId: string,
-  body: CreateWorkflowRequest,
-): Promise<WorkflowView> {
-  return request<WorkflowView>(`/projects/${projectId}/workflows`, {
-    method: "POST",
-    body,
-  });
-}
-
-export function createWorkflowRun(
-  projectId: string,
-  workflowId: string,
-): Promise<{ run_id: string; job_id: string; status: string }> {
-  return request(`/projects/${projectId}/workflows/${workflowId}/runs`, {
-    method: "POST",
-    body: { input: {} },
-  });
-}
-
-export function decideApproval(
-  projectId: string,
-  approvalId: string,
-  body: DecideApprovalRequest,
-): Promise<ApprovalView> {
-  return request<ApprovalView>(
-    `/projects/${projectId}/approvals/${approvalId}/decide`,
-    { method: "POST", body },
-  );
-}
-
-// ── Q-01: Change Inquiry ──────────────────────────────────
-
-export function createInquiry(
-  projectId: string,
-  body: CreateInquiryRequest,
-): Promise<InquiryAcceptedResponse> {
-  return request<InquiryAcceptedResponse>(`/projects/${projectId}/change-inquiries`, {
-    method: "POST",
-    body,
-  });
-}
-
-export function getInquiry(projectId: string, inquiryId: string): Promise<InquiryResponse> {
-  return request<InquiryResponse>(
-    `/projects/${projectId}/change-inquiries/${inquiryId}`,
-  );
-}
-
-export async function getInquiryEvents(
-  projectId: string,
-  inquiryId: string,
-): Promise<{ event: string; data: unknown }[]> {
-  const response = await fetch(
-    `/api/v1/projects/${projectId}/change-inquiries/${inquiryId}/events`,
-    { credentials: "include" },
-  );
-  if (!response.ok) throw new Error(`events: HTTP ${response.status}`);
-  const text = await response.text();
-  return text
-    .split(/\n\n/)
-    .map((block) => {
-      let event = "message";
-      let id: string | undefined;
-      const data: string[] = [];
-      for (const line of block.split("\n")) {
-        if (!line || line.startsWith(":")) continue;
-        if (line.startsWith("event:")) event = line.slice(6).trim();
-        else if (line.startsWith("id:")) id = line.slice(3).trim();
-        else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
-      }
-      if (!data.length) return null;
-      return {
-        id,
-        event,
-        data: JSON.parse(data.join("\n")),
-      };
-    })
-    .filter((item): item is NonNullable<typeof item> => item !== null);
-}
-
-export function deriveInquiryPlan(
-  projectId: string,
-  inquiryId: string,
-  body: DeriveInquiryPlanRequest,
-): Promise<DeriveTestPlanResponse> {
-  return request<DeriveTestPlanResponse>(
-    `/projects/${projectId}/change-inquiries/${inquiryId}/test-plans:derive`,
-    { method: "POST", body },
-  );
-}
-
-export function getWorkflowDetail(
-  projectId: string,
-  workflowId: string,
-): Promise<WorkflowDetailResponse> {
-  return request<WorkflowDetailResponse>(
-    `/projects/${projectId}/workflows/${workflowId}`,
-  );
-}
-
-export function narrateInquiry(
-  projectId: string,
-  inquiryId: string,
-): Promise<NarrateInquiryResponse> {
-  return request<NarrateInquiryResponse>(
-    `/projects/${projectId}/change-inquiries/${inquiryId}/narrate`,
-    { method: "POST" },
-  );
-}
-
-export function narrateImpact(impactId: string): Promise<NarrateImpactResponse> {
-  return request<NarrateImpactResponse>(`/impacts/${impactId}/narrate`, {
     method: "POST",
   });
 }

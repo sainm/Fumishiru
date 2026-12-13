@@ -95,7 +95,8 @@ try {
   await page.locator(".result-card button").first().click();
   const link = page.locator(".search-drawer a");
   await link.waitFor();
-  assert.equal(new URL(await link.getAttribute("href"), base).searchParams.get("revision"), oldId);
+  const citation = new URL(await link.getAttribute("href"), base);
+  assert.deepEqual(Object.fromEntries(citation.searchParams), { revision: oldId, evidence_id: oldId });
   const oldPdf = page.waitForRequest((request) => new URL(request.url()).pathname === oldContent);
   await link.click();
   await oldPdf;

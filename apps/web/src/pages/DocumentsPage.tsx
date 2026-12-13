@@ -9,10 +9,13 @@ import {
   parseDocument,
   putPdf,
   registerDocument,
+  registerDocumentRevision,
   ApiError,
 } from "../lib/api";
 import { useAsyncAction } from "../lib/useAsyncAction";
 import { formatDate, formatNumber } from "../lib/format";
+import { canManageDocuments } from "../lib/types";
+import { DocumentImportDialog, type ImportMetadata } from "../components/DocumentImportDialog";
 import type { DocumentSummary, JobResponse, Me, Membership } from "../lib/types";
 import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice, JobStrip, StatusBadge } from "../components/ui";
@@ -45,6 +48,9 @@ export function DocumentsPage({
   const { t, lang } = useT();
   const navigate = useNavigate();
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const canWrite = canManageDocuments(membership);
+  const [selection, setSelection] = useState<File | null>(null);
+  const [registeredPath, setRegisteredPath] = useState("");
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
@@ -88,24 +94,41 @@ export function DocumentsPage({
     for (let attempt = 0; attempt < 1200; attempt += 1) {
       const current = await getJob(jobId);
       setJob(current);
-      if (TERMINAL.has(current.status)) break;
+      if (TERMINAL.has(current.status)) {
+        await load(false);
+        return;
+      }
       await new Promise((resolve) => setTimeout(resolve, 600));
     }
-    await load(false);
-    setUploadStep(null);
+    throw new Error(t("upload.waitTimeout"));
   }
 
-  async function ingest(file: File) {
+  function prepare(file: File) {
+    if (!canWrite || uploadStep || selection) return;
+    setUploadError(null);
     const mimeType = detectMime(file);
     if (!mimeType) {
       setUploadError(new Error(t("upload.unsupported")));
+      return;
+    }
+    if (!file.size) {
+      setUploadError(new Error(t("upload.empty")));
       return;
     }
     if (file.size > 100 * 1024 * 1024) {
       setUploadError(new Error(t("upload.tooLarge")));
       return;
     }
-    setUploadError(null);
+    setSelection(file);
+  }
+
+  async function ingest(metadata: ImportMetadata, targetId: string) {
+    const file = selection;
+    if (!file || uploadStep || !canWrite) return;
+    const mimeType = detectMime(file);
+    if (!mimeType) return;
+    setSelection(null);
+    setRegisteredPath("");
     setJob(null);
     setUploadStep("UPLOAD");
     try {
@@ -116,23 +139,26 @@ export function DocumentsPage({
       });
       await putPdf(upload.upload_url, file, mimeType);
       setUploadStep("REGISTER");
-      const registered = await registerDocument(membership.project_id, {
-        object_key: upload.object_key,
-        doc_type: "DETAILED_DESIGN",
-        title: file.name.replace(/\.(pdf|xlsx|xlsm|docx|pptx)$/i, ""),
-        mime_type: mimeType,
-      });
-      const revisionId = registered.document.current_revision?.id;
+      const body = { ...metadata, object_key: upload.object_key, mime_type: mimeType };
+      let documentId = targetId;
+      let revisionId: string | undefined;
+      if (targetId) {
+        const registered = await registerDocumentRevision(membership.project_id, targetId, body);
+        revisionId = registered.revision.id;
+      } else {
+        const registered = await registerDocument(membership.project_id, body);
+        documentId = registered.document.id;
+        revisionId = registered.document.current_revision?.id;
+      }
       if (!revisionId) throw new Error(t("upload.failed"));
+      setRegisteredPath(`/projects/${membership.project_id}/documents/${documentId}?revision=${revisionId}`);
       setUploadStep("PARSE");
-      const accepted = await parseDocument(
-        registered.document.id,
-        revisionId,
-        crypto.randomUUID(),
-      );
+      const accepted = await parseDocument(documentId, revisionId, crypto.randomUUID());
       await watchJob(accepted.job_id);
     } catch (cause) {
       setUploadError(cause);
+      await load(false);
+    } finally {
       setUploadStep(null);
     }
   }
@@ -140,14 +166,18 @@ export function DocumentsPage({
   function onFileChange(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (file) void ingest(file);
+    if (file) prepare(file);
   }
 
   function onDrop(event: DragEvent) {
     event.preventDefault();
     setDrag(false);
-    const file = event.dataTransfer.files?.[0];
-    if (file) void ingest(file);
+    if (event.dataTransfer.files.length !== 1) {
+      setUploadError(new Error(t("upload.oneFile")));
+      return;
+    }
+    const file = event.dataTransfer.files[0];
+    if (file) prepare(file);
   }
 
   function submitFilter(event: FormEvent) {
@@ -164,6 +194,7 @@ export function DocumentsPage({
         </div>
         <div className="actions">
           <span className="chip">{t("common.items", { count: documents.length })}</span>
+          {canWrite && <>
           <button
             className="btn btn-primary"
             onClick={() => fileRef.current?.click()}
@@ -178,13 +209,23 @@ export function DocumentsPage({
             hidden
             onChange={onFileChange}
           />
+          </>}
         </div>
       </div>
 
-      <div
+      {selection && (
+        <DocumentImportDialog
+          file={selection}
+          documents={documents}
+          onConfirm={ingest}
+          onClose={() => setSelection(null)}
+        />
+      )}
+      {canWrite && <div
         className="dropzone dropzone-block"
         data-drag={drag}
-        onClick={() => fileRef.current?.click()}
+        aria-disabled={!!uploadStep}
+        onClick={() => !uploadStep && fileRef.current?.click()}
         onDragOver={(event) => {
           event.preventDefault();
           setDrag(true);
@@ -192,9 +233,12 @@ export function DocumentsPage({
         onDragLeave={() => setDrag(false)}
         onDrop={onDrop}
         role="button"
-        tabIndex={0}
+        tabIndex={uploadStep ? -1 : 0}
         onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") fileRef.current?.click();
+          if (!uploadStep && (event.key === "Enter" || event.key === " ")) {
+            event.preventDefault();
+            fileRef.current?.click();
+          }
         }}
       >
         <div className="dropzone-title">{t("documents.dropzone")}</div>
@@ -203,7 +247,12 @@ export function DocumentsPage({
             ? `${t("documents.jobPhase")}: ${uploadStep}`
             : t("documents.uploadHint")}
         </div>
-      </div>
+      </div>}
+      {registeredPath && (
+        <div className="row section-gap">
+          <Link to={registeredPath}>{t("upload.openRevision")}</Link>
+        </div>
+      )}
 
       {uploadError ? (
         <div className="page-error">
@@ -241,9 +290,9 @@ export function DocumentsPage({
         ) : documents.length === 0 ? (
           <EmptyState
             title={t("documents.empty")}
-            hint={t("documents.emptyHint")}
-            action={
-              <button className="btn btn-primary" onClick={() => fileRef.current?.click()}>
+            hint={canWrite ? t("documents.emptyHint") : undefined}
+            action={canWrite &&
+              <button disabled={!!uploadStep} className="btn btn-primary" onClick={() => fileRef.current?.click()}>
                 {t("documents.upload")}
               </button>
             }

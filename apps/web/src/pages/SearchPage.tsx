@@ -4,7 +4,7 @@ import type { MessageKey } from "../i18n";
 import { useT } from "../i18n";
 import { getEvidence, retrieve } from "../lib/api";
 import { useAsyncAction } from "../lib/useAsyncAction";
-import { asLocator, type PdfLocator } from "../lib/types";
+import { DOC_TYPES, asLocator, type PdfLocator } from "../lib/types";
 import type {
   DocType,
   EvidenceResponse,
@@ -16,49 +16,26 @@ import type {
 import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice } from "../components/ui";
 
-const DOC_TYPES: DocType[] = [
-  "DETAILED_DESIGN",
-  "BASIC_DESIGN",
-  "UI_SPEC",
-  "DB_SPEC",
-  "API_SPEC",
-  "TEST_SPEC",
-  "REQUIREMENT",
-  "MANUAL",
-  "OTHER",
-];
+import { locationLabel, matchesEvidence } from "../lib/evidence";
 
-const SEARCH_CACHE_TTL_MS = 60_000;
-const searchCache = new Map<string, { at: number; response: RetrievalResponse }>();
-const inFlightSearches = new Map<string, Promise<RetrievalResponse>>();
-let cacheGeneration = 0;
+const DEGRADED_LABELS: Record<string, MessageKey> = {
+  revision_not_found: "search.revisionMissing",
+  revision_not_parsed: "search.notParsed",
+  index_unavailable: "search.indexUnavailable",
+  coverage_partial: "search.partial",
+};
 
-export function clearSearchCache() {
-  cacheGeneration += 1;
-  searchCache.clear();
-  inFlightSearches.clear();
+type MatchedRow = { range: string; sheet: string; evidence_id: string };
+function matchedRows(locator: PdfLocator): MatchedRow[] {
+  const matches = (locator as PdfLocator & { matched_rows?: MatchedRow[] }).matched_rows;
+  return locator.kind === "xlsx" && Array.isArray(matches)
+    ? matches.filter((row) => row.sheet === locator.sheet && row.range && row.evidence_id)
+    : [];
 }
 
-function pageRange(locator: PdfLocator): string {
-  if (locator.kind === "xlsx") {
-    return [locator.sheet, locator.range].filter(Boolean).join(" ") || "—";
-  }
-  if (locator.kind === "docx") {
-    return (locator.section_path ?? []).join(" / ") || "—";
-  }
-  if (!locator.page) return "—";
-  if (locator.page_end && locator.page_end !== locator.page) {
-    return `${locator.page}–${locator.page_end}`;
-  }
-  return String(locator.page);
-}
-
-function sourceHref(projectId: string, result: RetrievedChunk, locator: PdfLocator): string {
-  const params = new URLSearchParams({
-    revision: result.revision_id,
-    page: String(locator.page ?? 1),
-    quote: result.quote,
-  });
+function sourceHref(projectId: string, result: RetrievedChunk): string {
+  const params = new URLSearchParams({ revision: result.revision_id });
+  if (result.evidence_id) params.set("evidence_id", result.evidence_id);
   return `/projects/${projectId}/documents/${result.document_id}?${params}`;
 }
 
@@ -86,6 +63,11 @@ export function SearchPage({
   const scopeKey = JSON.stringify([pid, revisionFilter, initialQuery.trim(), initialType, requestedRerank]);
   const response = loaded?.key === scopeKey ? loaded.response : null;
   const degraded = response?.degraded ?? [];
+  // Bounding boxes and local ranking diagnostics are not missing search coverage.
+  const notices = degraded.filter((reason) =>
+    !["bbox_unavailable", "embedding_local_fallback", "rerank_local_heuristic"].includes(reason) &&
+    !reason.startsWith("graph_duplicate_skipped:") && !reason.startsWith("below_similarity_threshold:"));
+  const limited = notices.some((reason) => !reason.startsWith("historical_model:"));
   const resultSource = (result: RetrievedChunk) => response?.sources.find(
     (source) => source.id === result.document_id && source.revision_id === result.revision_id,
   );
@@ -95,6 +77,9 @@ export function SearchPage({
   const drawerCloseRef = useRef<HTMLButtonElement | null>(null);
   const hadSelectionRef = useRef(false);
 
+  // Never reuse a completed response after navigation or publication. Coalesce only
+  // concurrent reads of the same scope within this mounted screen.
+  const inFlight = useRef(new Map<string, Promise<RetrievalResponse>>());
   const searchAction = useAsyncAction();
   const evidenceAction = useAsyncAction();
   const { loading: searchLoading, error: searchError, run: runSearchAction, reset: resetSearch } = searchAction;
@@ -117,15 +102,9 @@ export function SearchPage({
 
       const useRerank = options?.rerank ?? false;
       const key = JSON.stringify([pid, revisionFilter, trimmed, type, useRerank]);
-      const generation = cacheGeneration;
-      const cached = searchCache.get(key);
-      if (!options?.force && cached && Date.now() - cached.at < SEARCH_CACHE_TTL_MS) {
-        resetSearch();
-        setLoaded({ key, response: cached.response });
-        return;
-      }
-
-      let request = inFlightSearches.get(key);
+      setLoaded(null);
+      const inFlightSearches = inFlight.current;
+      let request = options?.force ? undefined : inFlightSearches.get(key);
       if (!request) {
         request = retrieve(pid, {
           query: trimmed,
@@ -146,8 +125,6 @@ export function SearchPage({
 
       await runSearchAction(async (isCurrent) => {
         const result = await request;
-        if (generation !== cacheGeneration) return;
-        searchCache.set(key, { at: Date.now(), response: result });
         if (isCurrent()) setLoaded({ key, response: result });
       });
     },
@@ -158,8 +135,16 @@ export function SearchPage({
     setQuery(initialQuery);
     setDocType(initialType);
     setRerank(requestedRerank);
-    if (initialQuery) void runSearch(initialQuery, initialType, { rerank: requestedRerank });
-  }, [initialQuery, initialType, requestedRerank, runSearch]);
+    if (initialQuery) {
+      void runSearch(initialQuery, initialType, { rerank: requestedRerank });
+    } else {
+      resetSearch();
+      resetEvidence();
+      setSelected(null);
+      setEvidence(null);
+      setLoaded(null);
+    }
+  }, [initialQuery, initialType, requestedRerank, runSearch, resetSearch, resetEvidence]);
 
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -196,9 +181,8 @@ export function SearchPage({
 
     await runEvidence(async (isCurrent) => {
       const loaded = await getEvidence(evidenceId);
-      if ((loaded.revision_id && loaded.revision_id !== result.revision_id)
-        || (loaded.document_id && loaded.document_id !== result.document_id)) {
-        throw new Error(t("document.requestedRevisionMissing"));
+      if (!matchesEvidence(loaded, evidenceId, result.document_id, result.revision_id, asLocator(result.locator))) {
+        throw new Error(t("evidence.mismatch"));
       }
       if (isCurrent()) setEvidence(loaded);
     });
@@ -241,7 +225,7 @@ export function SearchPage({
     return () => document.body.classList.remove("drawer-open");
   }, [selected]);
 
-  const locator = selected ? asLocator(selected.locator) : null;
+  const locator = asLocator(evidence?.locator ?? selected?.locator);
   const selectedSource = selected ? resultSource(selected) : undefined;
 
   return (
@@ -257,9 +241,9 @@ export function SearchPage({
               {t("search.candidates")}: {response.stats.candidates}
             </span>
             <span className="chip num">{response.stats.latency_ms} ms</span>
-            {degraded.length > 0 ? (
+            {limited ? (
               <span className="badge badge-warn">
-                {t("search.degraded")}: {degraded.length}
+                {t("search.degraded")}: {notices.length}
               </span>
             ) : null}
           </div>
@@ -317,10 +301,17 @@ export function SearchPage({
 
       {searchError ? (
         <div className="page-error">
-          <ErrorNotice error={searchError} onRetry={() => void runSearch(query, docType, { rerank })} />
+          <ErrorNotice error={searchError} onRetry={() => void runSearch(initialQuery, initialType, { force: true, rerank: requestedRerank })} />
         </div>
       ) : null}
 
+      {notices.length > 0 && (
+        <div className="page-notice" role="status">
+          {[...new Set(notices.map((reason) => reason.startsWith("historical_model:")
+            ? t("search.historicalModel")
+            : Object.hasOwn(DEGRADED_LABELS, reason) ? t(DEGRADED_LABELS[reason]) : t("search.limited")))].join(" ")}
+        </div>
+      )}
       {inspect && response ? (
         <div className="row row-wrap inspect-strip">
           <span className="chip">{t("search.strategy")}: {response.selected_strategy}</span>
@@ -336,7 +327,7 @@ export function SearchPage({
 
       <div className={`search-layout${selected ? " has-evidence" : ""}`}>
         <section className="stack results-pane">
-          {searchLoading ? (
+          {searchError ? null : searchLoading ? (
             <div className="panel panel-body stack">
               <div className="skeleton skeleton-50" />
               <div className="skeleton skeleton-80" />
@@ -344,7 +335,11 @@ export function SearchPage({
             </div>
           ) : response && response.chunks.length === 0 ? (
             <div className="panel">
-              <EmptyState title={t("search.empty")} hint={t("search.emptyHint")} />
+              {limited ? (
+                <EmptyState title={t("search.incomplete")} />
+              ) : (
+                <EmptyState title={t("search.empty")} hint={t("search.emptyHint")} />
+              )}
             </div>
           ) : !response ? (
             <div className="panel">
@@ -371,11 +366,7 @@ export function SearchPage({
                         <div className="result-title">{source?.title ?? result.document_id}</div>
                         <div className="result-meta">
                           {source && t(`docType.${source.doc_type}` as MessageKey)} ·{" "}
-                          {resultLocator.kind === "xlsx" || resultLocator.kind === "docx"
-                            ? pageRange(resultLocator)
-                            : resultLocator.kind === "pptx"
-                              ? `${t("search.slide")} ${resultLocator.slide ?? "—"}`
-                              : `${t("search.page")} ${pageRange(resultLocator)}`}
+                          {locationLabel(resultLocator, t)}
                         </div>
                         {inspect ? (
                           <div className="result-inspect">
@@ -394,6 +385,15 @@ export function SearchPage({
                     <div>
                       <div className="label">{t("search.quote")}</div>
                       <div className="quote quote-clamp">{result.quote}</div>
+                      {matchedRows(resultLocator).map((row) => (
+                        <button key={row.evidence_id} className="btn btn-sm" type="button"
+                          onClick={(event) => void openEvidence({
+                            ...result, evidence_id: row.evidence_id,
+                            locator: { kind: "xlsx", sheet: row.sheet, range: row.range },
+                          }, event.currentTarget)}>
+                          {t("search.openEvidence")} · {row.sheet} {row.range}
+                        </button>
+                      ))}
                     </div>
                     <div className="result-actions">
                       {result.evidence_id ? (
@@ -406,7 +406,7 @@ export function SearchPage({
                       ) : (
                         <Link
                           className="btn btn-primary btn-sm"
-                          to={sourceHref(pid, result, resultLocator)}
+                          to={sourceHref(pid, result)}
                         >
                           {t("evidence.openSource")}
                         </Link>
@@ -439,7 +439,7 @@ export function SearchPage({
                   <strong>{selectedSource?.title ?? selected.document_id}</strong>
                   <span className="result-meta">
                     {selectedSource && t(`docType.${selectedSource.doc_type}` as MessageKey)} ·{" "}
-                    {t("evidence.page")} {locator ? pageRange(locator) : "—"}
+                    {locationLabel(locator, t)}
                   </span>
                 </div>
                 {evidenceLoading ? (
@@ -467,7 +467,7 @@ export function SearchPage({
                     ) : null}
                     <Link
                       className="btn btn-primary"
-                      to={sourceHref(pid, selected, locator ?? {})}
+                      to={sourceHref(pid, selected)}
                     >
                       {t("evidence.openSource")}
                     </Link>

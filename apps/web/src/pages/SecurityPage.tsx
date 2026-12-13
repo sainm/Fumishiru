@@ -71,7 +71,7 @@ export function SecurityPage({ me, onLoggedOut }: { me: Me; onLoggedOut: () => v
         </button>
       </div>
 
-      {notice ? <div className="test-notice">{notice}</div> : null}
+      {notice ? <div className="page-notice">{notice}</div> : null}
       {error ? <ErrorNotice error={error} /> : null}
 
       <div className="panel">

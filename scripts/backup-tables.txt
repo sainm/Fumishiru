@@ -17,13 +17,5 @@ graph_meta.entity
 graph_meta.relationship
 graph_meta.ontology_version
 graph_meta.projection_state
-code.repository
-code.code_revision
-code.source_file
-code.symbol
-code.fact
-impact.assessment_draft
-impact.change_inquiry
-test.test_case
-test.test_run
-ai.agent
+corpus.doc_node
+corpus.parse_run

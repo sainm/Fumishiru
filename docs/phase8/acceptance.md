@@ -1,5 +1,10 @@
 # Phase 8 進捗・受入記録（運用引渡し: 復旧・OIDC SSO・セッション失効）
 
+> 以下は旧構成の測定記録であり、現行の KB 専用構成の合格証明ではない。
+> 復旧訓練は v2 マニフェストと独立した Docker 環境に移行した。
+> [現行手順](operations.md#2-復旧訓練) に沿って受入を再実施すること。
+
+
 実施日: 2026-11-07  
 対象: `08-実装計画.md` Phase 8 / `02-アーキテクチャ` §7 / `detail/04-api-contract`  
 環境: macOS arm64、PostgreSQL 18.4、Neo4j 2026.05 Community、Rust 1.99.1、Node.js 26.0.0
@@ -214,10 +219,8 @@ PGHOST=localhost PGUSER=<admin> PGDATABASE=systivra \
 BACKUP_ENCRYPTION_KEY=<passphrase> BACKUP_RETENTION_DAYS=30 \
 BACKUP_UPLOAD_CMD='<dir を受け取るコマンド>' ./scripts/backup.sh
 
-# 2. 復旧訓練（別 DB を作り、終了時に削除する）
-PGHOST=localhost PGUSER=<admin> \
-BACKUP_ENCRYPTION_KEY=<passphrase> CLEAN_ROOM=1 ./scripts/restore-drill.sh
-KEEP=1 ... ./scripts/restore-drill.sh   # 残す場合
+# 2. 現行の隔離復旧訓練（事前に SEED_PASSWORD と必要な復号鍵を設定）
+./scripts/restore-drill.sh
 
 # 3. PITR 訓練（専用の一時クラスタ。システムの PG には触れない）
 ./scripts/pitr-drill.sh
@@ -235,15 +238,16 @@ PGHOST=localhost PGUSER=<admin> WEB_BASE=http://localhost:15173 \
   SSO_PROVIDER_LABEL="ローカル IdP" npm run check:ui:phase8
 ```
 
-SSO を有効にする API の環境変数:
+SSO を有効にする API の環境変数（秘密値はローカルの検証環境から渡し、文書やリポジトリに保存しない）:
 
 ```bash
 OIDC_ISSUER=http://localhost:11540
 OIDC_CLIENT_ID=systivra-eval
-OIDC_CLIENT_SECRET=eval-secret
+OIDC_CLIENT_SECRET="${OIDC_CLIENT_SECRET:?Set a disposable value from your local fixture}"
 OIDC_REDIRECT_URI=http://localhost:15173/api/v1/auth/oidc/callback
 OIDC_PROVIDER_LABEL="ローカル IdP"
-SCIM_BEARER_TOKEN=scim-eval-token
+# モック IdP は同じ OIDC_CLIENT_SECRET を MOCK_IDP_CLIENT_SECRET として渡して起動する。
+SCIM_BEARER_TOKEN="${SCIM_BEARER_TOKEN:?Set a disposable value from your local fixture}"
 
 # 共有レート制限の実測は、同じ DB を指す API を 2 本
 # （AUTH_RATE_LIMIT_BACKEND=pg、容量 6）同時に起動して 3 + 3 回ずつ失敗させる。

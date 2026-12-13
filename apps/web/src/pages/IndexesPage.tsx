@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
-import { EmptyState, ErrorNotice } from "../components/ui";
+import { EmptyState, ErrorNotice, StatusBadge } from "../components/ui";
 import {
   activateIndexBuild,
+  cancelJob,
   createIndexBuild,
   listEmbeddingModels,
   listIndexBuilds,
@@ -25,26 +26,32 @@ export function IndexesPage({
   const { pid = "" } = useParams();
   const [builds, setBuilds] = useState<IndexBuildSummary[]>([]);
   const [models, setModels] = useState<EmbeddingModelOption[]>([]);
-  const [model, setModel] = useState("");
+  const [modelId, setModelId] = useState("");
+  const model = models.find((option) => option.model_id === modelId);
+  const owner = membership.role === "OWNER";
+  const sequence = useRef(0);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const load = useCallback(async () => {
+    const request = ++sequence.current;
     try {
       const [response, modelList] = await Promise.all([
         listIndexBuilds(pid),
         listEmbeddingModels(pid),
       ]);
+      if (request !== sequence.current) return;
       setBuilds(response.items);
       setModels(modelList.items);
-      setModel((current) => current || modelList.items.at(-1)?.name || "");
+      setModelId((current) => modelList.items.some((item: EmbeddingModelOption) => item.model_id === current)
+        ? current : (modelList.items.at(-1) as EmbeddingModelOption | undefined)?.model_id ?? "");
       setError(null);
     } catch (cause) {
-      setError(cause);
+      if (request === sequence.current) setError(cause);
     } finally {
-      setLoading(false);
+      if (request === sequence.current) setLoading(false);
     }
   }, [pid]);
 
@@ -53,16 +60,30 @@ export function IndexesPage({
   }, [load]);
 
   useEffect(() => {
-    if (!builds.some((build) => build.status === "BUILDING")) return;
+    if (busy || !builds.some((build) => build.status === "BUILDING")) return;
     const timer = window.setInterval(() => void load(), 2000);
     return () => window.clearInterval(timer);
-  }, [builds, load]);
+  }, [busy, builds, load]);
+
+  async function cancel(jobId: string) {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await cancelJob(jobId);
+      await load();
+    } catch (cause) {
+      setError(cause);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function create() {
+    if (!owner || !model?.model_id) return;
     setBusy(true);
     setError(null);
     try {
-      await createIndexBuild(pid, model);
+      await createIndexBuild(pid, model.name, model.model_id);
       setNotice(t("indexes.startedNotice"));
       await load();
     } catch (cause) {
@@ -98,7 +119,8 @@ export function IndexesPage({
         </Link>
       </div>
 
-      <div className="panel panel-body stack" style={{ marginBottom: 16 }}>
+      <p className="muted">{t("indexes.localHash")}</p>
+      {owner && <div className="panel panel-body stack" style={{ marginBottom: 16 }}>
         <div className="filters">
           <label className="label" htmlFor="index-model">
             {t("indexes.model")}
@@ -106,11 +128,11 @@ export function IndexesPage({
           <select
             id="index-model"
             className="select"
-            value={model}
-            onChange={(event) => setModel(event.target.value)}
+            value={modelId}
+            onChange={(event) => setModelId(event.target.value)}
           >
             {models.map((option) => (
-              <option key={`${option.name}@${option.revision}`} value={option.name}>
+              <option key={`${option.name}@${option.revision}`} value={option.model_id ?? ""} disabled={!option.model_id}>
                 {option.name} (rev {option.revision}, {option.dim}d)
               </option>
             ))}
@@ -118,16 +140,16 @@ export function IndexesPage({
           <button
             className="btn btn-primary"
             onClick={() => void create()}
-            disabled={busy || !model}
+            disabled={busy || !model?.model_id}
           >
             {t("indexes.create")}
           </button>
         </div>
         {notice ? <span className="chip chip-accent">{notice}</span> : null}
-        {!loading && models.length === 0 ? (
+        {!loading && !model?.model_id ? (
           <span className="chip chip-warn">{t("indexes.noModels")}</span>
         ) : null}
-      </div>
+      </div>}
 
       {error ? <div className="page-error"><ErrorNotice error={error} onRetry={() => void load()} /></div> : null}
 
@@ -152,6 +174,7 @@ export function IndexesPage({
                 <tr>
                   <th>{t("indexes.model")}</th>
                   <th>{t("indexes.status")}</th>
+                  <th>{t("indexes.job")}</th>
                   <th className="num">{t("indexes.chunks")}</th>
                   <th>{t("indexes.started")}</th>
                   <th>{t("indexes.active")}</th>
@@ -167,10 +190,32 @@ export function IndexesPage({
                     </td>
                     <td>
                       <span className={`chip ${build.status === "READY" ? "chip-accent" : build.status === "FAILED" ? "badge-danger" : "badge-warn"}`}>
-                        {build.status}
+                        {build.job_status === "CANCELLED" ? t("status.CANCELLED") : build.status}
                       </span>
                     </td>
-                    <td className="num">{formatNumber(build.chunk_count, lang)}</td>
+                    <td>
+                      {build.job_id ? (
+                        <div className="stack-sm">
+                          <a href={`/api/v1/jobs/${build.job_id}`} target="_blank" rel="noreferrer">
+                            {build.job_id}
+                          </a>
+                          {build.job_status && <StatusBadge status={build.job_status} />}
+                          {build.job_status !== "CANCELLED" && build.error_message && (
+                            <span className="muted">{build.error_message}</span>
+                          )}
+                          {owner && build.status === "BUILDING" && (
+                            <button className="btn btn-sm" disabled={busy}
+                              onClick={() => void cancel(build.job_id!)}>
+                              {t("common.cancel")}
+                            </button>
+                          )}
+                        </div>
+                      ) : "—"}
+                    </td>
+                    <td className="num">
+                      {formatNumber(build.chunk_count, lang)}
+                      {build.target_chunks != null && " / " + formatNumber(build.target_chunks, lang)}
+                    </td>
                     <td className="muted">
                       {build.started_at ? formatDate(build.started_at, lang) : "—"}
                     </td>
@@ -182,13 +227,13 @@ export function IndexesPage({
                       )}
                     </td>
                     <td className="num">
-                      <button
+                      {owner && <button
                         className="btn btn-sm"
                         disabled={busy || build.status !== "READY" || build.is_active}
                         onClick={() => void activate(build)}
                       >
                         {t("indexes.activate")}
-                      </button>
+                      </button>}
                     </td>
                   </tr>
                 ))}

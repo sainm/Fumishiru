@@ -50,11 +50,14 @@ impl App {
         Ok(contracts::EmbeddingModelListResponse {
             items: rows
                 .into_iter()
-                .map(|(name, revision, dim)| contracts::EmbeddingModelOption {
-                    name,
-                    revision,
-                    dim,
-                })
+                .map(
+                    |(model_id, name, revision, dim)| contracts::EmbeddingModelOption {
+                        model_id,
+                        name,
+                        revision,
+                        dim,
+                    },
+                )
                 .collect(),
         })
     }
@@ -134,17 +137,20 @@ impl App {
         project: ProjectId,
         req: SearchRequest,
     ) -> Result<SearchResponse, AppError> {
-        self.search_scoped(auth, project, req, &[], None).await
+        let mut tx = self.begin_search_snapshot(auth, project).await?;
+        let mut response = self.search_scoped(&mut tx, project, req, &[], None).await?;
+        store::commit(tx).await?;
+        for hit in &mut response.results {
+            hit.quote = snippet(&hit.quote);
+        }
+        Ok(response)
     }
 
-    pub(crate) async fn search_scoped(
+    pub(crate) async fn begin_search_snapshot(
         &self,
         auth: &Authenticated,
         project: ProjectId,
-        req: SearchRequest,
-        document_ids: &[domain::DocumentId],
-        similarity_threshold: Option<f32>,
-    ) -> Result<SearchResponse, AppError> {
+    ) -> Result<store::Tx<'_>, AppError> {
         let role = self
             .role_in(auth.user_id, project)
             .await?
@@ -152,6 +158,17 @@ impl App {
         if !Permission::Search.access_for(role).can_read() {
             return Err(AppError::Forbidden("knowledge:read がありません".into()));
         }
+        Ok(self.store().begin_retrieval_snapshot(project).await?)
+    }
+
+    pub(crate) async fn search_scoped(
+        &self,
+        tx: &mut store::Tx<'_>,
+        project: ProjectId,
+        req: SearchRequest,
+        document_ids: &[domain::DocumentId],
+        similarity_threshold: Option<f32>,
+    ) -> Result<SearchResponse, AppError> {
         let normalized_query = engine_rag::normalize_nfkc(req.query.trim());
         let query = normalized_query.as_str();
         if query.is_empty() || query.chars().count() > 2000 {
@@ -178,17 +195,49 @@ impl App {
         let limit = req.top_k * 4;
         let mode = req.mode;
 
-        let mut tx = self.store().begin_scoped(project).await?;
-        self.store().configure_vector_search(&mut tx).await?;
-        let (model_id, _model_name, revision) = self
+        let (selected_versions, parsed_versions) = self
             .store()
-            .active_embedding_model(&mut tx, project.0)
+            .search_scope_counts(tx, project.0, &filter)
             .await?;
-        let embedding = engine_rag::embed_for_revision(query, &revision);
-        let mut lexical = if matches!(
-            mode,
-            contracts::SearchMode::Lexical | contracts::SearchMode::Hybrid
-        ) {
+        let mut degraded = Vec::new();
+        let exact_scope = filter.revision_id.is_some() || !filter.document_ids.is_empty();
+        if selected_versions == 0 && exact_scope {
+            degraded.push("revision_not_found".to_string());
+        } else if selected_versions > 0 && parsed_versions == 0 {
+            degraded.push("revision_not_parsed".to_string());
+        } else if selected_versions > parsed_versions
+            || (filter.revision_id.is_none()
+                && selected_versions
+                    < filter.document_ids.iter().collect::<HashSet<_>>().len() as i64)
+        {
+            degraded.push("coverage_partial".to_string());
+        }
+        let model = if mode != contracts::SearchMode::Lexical && parsed_versions > 0 {
+            let (active_id, _, active_revision) =
+                self.store().active_embedding_model(tx, project.0).await?;
+            let candidate = if let Some(revision) = filter.revision_id {
+                self.store()
+                    .complete_revision_model(tx, project.0, revision, active_id)
+                    .await?
+            } else {
+                Some((active_id, active_revision))
+            };
+            match &candidate {
+                None => degraded.push("index_unavailable".to_string()),
+                Some((id, _)) if *id != active_id => {
+                    degraded.push(format!("historical_model:{id}"))
+                }
+                _ => {}
+            }
+            candidate
+        } else {
+            None
+        };
+        let mut lexical = if parsed_versions > 0
+            && matches!(
+                mode,
+                contracts::SearchMode::Lexical | contracts::SearchMode::Hybrid
+            ) {
             let lexical_limit = if strict_tsquery.is_empty() {
                 limit
             } else {
@@ -198,13 +247,13 @@ impl App {
             if !strict_tsquery.is_empty() {
                 hits = self
                     .store()
-                    .search_lexical(&mut tx, project.0, &strict_tsquery, &filter, lexical_limit)
+                    .search_lexical(tx, project.0, &strict_tsquery, &filter, lexical_limit)
                     .await?;
             }
             if hits.is_empty() {
                 hits = self
                     .store()
-                    .search_lexical(&mut tx, project.0, &tsquery, &filter, lexical_limit)
+                    .search_lexical(tx, project.0, &tsquery, &filter, lexical_limit)
                     .await?;
             }
             hits
@@ -212,13 +261,20 @@ impl App {
             Vec::new()
         };
         exact_term_rank(query, &mut lexical);
-        let mut vector = if matches!(
-            mode,
-            contracts::SearchMode::Vector | contracts::SearchMode::Hybrid
-        ) {
-            self.store()
-                .search_vector(&mut tx, project.0, model_id, &embedding, &filter, limit)
-                .await?
+        let mut vector = if let Some((model_id, revision)) = &model {
+            self.store().configure_vector_search(tx).await?;
+            let embedding = engine_rag::embed_for_revision(query, revision);
+            let hits = self
+                .store()
+                .search_vector(tx, project.0, *model_id, &embedding, &filter, limit)
+                .await?;
+            degraded.push("embedding_local_fallback".to_string());
+            // An unthresholded nearest-neighbor query on a populated scope
+            // should return candidates. Do not present an empty ANN scan as proof of absence.
+            if hits.is_empty() {
+                degraded.push("index_unavailable".to_string());
+            }
+            hits
         } else {
             Vec::new()
         };
@@ -230,11 +286,17 @@ impl App {
         let total_candidates = unique.len() as i64;
         let mut threshold_dropped = 0;
         if let Some(threshold) = similarity_threshold {
-            // 閾値は融合値ではなく、ベクトル検索の余弦類似度に適用する。
-            vector.retain(|hit| hit.score >= f64::from(threshold));
-            let matched: HashSet<_> = vector.iter().map(|hit| hit.chunk_id).collect();
-            lexical.retain(|hit| matched.contains(&hit.chunk_id));
-            threshold_dropped = unique.len().saturating_sub(matched.len());
+            if vector.is_empty() {
+                // A strict threshold cannot be evaluated without vector coverage.
+                // The response carries the availability reason set above, not a false score.
+                lexical.clear();
+            } else {
+                // 閾値は融合値ではなく、ベクトル検索の余弦類似度に適用する。
+                vector.retain(|hit| hit.score >= f64::from(threshold));
+                let matched: HashSet<_> = vector.iter().map(|hit| hit.chunk_id).collect();
+                lexical.retain(|hit| matched.contains(&hit.chunk_id));
+                threshold_dropped = unique.len().saturating_sub(matched.len());
+            }
         }
         let candidate_limit = if req.rerank {
             limit as usize
@@ -244,6 +306,9 @@ impl App {
         let mut fused = engine_rag::fuse(mode, lexical, vector, candidate_limit);
         if req.rerank {
             engine_rag::rerank(query, &mut fused, req.top_k as usize);
+        }
+        if self.resolve_quotes(tx, project, query, &mut fused).await? {
+            degraded.push("coverage_partial".to_string());
         }
         let include_quote = req.include.is_empty() || req.include.iter().any(|v| v == "quote");
         let results: Vec<SearchResult> = fused
@@ -261,7 +326,7 @@ impl App {
                 },
                 locator: hit.locator,
                 quote: if include_quote {
-                    snippet(&hit.quote)
+                    hit.quote
                 } else {
                     String::new()
                 },
@@ -277,7 +342,7 @@ impl App {
         let selected: Vec<Uuid> = results.iter().map(|r| r.chunk_id.0).collect();
         self.store()
             .insert_retrieval_log(
-                &mut tx,
+                tx,
                 &store::RetrievalLogDraft {
                     project_id: project.0,
                     query: query.to_string(),
@@ -290,6 +355,9 @@ impl App {
                         "document_ids": filter.document_ids,
                         "business_domain": filter.business_domain,
                         "revision_id": filter.revision_id,
+                        "model_id": model.as_ref().map(|(id,_)| *id),
+                        "scope_versions": selected_versions,
+                        "parsed_versions": parsed_versions,
                     }),
                     lexical_mode: "BOTH".into(),
                     candidates: json!({
@@ -302,9 +370,7 @@ impl App {
                 },
             )
             .await?;
-        store::commit(tx).await?;
 
-        let mut degraded = vec!["embedding_local_fallback".to_string()];
         if threshold_dropped > 0 {
             degraded.push(format!("below_similarity_threshold:{threshold_dropped}"));
         }
@@ -324,6 +390,53 @@ impl App {
             total_candidates,
             latency_ms,
         })
+    }
+
+    pub(crate) async fn resolve_quotes(
+        &self,
+        tx: &mut store::Tx<'_>,
+        project: ProjectId,
+        query: &str,
+        hits: &mut Vec<store::SearchHit>,
+    ) -> Result<bool, AppError> {
+        let needle = engine_rag::normalize_search(query.trim()).to_lowercase();
+        let ids = hits.iter().map(|h| h.chunk_id).collect::<Vec<_>>();
+        let mut positions = std::collections::HashMap::new();
+        for (idx, hit) in hits.iter_mut().enumerate() {
+            positions.insert(hit.chunk_id, idx);
+            // Ranking text can include artificial headings; never cite it on
+            // missing, unresolved or inconsistent evidence.
+            hit.quote.clear();
+        }
+        for source in self.store().hit_evidence(tx, project.0, &ids).await? {
+            let Some(&idx) = positions.get(&source.chunk_id) else {
+                continue;
+            };
+            if engine_rag::quote_hash(&source.quote) != source.quote_hash {
+                continue;
+            }
+            let hit = &mut hits[idx];
+            if Some(source.id) == hit.evidence_id {
+                hit.quote = source.quote;
+            } else if source.row
+                && !needle.is_empty()
+                && engine_rag::normalize_search(&source.quote)
+                    .to_lowercase()
+                    .contains(&needle)
+            {
+                if let Some(locator) = hit.locator.as_object_mut() {
+                    if let Some(matches) = locator
+                        .entry("matched_rows")
+                        .or_insert_with(|| json!([]))
+                        .as_array_mut()
+                    {
+                        matches.push(json!({"evidence_id":source.id,"range":source.locator["range"],"sheet":source.locator["sheet"],"row":source.locator["row"]}));
+                    }
+                }
+            }
+        }
+        hits.retain(|hit| !hit.quote.trim().is_empty());
+        Ok(hits.len() != ids.len())
     }
 
     pub async fn chunk_for_user(
@@ -385,6 +498,19 @@ impl App {
             .find_evidence(&mut tx, project.0, evidence_id.0)
             .await?
             .ok_or(AppError::NotFound(ErrorCode::NotFoundEvidence))?;
+        if let (Some(document), Some(revision)) = (evidence.document_id, evidence.revision_id) {
+            let original = self
+                .store()
+                .find_revision(&mut tx, revision)
+                .await?
+                .ok_or_else(Self::not_found_document)?;
+            if original.document_id != document
+                || engine_rag::quote_hash(&evidence.quote) != evidence.quote_hash
+            {
+                return Err(AppError::Validation("根拠と原本の版が一致しません".into()));
+            }
+            self.verified_revision_bytes(&original).await?;
+        }
         let (context_before, context_after) =
             match (evidence.revision_id, evidence.locator.get("page")) {
                 (Some(revision), Some(page)) if page.as_i64().is_some() => {

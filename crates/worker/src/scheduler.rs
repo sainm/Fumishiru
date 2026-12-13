@@ -13,15 +13,6 @@ pub async fn run(app: &App) -> Result<(), app::AppError> {
     if requeued > 0 || failed > 0 {
         tracing::warn!(requeued, failed, "stalled jobs recovered");
     }
-    // 承認待ちは 24 時間で期限切れ。古い依頼を後から承認させない。
-    let approval_ttl = std::env::var("APPROVAL_TTL_SEC")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(86_400);
-    let expired = app.expire_pending_approvals(approval_ttl).await?;
-    if expired > 0 {
-        tracing::info!(expired, "pending approvals expired");
-    }
     // Give shutdown and maintenance a chance under continuous backlog.
     for _ in 0..8 {
         let Some(job) = app.claim_next_job().await? else {
