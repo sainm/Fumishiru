@@ -15,8 +15,10 @@ use domain::JobId;
 
 pub fn router() -> Router<ApiState> {
     Router::new()
-        .route("/api/v1/jobs/{jid}", get(job).post(cancel))
+        .route("/api/v1/jobs/{jid}", get(job).post(action))
         .route("/api/v1/jobs/{jid}/events", get(events))
+        .route("/api/v1/projects/{pid}/jobs", get(history))
+        .route("/api/v1/jobs/{jid}/lines", get(lines))
 }
 
 #[utoipa::path(
@@ -144,4 +146,85 @@ pub(crate) async fn events(
 fn parse_job(raw: &str, trace: &TraceId) -> Result<JobId, ApiError> {
     raw.parse()
         .map_err(|_| ApiError::new(ErrorCode::NotFoundJob, trace))
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Page {
+    limit: Option<i64>,
+    cursor: Option<uuid::Uuid>,
+    after: Option<i32>,
+}
+
+#[utoipa::path(get,path="/api/v1/projects/{pid}/jobs",
+    params(("pid"=uuid::Uuid,Path),("limit"=Option<i64>,Query),("cursor"=Option<uuid::Uuid>,Query)),
+    responses((status=200,body=contracts::JobHistory),(status=404,body=contracts::Problem)))]
+pub(crate) async fn history(
+    State(state): State<ApiState>,
+    scope: crate::auth::ProjectScope,
+    Extension(trace): Extension<TraceId>,
+    Extension(auth): Extension<Authenticated>,
+    axum::extract::Query(page): axum::extract::Query<Page>,
+) -> Result<Json<contracts::JobHistory>, ApiError> {
+    state
+        .app
+        .project_jobs(&auth, scope.project, page.cursor, page.limit.unwrap_or(50))
+        .await
+        .map(Json)
+        .map_err(|e| ApiError::from_app(e, &trace))
+}
+
+#[utoipa::path(get,path="/api/v1/jobs/{jid}/lines",
+    params(("jid"=uuid::Uuid,Path),("limit"=Option<i64>,Query),("after"=Option<i32>,Query)),
+    responses((status=200,body=contracts::ImportLines),(status=404,body=contracts::Problem)))]
+pub(crate) async fn lines(
+    State(state): State<ApiState>,
+    Extension(trace): Extension<TraceId>,
+    Extension(auth): Extension<Authenticated>,
+    Path(jid): Path<String>,
+    axum::extract::Query(page): axum::extract::Query<Page>,
+) -> Result<Json<contracts::ImportLines>, ApiError> {
+    state
+        .app
+        .import_lines(
+            &auth,
+            parse_job(&jid, &trace)?,
+            page.after.unwrap_or(0),
+            page.limit.unwrap_or(50),
+        )
+        .await
+        .map(Json)
+        .map_err(|e| ApiError::from_app(e, &trace))
+}
+
+#[utoipa::path(post,path="/api/v1/jobs/{jid}:retry",params(("jid"=uuid::Uuid,Path)),
+    responses((status=202,body=JobResponse),(status=404,body=contracts::Problem),(status=409,body=contracts::Problem)))]
+pub(crate) async fn retry(
+    State(state): State<ApiState>,
+    Extension(trace): Extension<TraceId>,
+    Extension(auth): Extension<Authenticated>,
+    Path(jid): Path<String>,
+) -> Result<(axum::http::StatusCode, Json<JobResponse>), ApiError> {
+    let id = jid
+        .strip_suffix(":retry")
+        .ok_or_else(|| ApiError::new(ErrorCode::ValidationSchema, &trace))?;
+    let job = state
+        .app
+        .retry_parse_job(&auth, parse_job(id, &trace)?, Some(trace.0.clone()))
+        .await
+        .map_err(|e| ApiError::from_app(e, &trace))?;
+    Ok((axum::http::StatusCode::ACCEPTED, Json(job)))
+}
+
+// Axum matches the entire final segment, including the operation suffix.
+async fn action(
+    state: State<ApiState>,
+    trace: Extension<TraceId>,
+    auth: Extension<Authenticated>,
+    jid: Path<String>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    if jid.0.ends_with(":retry") {
+        return Ok(retry(state, trace, auth, jid).await?.into_response());
+    }
+    Ok(cancel(state, trace, auth, jid).await?.into_response())
 }

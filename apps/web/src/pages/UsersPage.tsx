@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Navigate, useSearchParams } from "react-router-dom";
 import { AppShell } from "../components/AppShell";
-import { EmptyState, ErrorNotice } from "../components/ui";
+import { EmptyState, ErrorNotice, Modal } from "../components/ui";
 import { useT, type MessageKey } from "../i18n";
 import { listMembers, updateMemberRole } from "../lib/api";
 import type { Me, MemberSummary, Membership } from "../lib/types";
 
 const ROLES = ["OWNER", "ARCHITECT", "DEVELOPER", "TESTER", "VIEWER"] as const;
 
-export function UsersPage({ me, onLoggedOut }: { me: Me; onLoggedOut: () => void }) {
+export function UsersPage({ me, onLoggedOut, onMembershipChange }: { me: Me; onLoggedOut: () => void; onMembershipChange?: () => void }) {
   const [params, setParams] = useSearchParams();
   const projects = me.memberships.filter(({ role }) => role === "OWNER" || role === "ARCHITECT");
   const selected = params.get("project") ?? projects[0]?.project_id;
@@ -17,14 +17,17 @@ export function UsersPage({ me, onLoggedOut }: { me: Me; onLoggedOut: () => void
   return (
     <AppShell me={me} project={project} active="users" onLoggedOut={onLoggedOut}>
       <ProjectMembers key={project.project_id} projects={projects} project={project}
+        userId={me.user_id} onMembershipChange={onMembershipChange}
         onSelect={(id) => setParams({ project: id })} />
     </AppShell>
   );
 }
 
 function ProjectMembers({
-  projects, project, onSelect,
+  projects, project, onSelect, userId, onMembershipChange,
 }: {
+  userId: string;
+  onMembershipChange?: () => void;
   projects: Membership[];
   project: Membership;
   onSelect: (id: string) => void;
@@ -34,28 +37,48 @@ function ProjectMembers({
   const [members, setMembers] = useState<MemberSummary[]>([]);
   const [error, setError] = useState<unknown>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [pending, setPending] = useState<{ member: MemberSummary; role: string } | null>(null);
+  const roleLabel = (role: string) => t(`role.${role}` as MessageKey);
+  const activeOwners = members.filter((m) => m.is_active && m.role === "OWNER").length;
+  const isLast = (m: MemberSummary) => m.is_active && m.role === "OWNER" && activeOwners === 1;
   const [busy, setBusy] = useState<string | null>(null);
 
+  const [loading, setLoading] = useState(true);
+  const generation = useRef(0);
   const load = useCallback(async () => {
+    const request = ++generation.current;
+    setLoading(true);
+    setError(null);
     try {
       const response = await listMembers(project.project_id);
+      if (request !== generation.current) return;
       setMembers(response.members);
       setError(null);
     } catch (cause) {
+      if (request !== generation.current) return;
+      setMembers([]);
       setError(cause);
+    } finally {
+      if (request === generation.current) setLoading(false);
     }
   }, [project]);
 
   useEffect(() => {
     void load();
+    return () => { ++generation.current; };
   }, [load]);
 
   async function changeRole(member: MemberSummary, role: string) {
+    setPending(null);
     setBusy(member.user_id);
     setNotice(null);
     try {
       await updateMemberRole(project.project_id, member.user_id, role);
-      setNotice(t("users.updated", { name: member.display_name, role }));
+      setNotice(t("users.updated", { name: member.display_name, role: roleLabel(role) }));
+      if (member.user_id === userId && onMembershipChange) {
+        onMembershipChange();
+        return;
+      }
       await load();
     } catch (cause) {
       setError(cause);
@@ -85,19 +108,31 @@ function ProjectMembers({
               </option>
             ))}
           </select>
-          <span className="chip">{members.length}</span>
+          {!loading && !error && <span className="chip">{members.length}</span>}
         </div>
       </div>
 
-      {notice ? <div className="page-notice">{notice}</div> : null}
-      {error ? <ErrorNotice error={error} /> : null}
+      {pending && (
+        <Modal title={t("users.confirm")} onClose={() => setPending(null)}>
+          <p>{project.project_name} · {pending.member.display_name} ({pending.member.login_id})</p>
+          <p><strong>{roleLabel(pending.member.role)} → {roleLabel(pending.role)}</strong></p>
+          {pending.member.role_source === "SCIM" && <p>{t("users.manualWarning")}</p>}
+          {pending.role === "OWNER" && <p>{t("users.ownerWarning")}</p>}
+          {pending.member.user_id === userId && <p>{t("users.selfWarning")}</p>}
+          <button className="btn btn-primary" onClick={() => changeRole(pending.member, pending.role)}>
+            {t("users.apply")}
+          </button>
+        </Modal>
+      )}
+      {notice ? <div className="page-notice" role="status">{notice}</div> : null}
+      {error ? <ErrorNotice error={error} onRetry={() => void load()} /> : null}
 
       <div className="panel">
         <div className="panel-head">
           <span className="panel-title">{t("users.members")}</span>
         </div>
-        {members.length === 0 ? (
-          <EmptyState title={t("users.empty")} hint={t("users.emptyHint")} />
+        {loading ? <p className="panel-body" role="status">{t("common.loading")}</p> : error && !members.length ? null : members.length === 0 ? (
+          <EmptyState title={t("users.empty")} hint={t("users.noMembersHint")} />
         ) : (
           <div className="table-wrap">
             <table className="data">
@@ -107,6 +142,7 @@ function ProjectMembers({
                   <th>{t("users.displayName")}</th>
                   <th>{t("users.email")}</th>
                   <th>{t("users.status")}</th>
+                  <th>{t("users.source")}</th>
                   <th>{t("users.role")}</th>
                 </tr>
               </thead>
@@ -117,13 +153,14 @@ function ProjectMembers({
                     <td>{member.display_name}</td>
                     <td className="faint">{member.email ?? "—"}</td>
                     <td>{member.is_active ? t("users.active") : t("users.inactive")}</td>
+                    <td>{member.role_source === "SCIM" ? t("users.directory") : member.role_source === "MANUAL" ? t("users.manual") : "—"}</td>
                     <td>
                       <select
                         className="select"
                         value={member.role}
                         aria-label={member.display_name + " " + t("users.role")}
-                        disabled={!canEdit || !!busy}
-                        onChange={(event) => changeRole(member, event.target.value)}
+                        disabled={!canEdit || !!busy || isLast(member) || !member.is_active}
+                        onChange={(event) => setPending({ member, role: event.target.value })}
                       >
                         {ROLES.map((role) => (
                           <option key={role} value={role}>
@@ -131,6 +168,7 @@ function ProjectMembers({
                           </option>
                         ))}
                       </select>
+                      {canEdit && isLast(member) && <p className="faint">{t("users.lastOwner")}</p>}
                     </td>
                   </tr>
                 ))}

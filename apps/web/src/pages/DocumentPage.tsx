@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import type { MessageKey } from "../i18n";
 import { useT } from "../i18n";
 import {
@@ -27,7 +27,7 @@ import { locationLabel, matchesEvidence } from "../lib/evidence";
 import { asLocator, canManageDocuments } from "../lib/types";
 import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice, JobStrip, Modal, StatusBadge, statusText } from "../components/ui";
-import { PdfViewer } from "../pdf/PdfViewer";
+const PdfViewer = lazy(() => import("../pdf/PdfViewer").then((module) => ({ default: module.PdfViewer })));
 
 const TERMINAL = new Set(["SUCCEEDED", "SUCCEEDED_WITH_ERRORS", "FAILED", "CANCELLED", "TIMEOUT"]);
 
@@ -43,12 +43,24 @@ export function DocumentPage({
   const { t, lang } = useT();
   const { did = "" } = useParams();
   const navigate = useNavigate();
+  const { state } = useLocation();
+  const fromSearch = typeof state?.search === "string" && state.search.startsWith("?");
+  function goBack() {
+    if (fromSearch) {
+      navigate({ pathname: "/projects/" + membership.project_id + "/search", search: state.search },
+        { replace: true, state: { focusChunk: state.focusChunk } });
+    } else navigate("/projects/" + membership.project_id + "/documents");
+  }
   const [searchParams, setSearchParams] = useSearchParams();
   const [loadedDocument, setDocument] = useState<DocumentDetail | null>(null);
   const [loadedRevisions, setRevisions] = useState<RevisionSummary[]>([]);
   const [activating, setActivating] = useState("");
   const { loading, error, run: runLoad, setError } = useAsyncAction();
   const canWrite = canManageDocuments(membership);
+  const [retry, setRetry] = useState<{ target: RevisionSummary; key: string; acceptedId?: string } | null>(null);
+  const [parseError, setParseError] = useState<unknown>(null);
+  const active = useRef(0);
+  useEffect(() => () => { active.current++; }, []);
   const [parsing, setParsing] = useState(false);
   const [job, setJob] = useState<JobResponse | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -116,27 +128,32 @@ export function DocumentPage({
     void load();
   }, [load]);
 
-  async function runParse(target = document?.current_revision) {
+  async function runParse(target = document?.current_revision, key = crypto.randomUUID() as string, acceptedId?: string) {
     if (!target || parsing || !canWrite || activating) return;
+    const run = ++active.current;
     setParsing(true);
+    setParseError(null);
+    setRetry(null);
     setJob(null);
     try {
-      const accepted = await parseDocument(did, target.id, crypto.randomUUID());
-      for (let attempt = 0; attempt < 1200; attempt += 1) {
-        const current = await getJob(accepted.job_id);
+      acceptedId ??= (await parseDocument(did, target.id, key)).job_id;
+      for (let attempt = 0; attempt < 240 && active.current === run; attempt++) {
+        const current = await getJob(acceptedId);
+        if (active.current !== run) return;
         setJob(current);
         if (TERMINAL.has(current.status)) {
           await load();
           return;
         }
-        await new Promise((resolve) => setTimeout(resolve, 600));
+        await new Promise((resolve) => setTimeout(resolve, Math.min(3000, 600 * (attempt + 1))));
       }
-      await load();
-      setError(new Error(t("upload.waitTimeout")));
+      if (active.current === run) throw new Error(t("upload.waitTimeout"));
     } catch (cause) {
-      setError(cause);
+      if (active.current !== run) return;
+      setParseError(cause);
+      setRetry({ target, key, acceptedId });
     } finally {
-      setParsing(false);
+      if (active.current === run) setParsing(false);
     }
   }
 
@@ -186,7 +203,7 @@ export function DocumentPage({
     next.delete("evidence_id");
     next.delete("quote");
     next.set("page", String(clamped));
-    setSearchParams(next, { replace: true });
+    setSearchParams(next, { replace: true, state });
   }
 
   return (
@@ -209,18 +226,26 @@ export function DocumentPage({
           ) : null}
         </div>
         <div className="actions">
-          {revision?.parsed_at && viewingCurrent ? (
+          {revision?.parsed_at ? (
             <Link
               className="btn"
-              to={`/projects/${membership.project_id}/documents/${did}/explorer`}
+              to={`/projects/${membership.project_id}/documents/${did}/explorer?revision=${revision.id}`}
             >
               {t("document.explorer")}
             </Link>
           ) : null}
+          {canWrite && document && (
+            <Link className="btn btn-primary" to={"/projects/" + membership.project_id + "/documents"}
+              state={{ append: { id: document.id, title: document.title, doc_type: document.doc_type,
+                business_domain: document.business_domain, project_id: membership.project_id } }}>
+              {t("upload.append")}
+            </Link>
+          )}
           {canWrite && revision && viewingCurrent ? (
             <button
               className="btn"
-              onClick={() => void runParse()}
+              onClick={() => void runParse(undefined, retry?.target.id === revision?.id ? retry?.key : undefined,
+                retry?.target.id === revision?.id ? retry?.acceptedId : undefined)}
               disabled={parsing || !!activating || ["RUNNING", "PENDING", "QUEUED"].includes(revision.parse_status)}
             >
               {revision.parse_status === "NOT_PARSED" ? t("document.parse") : t("document.reparse")}
@@ -244,6 +269,13 @@ export function DocumentPage({
           <ErrorNotice error={error} onRetry={() => void load()} />
         </div>
       ) : null}
+      {parseError && retry ? <div className="page-error">
+        <ErrorNotice error={parseError} />
+        <button className="btn btn-primary" disabled={parsing || !!activating}
+          onClick={() => void runParse(retry.target, retry.key, retry.acceptedId)}>
+          {t(retry.acceptedId ? "ux.refreshJob" : "ux.retryParse")} · {retry.target.id.slice(0, 8)}
+        </button>
+      </div> : null}
       {job ? <JobStrip job={job} /> : null}
 
       <section className="panel panel-body section-gap stack">
@@ -298,7 +330,8 @@ export function DocumentPage({
                             <button
                               className="btn btn-sm"
                               disabled={!!activating || parsing || ["RUNNING", "PENDING", "QUEUED"].includes(item.parse_status)}
-                              onClick={() => void runParse(item)}
+                              onClick={() => void runParse(item, retry?.target.id === item.id ? retry.key : undefined,
+                                retry?.target.id === item.id ? retry.acceptedId : undefined)}
                             >
                               {t("document.retryPending")}
                             </button>
@@ -392,9 +425,9 @@ export function DocumentPage({
             </div>
             <button
               className="btn btn-ghost btn-sm"
-              onClick={() => navigate(`/projects/${membership.project_id}/documents`)}
+              onClick={goBack}
             >
-              {t("common.back")}
+              {t(fromSearch ? "ux.toSearch" : "common.back")}
             </button>
           </aside>
 
@@ -417,7 +450,9 @@ export function DocumentPage({
                   </button>
                   {quote ? <span className="chip chip-accent">{t("search.quote")}</span> : null}
                 </div>
-                <PdfViewer key={revision.id} documentId={did} revisionId={revision.id} page={page} quote={quote} />
+                <Suspense fallback={<div role="status">{t("common.loading")}</div>}>
+                  <PdfViewer key={revision.id} documentId={did} revisionId={revision.id} page={page} quote={quote} before={evidence?.context_before} after={evidence?.context_after} />
+                </Suspense>
               </>
             ) : (
               <div className="panel panel-body stack">
@@ -444,6 +479,7 @@ export function DocumentPage({
           <p className="muted modal-copy">{t("document.deleteBody")}</p>
           <input
             className="input"
+            aria-label={t("document.deletePlaceholder")}
             placeholder={t("document.deletePlaceholder")}
             value={confirmTitle}
             onChange={(event) => setConfirmTitle(event.target.value)}

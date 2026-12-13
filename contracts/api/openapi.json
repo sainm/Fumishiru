@@ -88,6 +88,16 @@
         "responses": {
           "204": {
             "description": ""
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -527,6 +537,16 @@
             "name": "revision_id",
             "in": "query",
             "description": "Revision ID",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "node_id",
+            "in": "query",
+            "description": "Document-tree node and its descendants within this revision",
             "required": false,
             "schema": {
               "type": "string",
@@ -1075,6 +1095,65 @@
         }
       }
     },
+    "/api/v1/jobs/{jid}/lines": {
+      "get": {
+        "tags": [
+          "crate::routes::job"
+        ],
+        "operationId": "lines",
+        "parameters": [
+          {
+            "name": "jid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportLines"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/jobs/{jid}:cancel": {
       "post": {
         "tags": [
@@ -1095,6 +1174,57 @@
         ],
         "responses": {
           "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/jobs/{jid}:retry": {
+      "post": {
+        "tags": [
+          "crate::routes::job"
+        ],
+        "operationId": "retry",
+        "parameters": [
+          {
+            "name": "jid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
             "description": "",
             "content": {
               "application/json": {
@@ -1272,6 +1402,15 @@
         "operationId": "register",
         "parameters": [
           {
+            "name": "parse",
+            "in": "query",
+            "description": "Queue parsing in the registration transaction",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "pid",
             "in": "path",
             "description": "Project ID",
@@ -1333,6 +1472,15 @@
         ],
         "operationId": "register_revision",
         "parameters": [
+          {
+            "name": "parse",
+            "in": "query",
+            "description": "Queue parsing in the registration transaction",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
           {
             "name": "pid",
             "in": "path",
@@ -1869,6 +2017,15 @@
         "operationId": "discard_ontology_draft",
         "parameters": [
           {
+            "name": "If-Match",
+            "in": "header",
+            "description": "draft_etag（草稿の操作時は必須）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "pid",
             "in": "path",
             "description": "Project ID",
@@ -1884,6 +2041,16 @@
             "description": "Discarded"
           },
           "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
             "description": "",
             "content": {
               "application/json": {
@@ -1968,6 +2135,15 @@
         "operationId": "upsert_entity_type",
         "parameters": [
           {
+            "name": "If-Match",
+            "in": "header",
+            "description": "draft_etag（草稿の操作時は必須）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "pid",
             "in": "path",
             "description": "Project ID",
@@ -2008,6 +2184,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -2020,6 +2206,15 @@
         "summary": "DRAFT から型を削除する（参照されている型は消せない）。",
         "operationId": "delete_entity_type",
         "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "draft_etag（草稿の操作時は必須）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "pid",
             "in": "path",
@@ -2070,6 +2265,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -2081,6 +2286,18 @@
         ],
         "operationId": "publish_ontology",
         "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "draft_etag（草稿の操作時は必須）",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
           {
             "name": "pid",
             "in": "path",
@@ -2122,6 +2339,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -2134,6 +2361,15 @@
         "summary": "DRAFT に関係型を追加 / 更新する。",
         "operationId": "upsert_relation_type",
         "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "draft_etag（草稿の操作時は必須）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "pid",
             "in": "path",
@@ -2175,6 +2411,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -2187,6 +2433,15 @@
         "summary": "DRAFT から関係型を削除する。",
         "operationId": "delete_relation_type",
         "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "draft_etag（草稿の操作時は必須）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
           {
             "name": "pid",
             "in": "path",
@@ -2219,6 +2474,16 @@
             }
           },
           "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
             "description": "",
             "content": {
               "application/json": {
@@ -2361,6 +2626,48 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/GraphRebuildResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{pid}/graph/rebuild-jobs": {
+      "post": {
+        "tags": [
+          "crate::routes::graph"
+        ],
+        "operationId": "rebuild_job",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "description": "Project ID",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdempotentJob"
                 }
               }
             }
@@ -2727,6 +3034,65 @@
             }
           },
           "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/projects/{pid}/jobs": {
+      "get": {
+        "tags": [
+          "crate::routes::job"
+        ],
+        "operationId": "history",
+        "parameters": [
+          {
+            "name": "pid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobHistory"
+                }
+              }
+            }
+          },
+          "404": {
             "description": "",
             "content": {
               "application/json": {
@@ -4305,6 +4671,8 @@
       "GraphSubgraphResponse": {
         "type": "object",
         "required": [
+          "root_id",
+          "has_more",
           "nodes",
           "edges"
         ],
@@ -4315,11 +4683,119 @@
               "$ref": "#/components/schemas/GraphEdge"
             }
           },
+          "has_more": {
+            "type": "boolean"
+          },
           "nodes": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/GraphEntity"
             }
+          },
+          "root_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "IdempotentJob": {
+        "type": "object",
+        "required": [
+          "job_id",
+          "status",
+          "created"
+        ],
+        "properties": {
+          "created": {
+            "type": "boolean"
+          },
+          "job_id": {
+            "$ref": "#/components/schemas/JobId"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JobStatus"
+          }
+        }
+      },
+      "ImportLine": {
+        "type": "object",
+        "required": [
+          "line",
+          "status"
+        ],
+        "properties": {
+          "child_job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "child_status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "document_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "error": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/JobErrorItem"
+              }
+            ]
+          },
+          "line": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "retry_job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "revision_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string",
+            "description": "QUEUED is a registration result, not a successful parse."
+          }
+        }
+      },
+      "ImportLines": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImportLine"
+            }
+          },
+          "next_after": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
           }
         }
       },
@@ -4440,6 +4916,88 @@
           }
         }
       },
+      "JobHistory": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JobHistoryEntry"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          }
+        }
+      },
+      "JobHistoryEntry": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/JobResponse"
+          },
+          {
+            "type": "object",
+            "required": [
+              "created_at",
+              "can_cancel",
+              "can_retry"
+            ],
+            "properties": {
+              "can_cancel": {
+                "type": "boolean"
+              },
+              "can_retry": {
+                "type": "boolean"
+              },
+              "created_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "document_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              },
+              "document_title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "finished_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "retry_job_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              },
+              "revision_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid"
+              }
+            }
+          }
+        ]
+      },
       "JobId": {
         "type": "string",
         "format": "uuid",
@@ -4467,6 +5025,13 @@
           "chunks_done"
         ],
         "properties": {
+          "build_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
           "cells_done": {
             "type": "integer",
             "format": "int64"
@@ -4477,6 +5042,14 @@
           },
           "chunks_done": {
             "type": "integer",
+            "format": "int64"
+          },
+          "coverage": {},
+          "entities": {
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64"
           },
           "files_done": {
@@ -4493,6 +5066,13 @@
           },
           "phase": {
             "type": "string"
+          },
+          "relationships": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
           },
           "skipped_duplicate": {
             "type": "integer",
@@ -4642,6 +5222,7 @@
       "MemberSummary": {
         "type": "object",
         "required": [
+          "role_source",
           "user_id",
           "login_id",
           "display_name",
@@ -4666,6 +5247,9 @@
           },
           "role": {
             "$ref": "#/components/schemas/Role"
+          },
+          "role_source": {
+            "type": "string"
           },
           "user_id": {
             "$ref": "#/components/schemas/UserId"
@@ -4803,6 +5387,13 @@
             ],
             "format": "uuid",
             "description": "この草稿を複製した元の版。初版や公開版では未設定。"
+          },
+          "draft_etag": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "編集中は新しい応答ごとにこの値を保持し、更新・公開・破棄の If-Match にそのまま送る。"
           },
           "entity_types": {
             "type": "array",
@@ -5004,7 +5595,7 @@
           },
           "version": {
             "type": "string",
-            "description": "新しく公開する版の名前。`draft=true` のときは無視される。"
+            "description": "新しく公開する版の名前。草稿では空欄時に草稿名を使う。"
           }
         }
       },
@@ -5103,6 +5694,17 @@
           "document": {
             "$ref": "#/components/schemas/DocumentDetail"
           },
+          "job_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/JobId",
+                "description": "Durable parse receipt when the caller requested ?parse=true."
+              }
+            ]
+          },
           "next": {
             "$ref": "#/components/schemas/NextLinks"
           }
@@ -5115,6 +5717,17 @@
           "next"
         ],
         "properties": {
+          "job_id": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/JobId",
+                "description": "Durable parse receipt when the caller requested ?parse=true."
+              }
+            ]
+          },
           "next": {
             "$ref": "#/components/schemas/NextLinks"
           },
@@ -5196,7 +5809,7 @@
             "items": {
               "type": "string"
             },
-            "description": "現状は `filters.business_domain` に写す（業務機能の実体は未実装）。"
+            "description": "業務領域の互換指定（最大 1 件）。filters.business_domain と矛盾すると 400。"
           },
           "context": {
             "$ref": "#/components/schemas/ContextOptions"
@@ -5499,6 +6112,10 @@
             "format": "double",
             "description": "融合後のスコア（順序付けに使った値）。"
           },
+          "text_match": {
+            "type": "boolean",
+            "description": "正規化した全検索語が、照合済みの根拠本文に存在する場合のみ true。\nfalse は関連候補であり、一致件数には含めない。"
+          },
           "via": {
             "oneOf": [
               {
@@ -5792,6 +6409,10 @@
             "items": {
               "type": "string"
             }
+          },
+          "text_match": {
+            "type": "boolean",
+            "description": "正規化した全検索語が、照合済みの根拠本文に存在する場合のみ true。\nfalse は関連候補であり、一致件数には含めない。"
           }
         }
       },

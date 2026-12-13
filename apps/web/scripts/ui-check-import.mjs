@@ -38,6 +38,7 @@ try {
           { project_id: "demo", project_code: "QA", project_name: "KB", role },
         ] });
     }
+    if (path === project + "/jobs") return send({ items: [] });
     if (path.endsWith("/members")) {
       return send({ members: [{ user_id: "u", display_name: path, role: "DEVELOPER", is_active: true }] });
     }

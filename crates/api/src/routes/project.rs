@@ -50,6 +50,7 @@ pub(crate) async fn list_members(
         members: members
             .into_iter()
             .map(|member| MemberSummary {
+                role_source: member.role_source,
                 user_id: member.user_id,
                 login_id: member.login_id,
                 display_name: member.display_name,

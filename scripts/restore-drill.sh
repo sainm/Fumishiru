@@ -22,8 +22,10 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/fumishiru-drill.XXXXXXXX")"
 PG=""
 GRAPH=""
 API=""
+WORKER=""
 NET=""
 cleanup() {
+  if [ -n "$WORKER" ]; then docker rm -fv "$WORKER" >/dev/null || true; fi
   if [ -n "$API" ]; then docker rm -fv "$API" >/dev/null || true; fi
   if [ "$KEEP" = 1 ] && [ -n "$PG" ]; then
     sql -c "UPDATE core.app_user SET is_active=false,password_hash=NULL WHERE login_id='$DRILL_USER'; UPDATE core.session SET revoked_at=now() WHERE revoked_at IS NULL" >/dev/null 2>&1 || true
@@ -80,6 +82,7 @@ case "${RESTORE_ADOPT_LEGACY_THROUGH:-}" in
   *) echo "既存版の指定が不正です" >&2; exit 1 ;;
 esac
 docker exec "$PG" mkdir -p /tmp/rehearsal/scripts /tmp/rehearsal/deployment
+docker cp "$ROOT/scripts/verify-pg16.sh" "$PG:/tmp/rehearsal/scripts/"
 docker cp "$ROOT/scripts/migrate-catchup.sh" "$PG:/tmp/rehearsal/scripts/"
 docker cp "$ROOT/migrations" "$PG:/tmp/rehearsal/"
 docker cp "$ROOT/deployment/postgres" "$PG:/tmp/rehearsal/deployment/"
@@ -90,6 +93,7 @@ for role in systivra_app systivra_scheduler; do
 done
 sql <<SQL
 ALTER ROLE systivra_app PASSWORD '$SECRET';
+ALTER ROLE systivra_scheduler PASSWORD '$SECRET';
 UPDATE core.session SET revoked_at = now() WHERE revoked_at IS NULL;
 SQL
 [ "$(sql -c 'SELECT count(*) FROM core.session WHERE revoked_at IS NULL')" = 0 ]
@@ -162,6 +166,28 @@ with (root / "projects.jsonl").open("a") as out:
                       "relationships": stats["pg_relationships"], "drift_rate": 0}), file=out)
 PY
 done < "$TMP/projects"
+# Only on this disposable copy: hold original jobs and create a separate smoke project.
+sql -F $'\t' -c "SELECT DISTINCT ON (r.status) d.id, r.id, encode(r.content_hash,'hex')
+  FROM corpus.document_revision r JOIN corpus.document d ON d.id=r.document_id
+  JOIN core.project p ON p.id=d.project_id WHERE d.deleted_at IS NULL AND p.deleted_at IS NULL
+  AND r.status IN ('CURRENT','SUPERSEDED') ORDER BY r.status, r.acquired_at DESC" > "$TMP/originals"
+smoke_project="$(sql -v drill_user="$DRILL_USER" <<'SQL'
+UPDATE core.job SET status='WAITING_APPROVAL' WHERE status IN ('PENDING','QUEUED','RUNNING');
+WITH workspace AS (
+  INSERT INTO core.workspace(code,name) VALUES (:'drill_user','復旧訓練') RETURNING id
+), project AS (
+  INSERT INTO core.project(workspace_id,code,name,source_kind)
+    SELECT id,:'drill_user','復旧確認用','DIR' FROM workspace RETURNING id
+)
+INSERT INTO core.project_member(project_id,user_id,role)
+SELECT project.id,u.id,'OWNER' FROM project CROSS JOIN core.app_user u WHERE u.login_id=:'drill_user'
+RETURNING project_id;
+SQL
+)"
+WORKER="$(docker run -d --network "$NET" --volumes-from "$API" --entrypoint fumishiru-worker \
+  -e DATABASE_URL="postgres://systivra_scheduler:$SECRET@db:5432/drill" \
+  -e NEO4J_DISABLED=1 -e FUMISHIRU_DATA_DIR=/data "$API_IMAGE")"
+printf '%s\n' "$DRILL_PASSWORD" | python3 "$ROOT/scripts/restore_workflow.py" "$BASE" "$DRILL_USER" "$smoke_project" "$TMP/originals"
 sql -c "UPDATE core.session SET revoked_at=now() WHERE revoked_at IS NULL"
 python3 - "$START" "$BACKUP_DIR" "$TMP" "$ROOT/data/phase8/restore-drill.json" <<'PY'
 import json, sys, time
@@ -169,7 +195,8 @@ from pathlib import Path
 start, backup, tmp, report = sys.argv[1:]
 path = Path(report)
 path.parent.mkdir(parents=True, exist_ok=True)
-result = {"backup_dir": backup, "checks_failed": 0, "rto_sec": round(time.monotonic()-float(start), 2),
+result = {"backup_dir": backup, "japanese_revision_workflow": "passed",
+          "restored_original_samples": len((Path(tmp)/"originals").read_text().splitlines()), "checks_failed": 0, "rto_sec": round(time.monotonic()-float(start), 2),
           "projects": [json.loads(row) for row in (Path(tmp)/"projects.jsonl").read_text().splitlines()]}
 path.write_text(json.dumps(result, indent=2)+"\n")
 print(json.dumps(result))

@@ -22,6 +22,7 @@ pub async fn with_security_headers(
 }
 
 pub fn apply(headers: &mut HeaderMap, secure: bool) {
+    insert(headers, header::CACHE_CONTROL, "private, no-store");
     insert(headers, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     insert(headers, header::REFERRER_POLICY, "no-referrer");
     insert(headers, header::X_FRAME_OPTIONS, "DENY");
@@ -53,6 +54,7 @@ mod tests {
     fn baseline_headers_are_set() {
         let mut headers = HeaderMap::new();
         apply(&mut headers, false);
+        assert_eq!(headers["cache-control"], "private, no-store");
         assert_eq!(headers["x-content-type-options"], "nosniff");
         assert_eq!(headers["referrer-policy"], "no-referrer");
         assert_eq!(headers["x-frame-options"], "DENY");

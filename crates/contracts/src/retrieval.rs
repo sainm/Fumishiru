@@ -105,7 +105,7 @@ pub struct RetrievalRequest {
     pub document_ids: Vec<DocumentId>,
     #[serde(default)]
     pub document_types: Vec<DocType>,
-    /// 現状は `filters.business_domain` に写す（業務機能の実体は未実装）。
+    /// 業務領域の互換指定（最大 1 件）。filters.business_domain と矛盾すると 400。
     #[serde(default)]
     pub business_function_ids: Vec<String>,
     #[serde(default = "default_top_k")]
@@ -148,6 +148,10 @@ pub struct RelationPath {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RetrievedChunk {
+    /// 正規化した全検索語が、照合済みの根拠本文に存在する場合のみ true。
+    /// false は関連候補であり、一致件数には含めない。
+    #[serde(default)]
+    pub text_match: bool,
     pub chunk_id: ChunkId,
     pub document_id: DocumentId,
     pub revision_id: RevisionId,

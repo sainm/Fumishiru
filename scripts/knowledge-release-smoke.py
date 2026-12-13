@@ -133,14 +133,26 @@ def main():
         contents = pdf("Fumishiru knowledge release proof " + words[number - 1])
         grant = c.call("POST", docs + ":upload-url", {"filename": f"release-v{number}.pdf", "mime_type": mime, "size_bytes": len(contents)})
         c.call("PUT", grant["upload_url"], contents, headers={"Content-Type": "application/octet-stream"}, raw=True)
-        created = c.call("POST", docs if not did else f"{docs}/{did}/revisions", {
+        registration = docs if not did else f"{docs}/{did}/revisions"
+        metadata = {
             "object_key": grant["object_key"], "doc_type": "BASIC_DESIGN", "title": title,
             "source_revision": f"v{number}", "mime_type": mime,
-        })
+        }
+        if number == 1:
+            registration += "?parse=true"
+        created = c.call("POST", registration, metadata)
+        if number == 1:
+            replay = c.call("POST", registration, metadata)
+            assert created["job_id"] and replay["job_id"] == created["job_id"], "Registration replay changed its parse receipt"
+            assert replay["document"]["id"] == created["document"]["id"]
+            history = c.call("GET", prefix + "/jobs?limit=10")["items"]
+            assert [row["job_id"] for row in history].count(created["job_id"]) == 1, "Accepted job is not recoverable in history"
         return contents, created
 
     def parse(created):
-        job = c.call("POST", created["next"]["parse"], b"", headers={"idempotency-key": str(uuid.uuid4())})
+        job = {"job_id": created["job_id"]} if created.get("job_id") else c.call(
+            "POST", created["next"]["parse"], b"", headers={"idempotency-key": str(uuid.uuid4())}
+        )
         start = time.monotonic()
         while time.monotonic() - start < 75:
             response = c.call("GET", f"/api/v1/jobs/{job['job_id']}")
@@ -175,6 +187,13 @@ def main():
     for body, rid, word in [(v1, rid1, words[0]), (v2, rid2, words[1])]:
         retrieved = c.call("GET", f"/api/v1/documents/{document}/revisions/{rid}/content", raw=True)
         assert retrieved == body, "Original bytes differ"
+        tree = c.call("GET", f"/api/v1/documents/{document}/tree?" + urllib.parse.urlencode({"revision_id": rid}))
+        page = next((node for node in tree["nodes"] if node["locator"].get("page") == 1), None)
+        assert page is not None, "Fixed-version page is absent from the document tree"
+        chunks = c.call("GET", f"/api/v1/documents/{document}/chunks?" + urllib.parse.urlencode({
+            "revision_id": rid, "node_id": page["id"], "limit": 1,
+        }))["items"]
+        assert chunks and word in chunks[0]["text"], "Fixed-version chapter does not match its original"
         hits = c.call("POST", prefix + "/knowledge/search", {
             "query": word, "mode": "lexical", "filters": {"revision_id": rid},
         })["results"]

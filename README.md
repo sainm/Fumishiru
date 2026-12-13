@@ -17,7 +17,7 @@
 
 ## Compose で起動
 
-開発用 Compose は **PostgreSQL 16 + pgvector + pg_trgm**、Neo4j、API、worker、Web を起動します。
+開発用 Compose は **PostgreSQL 16 + pgvector + pg_trgm**、API、worker、Web を起動します。
 認証設定が開発専用のため、本番公開には使用しないでください。
 
 ```sh
@@ -27,6 +27,7 @@ if [ ! -e .env ]; then
     "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env)
 fi
 docker compose up -d --build --wait
+./scripts/doctor.sh
 # 空の新規 DB で 1 回だけ実行。パスワードは画面の指示に従って入力する。
 ./scripts/bootstrap-owner.sh --compose first-owner MAIN KB01
 ```
@@ -35,6 +36,19 @@ http://localhost:3000 で `first-owner` と登録したパスワードを使い�
 登録は Compose の db・api 内で行い、ホストの別 DB には接続しません。既存環境はこの初回登録を飛ばしてください。
 本番では [初回 OWNER 登録](docs/phase8/operations.md#初回-owner-登録) を参照してください。
 PG18 など別メジャーのボリュームは PG16 に転用しないでください。
+
+### Neo4j は必要な場合だけ
+通常は PostgreSQL の文書構造表示だけで利用できます。投影を使用する場合は、既存の
+`.env` に正しい `NEO4J_PASSWORD` があることを確認し、以下の構成を使います。
+以前から投影を利用中の場合も同じ 2 ファイルを指定してください。データボリュームは削除しません。
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.graph.yml up -d --build --wait
+./scripts/doctor.sh --graph
+```
+
+診断は読み取り専用です。Web、API、DB、worker のうち、どこで準備が止まったかを表示します。
+投影だけの障害なら PG の検索・原本参照は利用できます。既存の Neo4j 認証情報は変更しないでください。
 
 ## ローカル開発
 

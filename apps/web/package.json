@@ -19,6 +19,7 @@
     "check:ui:search-evidence": "node scripts/ui-check-search-evidence.mjs",
     "check:ui:all": "node scripts/check-ui-all.mjs",
     "check:ui:knowledge": "node scripts/ui-check-knowledge.mjs",
+    "check:ui:ux": "node scripts/ui-check-ux.mjs",
     "check:ui:import": "node scripts/ui-check-import.mjs"
   },
   "dependencies": {

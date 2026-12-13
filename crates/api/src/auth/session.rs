@@ -1,12 +1,7 @@
 //! セッション Cookie。
 //!
-//! **サーバー側にセッション表を持たない**（`detail/02` に該当表が無い）。
-//! Cookie は `user_id` と有効期限だけを持ち、HMAC で改竄を防ぐ。
-//!
-//! 代償として、ログアウトは「Cookie を消す」だけで、盗まれた Cookie は
-//! 期限まで有効。強制失効は署名鍵の更新（全員ログアウト）しかない。
-//! これは Phase 1 の割り切り。プロジェクトからの除外は毎リクエスト
-//! `core.project_member` を見るので**即座に効く**（越権は起きない）。
+//! 署名 Cookie の利用者・セッション ID に加え、DB の失効・有効期限・
+//! アカウント状態を確認する。ログアウトは DB への反映後に Cookie を削除する。
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -43,8 +38,19 @@ pub struct SessionConfig {
 pub enum SessionConfigError {
     #[error("SESSION_SECRET が未設定、または 32 バイト未満")]
     MissingSecret,
+    #[error("SESSION_IDLE_MINUTES は 0（無効）〜720 分で指定してください")]
+    InvalidIdle,
 }
 
+fn parse_idle(raw: Option<&str>) -> Result<Option<Duration>, SessionConfigError> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("0") => Ok(None),
+        Some(s) => match s.parse::<i64>() {
+            Ok(m @ 1..=720) => Ok(Some(Duration::minutes(m))),
+            _ => Err(SessionConfigError::InvalidIdle),
+        },
+    }
+}
 impl SessionConfig {
     pub fn new(key: Vec<u8>, ttl: Duration, secure: bool) -> Self {
         Self {
@@ -75,11 +81,7 @@ impl SessionConfig {
         let secure = std::env::var("SESSION_COOKIE_SECURE")
             .map(|v| v != "false")
             .unwrap_or(true);
-        let idle = std::env::var("SESSION_IDLE_MINUTES")
-            .ok()
-            .and_then(|v| v.parse::<i64>().ok())
-            .filter(|v| *v > 0)
-            .map(Duration::minutes);
+        let idle = parse_idle(std::env::var("SESSION_IDLE_MINUTES").ok().as_deref())?;
         Ok(Self::new(secret.into_bytes(), Duration::hours(12), secure).with_idle(idle))
     }
 
@@ -234,6 +236,14 @@ mod tests {
         )
     }
 
+    #[test]
+    fn idle_configuration_is_explicit_and_bounded() {
+        assert_eq!(parse_idle(None).unwrap(), None);
+        assert_eq!(parse_idle(Some("0")).unwrap(), None);
+        assert_eq!(parse_idle(Some("1")).unwrap(), Some(Duration::seconds(60)));
+        assert!(parse_idle(Some("mistyped")).is_err());
+        assert!(parse_idle(Some("721")).is_err());
+    }
     #[test]
     fn issued_token_verifies() {
         let c = cfg();

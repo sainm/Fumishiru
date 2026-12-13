@@ -1517,3 +1517,39 @@ table.data.matrix td.matrix-cell-clickable:hover {
   outline: 1px solid var(--accent, #4080ff);
   outline-offset: -1px;
 }
+
+/* Keep the working project visible when the header wraps. */
+.topbar { flex-wrap: wrap; gap: 8px 14px; }
+.topbar .brand { flex-shrink: 0; }
+.topbar .project-chip { display: flex; min-width: min(210px,100%); max-width: min(340px,100%); }
+.project-chip .chip, .project-chip .num, .topbar-user { max-width: 12rem; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.topbar .nav { min-width: 0; }
+@media (max-width: 1280px) {
+  .topbar .nav { order: 6; width: 100%; margin: 0; overflow-x: auto; }
+  .topbar .brand-tagline { display: none; }
+  .topbar .project-chip { order: 1; }
+  .topbar-spacer { order: 2; }
+  .topbar > .nav-link, .topbar .select, .topbar .topbar-user, .topbar .topbar-logout { order: 3; }
+}
+@media (max-width: 820px) {
+  .topbar { gap: 5px 8px; padding: 8px 12px; }
+  .topbar .project-chip { order: 5; width: 100%; max-width: 100%; }
+  .topbar .project-chip .chip { margin-left: auto; }
+  .topbar .topbar-user { display: none; }
+  .topbar .topbar-logout { white-space: nowrap; }
+  .topbar .nav { flex-wrap: wrap; }
+  .topbar .nav-link { padding: 5px 7px; }
+  .panel-head, .actions, .filters { flex-wrap: wrap; min-width: 0; }
+  .page-title, .page-subtitle, .error-meta, .modal strong { overflow-wrap: anywhere; }
+  .page, .panel, .job-strip, .search-layout > * { min-width: 0; }
+}
+
+#import-lookup { flex: 1 1 200px; min-width: 0; }
+.modal .select { min-width: 0; max-width: 100%; }
+.modal .field { min-width: 0; }
+.job-strip, .explorer-tree .row { flex-wrap: wrap; overflow-wrap: anywhere; }
+
+.task-log { margin-block: 12px; overflow-wrap: anywhere; }
+.task-log article { padding-block: 10px; border-bottom: 1px solid var(--line); }
+.coverage-note { flex-basis: 100%; padding: 10px; background: var(--surface-2); border-inline-start: 3px solid var(--accent); }
+.coverage-note summary { font-weight: 600; cursor: pointer; }

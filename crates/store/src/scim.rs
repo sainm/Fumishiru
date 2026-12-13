@@ -32,6 +32,7 @@ pub struct ScimGroupRow {
 
 #[derive(Debug, Clone)]
 pub struct MemberRow {
+    pub role_source: String,
     pub user_id: UserId,
     pub login_id: String,
     pub display_name: String,
@@ -52,14 +53,40 @@ fn user_row(row: &sqlx::postgres::PgRow) -> ScimUserRow {
 }
 
 impl Store {
-    pub async fn list_scim_users(&self, tx: &mut Tx<'_>) -> Result<Vec<ScimUserRow>, StoreError> {
+    /// 同一ページの総数、結果、所属を同じ時点で読む。
+    pub async fn begin_directory_read(&self) -> Result<Tx<'_>, StoreError> {
+        let mut tx = self.begin_unscoped().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+
+    pub async fn page_scim_users(
+        &self,
+        tx: &mut Tx<'_>,
+        name: Option<&str>,
+        offset: i64,
+        count: i64,
+    ) -> Result<(i64, Vec<ScimUserRow>), StoreError> {
+        let total = sqlx::query_scalar(
+            "SELECT count(*) FROM core.app_user
+            WHERE $1::text IS NULL OR lower(login_id) = lower($1)",
+        )
+        .bind(name)
+        .fetch_one(&mut **tx)
+        .await?;
         let rows = sqlx::query(
             "SELECT id, login_id, display_name, email, is_active, scim_version
-               FROM core.app_user ORDER BY login_id",
+               FROM core.app_user WHERE $1::text IS NULL OR lower(login_id) = lower($1)
+              ORDER BY login_id, id LIMIT $2 OFFSET $3",
         )
+        .bind(name)
+        .bind(count)
+        .bind(offset)
         .fetch_all(&mut **tx)
         .await?;
-        Ok(rows.iter().map(user_row).collect())
+        Ok((total, rows.iter().map(user_row).collect()))
     }
 
     pub async fn find_scim_user(
@@ -126,29 +153,80 @@ impl Store {
         Ok(row.as_ref().map(user_row))
     }
 
+    pub async fn page_scim_groups(
+        &self,
+        tx: &mut Tx<'_>,
+        name: Option<&str>,
+        offset: i64,
+        count: i64,
+    ) -> Result<(i64, Vec<ScimGroupRow>), StoreError> {
+        let total = sqlx::query_scalar(
+            "SELECT count(*) FROM core.external_group
+            WHERE $1::text IS NULL OR lower(display_name) = lower($1)",
+        )
+        .bind(name)
+        .fetch_one(&mut **tx)
+        .await?;
+        let rows = self.group_rows(tx, name, None, offset, Some(count)).await?;
+        Ok((total, rows))
+    }
+
+    /// 全所属の再計算はページ上限を適用しない。
     pub async fn list_scim_groups(&self, tx: &mut Tx<'_>) -> Result<Vec<ScimGroupRow>, StoreError> {
+        self.group_rows(tx, None, None, 0, None).await
+    }
+
+    pub async fn find_scim_group(
+        &self,
+        tx: &mut Tx<'_>,
+        id: Uuid,
+    ) -> Result<Option<ScimGroupRow>, StoreError> {
+        Ok(self.group_rows(tx, None, Some(id), 0, Some(1)).await?.pop())
+    }
+
+    async fn group_rows(
+        &self,
+        tx: &mut Tx<'_>,
+        name: Option<&str>,
+        id: Option<Uuid>,
+        offset: i64,
+        count: Option<i64>,
+    ) -> Result<Vec<ScimGroupRow>, StoreError> {
         let groups = sqlx::query(
             "SELECT id, provider, external_id, display_name, role, scim_version
-               FROM core.external_group ORDER BY display_name",
+               FROM core.external_group WHERE ($1::text IS NULL OR lower(display_name) = lower($1))
+                 AND ($2::uuid IS NULL OR id = $2)
+              ORDER BY display_name, id LIMIT $3 OFFSET $4",
         )
+        .bind(name)
+        .bind(id)
+        .bind(count)
+        .bind(offset)
         .fetch_all(&mut **tx)
         .await?;
+        let ids = groups
+            .iter()
+            .map(|g| g.get::<Uuid, _>("id"))
+            .collect::<Vec<_>>();
+        let mut members = std::collections::HashMap::<Uuid, Vec<ScimUserRow>>::new();
+        if !ids.is_empty() {
+            let rows = sqlx::query(
+                "SELECT m.group_id, u.id, u.login_id, u.display_name, u.email, u.is_active, u.scim_version
+                   FROM core.external_group_member m JOIN core.app_user u ON u.id = m.user_id
+                  WHERE m.group_id = ANY($1) ORDER BY m.group_id, u.login_id, u.id",
+            ).bind(&ids).fetch_all(&mut **tx).await?;
+            for row in rows {
+                members
+                    .entry(row.get("group_id"))
+                    .or_default()
+                    .push(user_row(&row));
+            }
+        }
         let mut result = Vec::with_capacity(groups.len());
         for group in groups {
             let id: Uuid = group.get("id");
-            let members = sqlx::query(
-                "SELECT u.id, u.login_id, u.display_name, u.email, u.is_active, u.scim_version
-                   FROM core.external_group_member m
-                   JOIN core.app_user u ON u.id = m.user_id
-                  WHERE m.group_id = $1
-                  ORDER BY u.login_id",
-            )
-            .bind(id)
-            .fetch_all(&mut **tx)
-            .await?;
-            let Some(role) = Role::parse(group.get::<String, _>("role").as_str()) else {
-                continue;
-            };
+            let role = Role::parse(group.get::<String, _>("role").as_str())
+                .ok_or_else(|| StoreError::Pool("invalid stored directory role".into()))?;
             result.push(ScimGroupRow {
                 version: group.get("scim_version"),
                 id,
@@ -156,7 +234,7 @@ impl Store {
                 external_id: group.get("external_id"),
                 display_name: group.get("display_name"),
                 role,
-                members: members.iter().map(user_row).collect(),
+                members: members.remove(&id).unwrap_or_default(),
             });
         }
         Ok(result)
@@ -291,12 +369,12 @@ impl Store {
         user: UserId,
         role: Role,
         source: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         sqlx::query("SELECT set_config('app.project_id', $1, true)")
             .bind(project.0.to_string())
             .execute(&mut **tx)
             .await?;
-        sqlx::query(
+        let changed = sqlx::query(
             "INSERT INTO core.project_member (project_id, user_id, role, role_source)
              VALUES ($1, $2, $3, $4)
              ON CONFLICT (project_id, user_id)
@@ -312,7 +390,7 @@ impl Store {
         .bind(source)
         .execute(&mut **tx)
         .await?;
-        Ok(())
+        Ok(changed.rows_affected() > 0)
     }
 
     pub async fn scim_sourced_members(
@@ -350,7 +428,7 @@ impl Store {
             .execute(&mut **tx)
             .await?;
         let rows = sqlx::query(
-            "SELECT u.id, u.login_id, u.display_name, u.email, u.is_active, m.role
+            "SELECT u.id, u.login_id, u.display_name, u.email, u.is_active, m.role, m.role_source
                FROM core.project_member m
                JOIN core.app_user u ON u.id = m.user_id
               WHERE m.project_id = $1
@@ -364,6 +442,7 @@ impl Store {
             .filter_map(|row| {
                 let role = Role::parse(row.get::<String, _>("role").as_str())?;
                 Some(MemberRow {
+                    role_source: row.get("role_source"),
                     user_id: UserId(row.get("id")),
                     login_id: row.get("login_id"),
                     display_name: row.get("display_name"),

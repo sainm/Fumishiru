@@ -1,4 +1,5 @@
 pub mod bulk;
+pub mod history;
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -9,7 +10,12 @@ use crate::pool::{Store, StoreError, Tx};
 
 // Existing installations can contain jobs from retired modules. Keep their data
 // intact, but do not expose them, dispatch them or requeue their stale attempts.
-const KNOWLEDGE_JOBS: &[&str] = &["DOCUMENT_PARSE", "BULK_IMPORT", "INDEX_BUILD"];
+const KNOWLEDGE_JOBS: &[&str] = &[
+    "DOCUMENT_PARSE",
+    "BULK_IMPORT",
+    "INDEX_BUILD",
+    "GRAPH_REBUILD",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CancelOutcome {

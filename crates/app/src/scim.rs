@@ -1,7 +1,7 @@
 //! SCIM 2.0 と IdP グループ→ロール同期のユースケース。
 
 use domain::{ProjectId, Role, UserId};
-#[cfg(test)]
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::auth::AuthError;
@@ -20,11 +20,53 @@ fn rank(role: Role) -> u8 {
 }
 
 impl App {
-    pub async fn list_scim_users(&self) -> Result<Vec<store::ScimUserRow>, AuthError> {
-        let mut tx = self.store().begin_unscoped().await?;
-        let users = self.store().list_scim_users(&mut tx).await?;
+    pub async fn page_scim_users(
+        &self,
+        name: Option<&str>,
+        offset: i64,
+        count: i64,
+    ) -> Result<(i64, Vec<store::ScimUserRow>), AuthError> {
+        let mut tx = self.store().begin_directory_read().await?;
+        let users = self
+            .store()
+            .page_scim_users(&mut tx, name, offset, count)
+            .await?;
         store::commit(tx).await?;
         Ok(users)
+    }
+
+    async fn directory_audit(
+        &self,
+        tx: &mut store::Tx<'_>,
+        project: Option<ProjectId>,
+        trace: &str,
+        action: &str,
+        target: (&str, Uuid),
+        detail: Value,
+    ) -> Result<(), AuthError> {
+        self.store()
+            .append_audit(
+                tx,
+                &store::AuditDraft {
+                    project_id: project.map(|p| p.0),
+                    actor_type: "SYSTEM".into(),
+                    actor_id: if action.starts_with("oidc.") {
+                        "OIDC"
+                    } else {
+                        "SCIM"
+                    }
+                    .into(),
+                    action: action.into(),
+                    target_type: Some(target.0.into()),
+                    target_id: Some(target.1.to_string()),
+                    input_digest: None,
+                    result: "SUCCESS".into(),
+                    detail,
+                    trace_id: Some(trace.into()),
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn find_scim_user(
@@ -43,6 +85,7 @@ impl App {
         display_name: &str,
         email: Option<&str>,
         active: bool,
+        trace: &str,
     ) -> Result<store::ScimUserRow, AuthError> {
         let mut tx = self.store().begin_unscoped().await?;
         let user = self
@@ -50,6 +93,15 @@ impl App {
             .create_scim_user(&mut tx, login_id, display_name, email, active)
             .await?
             .ok_or(AuthError::Duplicate)?;
+        self.directory_audit(
+            &mut tx,
+            None,
+            trace,
+            "scim.user.created",
+            ("user", user.id.0),
+            json!({"active":active}),
+        )
+        .await?;
         store::commit(tx).await?;
         Ok(user)
     }
@@ -61,6 +113,7 @@ impl App {
         display_name: &str,
         email: Option<&str>,
         active: bool,
+        trace: &str,
     ) -> Result<store::ScimUserRow, AuthError> {
         let mut tx = self.store().begin_unscoped().await?;
         let updated = self
@@ -71,15 +124,37 @@ impl App {
         if !active {
             self.store().revoke_credentials(&mut tx, current.id).await?;
         }
+        self.directory_audit(&mut tx,None,trace,"scim.user.updated",("user",current.id.0),json!({
+            "previous_active":current.is_active,"active":active,"version":updated.version,
+            "email_changed":current.email.as_deref()!=email,"display_name_changed":current.display_name!=display_name
+        })).await?;
         store::commit(tx).await?;
         Ok(updated)
     }
 
-    pub async fn list_scim_groups(&self) -> Result<Vec<store::ScimGroupRow>, AuthError> {
-        let mut tx = self.store().begin_unscoped().await?;
-        let groups = self.store().list_scim_groups(&mut tx).await?;
+    pub async fn page_scim_groups(
+        &self,
+        name: Option<&str>,
+        offset: i64,
+        count: i64,
+    ) -> Result<(i64, Vec<store::ScimGroupRow>), AuthError> {
+        let mut tx = self.store().begin_directory_read().await?;
+        let groups = self
+            .store()
+            .page_scim_groups(&mut tx, name, offset, count)
+            .await?;
         store::commit(tx).await?;
         Ok(groups)
+    }
+
+    pub async fn find_scim_group(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<store::ScimGroupRow>, AuthError> {
+        let mut tx = self.store().begin_directory_read().await?;
+        let group = self.store().find_scim_group(&mut tx, id).await?;
+        store::commit(tx).await?;
+        Ok(group)
     }
 
     pub async fn save_scim_group(
@@ -89,6 +164,7 @@ impl App {
         display_name: &str,
         role: Role,
         members: &[UserId],
+        trace: &str,
     ) -> Result<store::ScimGroupRow, AuthError> {
         let mut tx = self.store().begin_unscoped().await?;
         let project = self.lock_directory_project(&mut tx).await?;
@@ -101,25 +177,42 @@ impl App {
             } else {
                 AuthError::Duplicate
             })?;
-        self.reconcile_scim_group_roles(&mut tx, project).await?;
+        self.reconcile_scim_group_roles(&mut tx, project, trace)
+            .await?;
         let updated = self
             .store()
-            .list_scim_groups(&mut tx)
+            .find_scim_group(&mut tx, id)
             .await?
-            .into_iter()
-            .find(|group| group.id == id)
             .ok_or(AuthError::VersionChanged)?;
+        self.directory_audit(&mut tx,Some(project),trace,if current.is_some() {"scim.group.updated"} else {"scim.group.created"},("group",id),json!({
+            "previous_role":current.map(|g|g.role.as_str()),"role":role.as_str(),"version":updated.version,
+            "previous_count":current.map(|g|g.members.len()), "count":updated.members.len()
+        })).await?;
         store::commit(tx).await?;
         Ok(updated)
     }
 
-    pub async fn delete_scim_group(&self, current: &store::ScimGroupRow) -> Result<(), AuthError> {
+    pub async fn delete_scim_group(
+        &self,
+        current: &store::ScimGroupRow,
+        trace: &str,
+    ) -> Result<(), AuthError> {
         let mut tx = self.store().begin_unscoped().await?;
         let project = self.lock_directory_project(&mut tx).await?;
         if !self.store().delete_scim_group(&mut tx, current).await? {
             return Err(AuthError::VersionChanged);
         }
-        self.reconcile_scim_group_roles(&mut tx, project).await?;
+        self.reconcile_scim_group_roles(&mut tx, project, trace)
+            .await?;
+        self.directory_audit(
+            &mut tx,
+            Some(project),
+            trace,
+            "scim.group.deleted",
+            ("group", current.id),
+            json!({"previous_role":current.role.as_str(),"previous_count":current.members.len()}),
+        )
+        .await?;
         store::commit(tx).await?;
         Ok(())
     }
@@ -189,7 +282,7 @@ impl App {
                     result: "SUCCESS".into(),
                     detail: serde_json::json!({
                         "previous_role": target.role.as_str(), "role": role.as_str(),
-                        "source": "MANUAL"
+                        "previous_source":target.role_source,"source": "MANUAL"
                     }),
                     trace_id: Some(trace_id.to_owned()),
                 },
@@ -206,6 +299,7 @@ impl App {
         user: UserId,
         provider: &str,
         groups: &[String],
+        trace: &str,
     ) -> Result<Option<Role>, AuthError> {
         let mut tx = self.store().begin_unscoped().await?;
         let project = self.lock_directory_project(&mut tx).await?;
@@ -215,10 +309,22 @@ impl App {
             .await?;
         let best = roles.into_iter().max_by_key(|role| rank(*role));
         let current = self.store().role_in(&mut tx, user, project).await?;
-        if let Some(role) = best.or_else(|| current.map(|_| Role::Viewer)) {
-            self.store()
+        if let Some(role) = current.map(|_| best.unwrap_or(Role::Viewer)) {
+            if self
+                .store()
                 .upsert_member_role(&mut tx, project, user, role, "SCIM")
+                .await?
+            {
+                self.directory_audit(
+                    &mut tx,
+                    Some(project),
+                    trace,
+                    "oidc.member.role_changed",
+                    ("project_member", user.0),
+                    json!({"previous_role":current.map(|r|r.as_str()),"role":role.as_str()}),
+                )
                 .await?;
+            }
         }
         let effective = self.store().role_in(&mut tx, user, project).await?;
         store::commit(tx).await?;
@@ -230,9 +336,11 @@ impl App {
         &self,
         tx: &mut store::Tx<'_>,
         project: ProjectId,
+        trace: &str,
     ) -> Result<(), AuthError> {
         let groups = self.store().list_scim_groups(tx).await?;
         let members = self.store().scim_sourced_members(tx, project).await?;
+        let previous: BTreeMap<_, _> = members.iter().copied().collect();
         let targets = directory_targets(
             members,
             groups
@@ -240,9 +348,13 @@ impl App {
                 .flat_map(|g| g.members.iter().map(move |m| (m.id, g.role))),
         );
         for (user, role) in targets {
-            self.store()
+            if self
+                .store()
                 .upsert_member_role(tx, project, user, role, "SCIM")
-                .await?;
+                .await?
+            {
+                self.directory_audit(tx,Some(project),trace,"scim.member.role_changed",("project_member",user.0),json!({"previous_role":previous.get(&user).map(|r|r.as_str()),"role":role.as_str()})).await?;
+            }
         }
         Ok(())
     }

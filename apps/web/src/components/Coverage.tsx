@@ -1,0 +1,48 @@
+import { useT, type MessageKey } from "../i18n";
+import type { JobResponse } from "../lib/types";
+
+interface Coverage {
+  units_total: number;
+  units_without_text: number;
+  uncached_formula_count: number;
+  skipped_hidden_sheets: number;
+  warnings: { code: string; locator: Record<string, unknown> }[];
+  warnings_total?: number;
+  warnings_truncated?: boolean;
+  needs_review: boolean;
+}
+
+const labels: Record<string, MessageKey> = {
+  TEXT_NOT_EXTRACTED: "ux.noText",
+  NO_CACHED_VALUE: "ux.noValue",
+  HIDDEN_SHEET_EXCLUDED: "ux.hidden",
+};
+
+export function coverageOf(job: JobResponse) {
+  return (job.progress as { coverage?: Coverage | null }).coverage;
+}
+
+export function CoverageNote({ job }: { job: JobResponse }) {
+  const { t } = useT();
+  const coverage = coverageOf(job);
+  if (!coverage?.needs_review) return null;
+  return <details className="coverage-note">
+    <summary>{t("ux.review")} · {t("ux.coverage", {
+      empty: coverage.units_without_text, total: coverage.units_total,
+      formula: coverage.uncached_formula_count, hidden: coverage.skipped_hidden_sheets,
+    })}</summary>
+    <p>{t("ux.checkOriginal")}</p>
+    {coverage.warnings_truncated && <p>{t("ux.sample", {
+      shown: coverage.warnings.length, total: coverage.warnings_total,
+    })}</p>}
+    <ul>{coverage.warnings.map(({ code, locator }, index) => (
+      <li key={index}>
+        {Object.hasOwn(labels, code) ? t(labels[code]) : code} · {[
+          locator.page && t("search.page") + " " + locator.page,
+          locator.slide && t("search.slide") + " " + locator.slide,
+          locator.sheet, locator.cell, locator.section,
+        ].filter(Boolean).join(" / ")}
+      </li>
+    ))}</ul>
+  </details>;
+}

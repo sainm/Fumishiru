@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import type { MessageKey } from "../i18n";
 import { useT } from "../i18n";
 import {
@@ -15,8 +15,9 @@ import {
 import { useAsyncAction } from "../lib/useAsyncAction";
 import { formatDate, formatNumber } from "../lib/format";
 import { canManageDocuments } from "../lib/types";
-import { DocumentImportDialog, type ImportMetadata } from "../components/DocumentImportDialog";
+import { DocumentImportDialog, type ImportMetadata, type ImportTarget } from "../components/DocumentImportDialog";
 import type { DocumentSummary, JobResponse, Me, Membership } from "../lib/types";
+import { JobHistory } from "../components/JobHistory";
 import { AppShell } from "../components/AppShell";
 import { EmptyState, ErrorNotice, JobStrip, StatusBadge } from "../components/ui";
 
@@ -47,6 +48,12 @@ export function DocumentsPage({
 }) {
   const { t, lang } = useT();
   const navigate = useNavigate();
+  const { state } = useLocation();
+  const initial: ImportTarget | undefined = state?.append?.project_id === membership.project_id ? state.append : undefined;
+  const [retryUpload, setRetryUpload] = useState<(() => void) | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  const generation = useRef(0);
+  useEffect(() => () => { generation.current++; }, []);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const canWrite = canManageDocuments(membership);
   const [selection, setSelection] = useState<File | null>(null);
@@ -65,6 +72,7 @@ export function DocumentsPage({
   const load = useCallback(
     async (append: boolean, nextCursor?: string) => {
       await runLoad(async (isCurrent) => {
+        if (!append) { setDocuments([]); setHasMore(false); }
         const response = await listDocuments(membership.project_id, {
           q: appliedFilter || undefined,
           cursor: nextCursor,
@@ -90,22 +98,27 @@ export function DocumentsPage({
     }
   }, [error, onLoggedOut]);
 
-  async function watchJob(jobId: string) {
-    for (let attempt = 0; attempt < 1200; attempt += 1) {
+  const latestLoad = useRef(load);
+  latestLoad.current = load;
+  async function watchJob(jobId: string, run: number) {
+    for (let attempt = 0; attempt < 240 && generation.current === run; attempt++) {
       const current = await getJob(jobId);
+      if (generation.current !== run) return;
       setJob(current);
       if (TERMINAL.has(current.status)) {
-        await load(false);
+        setRefresh((value) => value + 1);
+        await latestLoad.current(false);
         return;
       }
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      await new Promise((resolve) => setTimeout(resolve, Math.min(3000, 600 * (attempt + 1))));
     }
-    throw new Error(t("upload.waitTimeout"));
+    if (generation.current === run) throw new Error(t("upload.waitTimeout"));
   }
 
   function prepare(file: File) {
     if (!canWrite || uploadStep || selection) return;
     setUploadError(null);
+    setRetryUpload(null);
     const mimeType = detectMime(file);
     if (!mimeType) {
       setUploadError(new Error(t("upload.unsupported")));
@@ -122,7 +135,7 @@ export function DocumentsPage({
     setSelection(file);
   }
 
-  async function ingest(metadata: ImportMetadata, targetId: string) {
+  function ingest(metadata: ImportMetadata, targetId: string) {
     const file = selection;
     if (!file || uploadStep || !canWrite) return;
     const mimeType = detectMime(file);
@@ -130,37 +143,63 @@ export function DocumentsPage({
     setSelection(null);
     setRegisteredPath("");
     setJob(null);
-    setUploadStep("UPLOAD");
-    try {
-      const upload = await createUploadUrl(membership.project_id, {
-        filename: file.name,
-        size_bytes: file.size,
-        mime_type: mimeType,
-      });
-      await putPdf(upload.upload_url, file, mimeType);
-      setUploadStep("REGISTER");
-      const body = { ...metadata, object_key: upload.object_key, mime_type: mimeType };
-      let documentId = targetId;
-      let revisionId: string | undefined;
-      if (targetId) {
-        const registered = await registerDocumentRevision(membership.project_id, targetId, body);
-        revisionId = registered.revision.id;
-      } else {
-        const registered = await registerDocument(membership.project_id, body);
-        documentId = registered.document.id;
-        revisionId = registered.document.current_revision?.id;
+    const run = ++generation.current;
+    let objectKey: string | undefined;
+    let documentId = targetId;
+    let revisionId: string | undefined;
+    let jobId: string | undefined;
+    const requestKey = crypto.randomUUID();
+
+    // Each retry reuses the last confirmed step, not a second document or parse.
+    const resume = async () => {
+      if (run !== generation.current) return;
+      setRetryUpload(null);
+      setUploadError(null);
+      try {
+        if (!objectKey) {
+          setUploadStep(t("ux.sending"));
+          const upload = await createUploadUrl(membership.project_id, {
+            filename: file.name, size_bytes: file.size, mime_type: mimeType,
+          });
+          await putPdf(upload.upload_url, file, mimeType);
+          objectKey = upload.object_key;
+        }
+        if (!revisionId) {
+          setUploadStep(t("ux.register"));
+          const body = { ...metadata, object_key: objectKey, mime_type: mimeType };
+          if (targetId) {
+            const registered = await registerDocumentRevision(membership.project_id, targetId, body);
+            revisionId = registered.revision.id;
+            jobId = registered.job_id ?? undefined;
+          } else {
+            const registered = await registerDocument(membership.project_id, body);
+            documentId = registered.document.id;
+            revisionId = registered.document.current_revision?.id;
+            jobId = registered.job_id ?? undefined;
+          }
+          if (!revisionId) throw new Error(t("upload.failed"));
+          setRegisteredPath("/projects/" + membership.project_id + "/documents/" + documentId + "?revision=" + revisionId);
+          if (initial) navigate("/projects/" + membership.project_id + "/documents", { replace: true });
+        }
+        setUploadStep(t("documents.jobWaiting"));
+        // Compatibility with servers predating atomic registration.
+        jobId ??= (await parseDocument(documentId, revisionId, requestKey)).job_id;
+        if (generation.current !== run) return;
+        setRefresh((value) => value + 1);
+        await watchJob(jobId, run);
+      } catch (cause) {
+        if (generation.current !== run) return;
+        setUploadError(cause);
+        if (!(cause instanceof ApiError) || cause.status >= 500 || cause.status === 429) {
+          setRetryUpload(() => resume);
+        }
+        setRefresh((value) => value + 1);
+        await latestLoad.current(false);
+      } finally {
+        if (generation.current === run) setUploadStep(null);
       }
-      if (!revisionId) throw new Error(t("upload.failed"));
-      setRegisteredPath(`/projects/${membership.project_id}/documents/${documentId}?revision=${revisionId}`);
-      setUploadStep("PARSE");
-      const accepted = await parseDocument(documentId, revisionId, crypto.randomUUID());
-      await watchJob(accepted.job_id);
-    } catch (cause) {
-      setUploadError(cause);
-      await load(false);
-    } finally {
-      setUploadStep(null);
-    }
+    };
+    void resume();
   }
 
   function onFileChange(event: React.ChangeEvent<HTMLInputElement>) {
@@ -182,7 +221,8 @@ export function DocumentsPage({
 
   function submitFilter(event: FormEvent) {
     event.preventDefault();
-    setAppliedFilter(filter.trim());
+    if (filter.trim() === appliedFilter) void load(false);
+    else setAppliedFilter(filter.trim());
   }
 
   return (
@@ -216,11 +256,19 @@ export function DocumentsPage({
       {selection && (
         <DocumentImportDialog
           file={selection}
+          projectId={membership.project_id}
+          initial={initial}
           documents={documents}
           onConfirm={ingest}
           onClose={() => setSelection(null)}
         />
       )}
+      {canWrite && initial && <div className="page-notice" role="status">
+        {t("ux.newVersion", { name: initial.title })}{" "}
+        <button className="btn btn-sm" onClick={() => navigate("/projects/" + membership.project_id + "/documents", { replace: true })}>
+          {t("ux.clearAppend")}
+        </button>
+      </div>}
       {canWrite && <div
         className="dropzone dropzone-block"
         data-drag={drag}
@@ -242,9 +290,9 @@ export function DocumentsPage({
         }}
       >
         <div className="dropzone-title">{t("documents.dropzone")}</div>
-        <div className="faint dropzone-hint">
+        <div className="faint dropzone-hint" role="status">
           {uploadStep
-            ? `${t("documents.jobPhase")}: ${uploadStep}`
+            ? uploadStep
             : t("documents.uploadHint")}
         </div>
       </div>}
@@ -256,10 +304,12 @@ export function DocumentsPage({
 
       {uploadError ? (
         <div className="page-error">
-          <ErrorNotice error={uploadError} />
+          <ErrorNotice error={uploadError} onRetry={retryUpload ?? undefined} />
         </div>
       ) : null}
       {job ? <JobStrip job={job} /> : null}
+      {canWrite && <JobHistory projectId={membership.project_id} refresh={refresh}
+        onChanged={() => void load(false)} />}
       {error ? (
         <div className="page-error">
           <ErrorNotice error={error} onRetry={() => void load(false)} />
@@ -272,6 +322,7 @@ export function DocumentsPage({
           <form className="filters" onSubmit={submitFilter}>
             <input
               className="input"
+              aria-label={t("documents.filter")}
               placeholder={t("documents.filter")}
               value={filter}
               onChange={(event) => setFilter(event.target.value)}
@@ -287,6 +338,10 @@ export function DocumentsPage({
             <div className="skeleton skeleton-50" />
             <div className="skeleton skeleton-60" />
           </div>
+        ) : error && documents.length === 0 ? null : documents.length === 0 && appliedFilter ? (
+          <EmptyState title={t("ux.noMatch")} action={
+            <button className="btn" onClick={() => { setFilter(""); setAppliedFilter(""); }}>{t("ux.resetFilter")}</button>
+          } />
         ) : documents.length === 0 ? (
           <EmptyState
             title={t("documents.empty")}

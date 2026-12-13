@@ -36,6 +36,8 @@ const DEFAULT_SCOPES: &str = "openid email profile";
 
 #[derive(Debug, Clone)]
 pub struct OidcConfig {
+    /// false: 既存の手動所属のみ。IdP の groups は権限に使わない。
+    pub sync_directory_roles: bool,
     pub issuer: String,
     pub client_id: String,
     pub client_secret: String,
@@ -87,6 +89,16 @@ pub struct OidcIdentity {
     pub groups: Vec<String>,
 }
 
+fn sync_directory_roles(mode: Option<&str>) -> Result<bool, OidcError> {
+    match mode {
+        None | Some("directory") => Ok(true),
+        Some("manual") => Ok(false),
+        _ => Err(OidcError::Config(
+            "OIDC_ROLE_MODE は directory または manual です".into(),
+        )),
+    }
+}
+
 impl OidcConfig {
     /// 環境変数から設定する。OIDC_* が 1 つも無ければ `None`（パスワードログインのみ）。
     ///
@@ -130,6 +142,7 @@ impl OidcConfig {
             .collect();
 
         Ok(Some(Self {
+            sync_directory_roles: sync_directory_roles(non_empty("OIDC_ROLE_MODE").as_deref())?,
             issuer,
             client_id,
             client_secret,
@@ -396,6 +409,14 @@ pub fn pkce_challenge(code_verifier: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn role_mode_preserves_directory_default_and_requires_explicit_manual() {
+        assert!(super::sync_directory_roles(None).unwrap());
+        assert!(super::sync_directory_roles(Some("directory")).unwrap());
+        assert!(!super::sync_directory_roles(Some("manual")).unwrap());
+        assert!(super::sync_directory_roles(Some("unknown")).is_err());
+    }
 
     #[test]
     fn pkce_challenge_matches_rfc7636_vector() {

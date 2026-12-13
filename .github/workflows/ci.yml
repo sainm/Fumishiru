@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -72,7 +73,7 @@ jobs:
           ./scripts/migrate-catchup.sh "$db"
           export FUMISHIRU_JOB_TEST_DATABASE_URL="postgres://systivra_scheduler@127.0.0.1:5432/$db"
           export FUMISHIRU_JOB_TEST_APP_DATABASE_URL="postgres://systivra_app@127.0.0.1:5432/$db"
-          cargo test --locked -p app --test worker_claim --test graph_lookup --test retrieval_snapshot -- --ignored --test-threads=1
+          cargo test --locked -p app --test worker_claim --test graph_lookup --test retrieval_snapshot --test explorer_scope -- --ignored --test-threads=1
 
   pg16-recovery:
     runs-on: ubuntu-latest
@@ -95,7 +96,7 @@ jobs:
 
   deployment:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: generate disposable Compose credentials
@@ -110,9 +111,12 @@ jobs:
           ./scripts/check-compose.sh
           ./scripts/check-dockerfile.sh
           docker compose config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.graph.yml config --quiet
+          python3 scripts/test_disposable_db.py
       - name: clean deployment
         run: |
           docker compose up -d --build --wait --wait-timeout 120
+          ./scripts/doctor.sh
           docker compose exec -T db psql -X -U postgres -d systivra -Atc "SHOW server_version_num" | grep -E '^16[0-9]{4}$'
           curl --fail --retry 20 --retry-all-errors --retry-delay 2 http://127.0.0.1:8080/readyz
           curl --fail --retry 10 --retry-all-errors --retry-delay 2 http://127.0.0.1:3000/
@@ -124,6 +128,29 @@ jobs:
           sudo apt-get install -y --no-install-recommends libargon2-1
           python3 scripts/knowledge-release-smoke.py --base http://localhost:3000 --seed-compose
           FUMISHIRU_DISPOSABLE_COMPOSE=1 python3 scripts/bulk-import-smoke.py --compose --base http://localhost:3000
+      - name: Restore encrypted 036 and current fixtures into isolated PG16, Neo4j, API and worker
+        run: |
+          set -euo pipefail
+          export RESTORE_API_IMAGE="$(docker compose images -q api | head -1)"
+          test -n "$RESTORE_API_IMAGE"
+          export FUMISHIRU_DRILL_KEY="$(openssl rand -hex 32)"
+          echo "::add-mask::$FUMISHIRU_DRILL_KEY"
+          fixture_root="$(mktemp -d)"
+          generator="$(docker create -e FUMISHIRU_DRILL_KEY --entrypoint bash -v "$GITHUB_WORKSPACE:/source:ro" pgvector/pgvector:pg16 -euc '
+            apt-get update
+            apt-get install -y --no-install-recommends python3 openssl git
+            cd /source
+            runuser -u postgres -- env PATH="/usr/lib/postgresql/16/bin:/usr/bin:/bin" \
+              FUMISHIRU_DRILL_DIR=/tmp/fixtures PYTHONDONTWRITEBYTECODE=1 python3 scripts/test_backup_integrity.py -v
+          ')"
+          trap 'docker rm -fv "$generator" >/dev/null; rm -rf -- "$fixture_root"' EXIT
+          docker start -a "$generator"
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$generator")" = 0
+          docker cp "$generator:/tmp/fixtures/." "$fixture_root/"
+          for version in 036 current; do
+            BACKUP_ENCRYPTION_KEY="$FUMISHIRU_DRILL_KEY" ./scripts/restore-drill.sh "$fixture_root/$version"
+            cp data/phase8/restore-drill.json "$RUNNER_TEMP/restore-$version.json"
+          done
       - name: deployment logs
         if: failure()
         run: docker compose logs --no-color
@@ -168,6 +195,9 @@ jobs:
           npm run check:ui:import
           npm run check:ui:search-evidence
           npm run check:ui:knowledge
+          npm run check:ui:ux
+          node scripts/ui-check-iam.mjs
+          node scripts/check-pdf-match.mjs
 
   oasdiff:
     if: github.event_name == 'pull_request'

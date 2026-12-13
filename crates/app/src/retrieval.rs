@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use contracts::{
-    ContextBlock, DocType, ErrorCode, RawScore, RelationPath, RetrievalRequest, RetrievalResponse,
+    ContextBlock, ErrorCode, RawScore, RelationPath, RetrievalRequest, RetrievalResponse,
     RetrievalRunListResponse, RetrievalRunSummary, RetrievalStage, RetrievalStats,
     RetrievalStrategy, RetrievedChunk, SearchFilters, SearchMode, SearchRequest, SearchResponse,
     SourceDocument,
@@ -20,6 +20,66 @@ use crate::error::AppError;
 use crate::knowledge::to_store_search_filter;
 use crate::App;
 use domain::Permission;
+
+fn explicit_filters(req: &RetrievalRequest) -> Result<SearchFilters, AppError> {
+    let mut filters = req.filters.clone();
+    if filters.doc_types.is_empty() {
+        filters.doc_types.clone_from(&req.document_types);
+    } else if !req.document_types.is_empty()
+        && (filters
+            .doc_types
+            .iter()
+            .any(|d| !req.document_types.contains(d))
+            || req
+                .document_types
+                .iter()
+                .any(|d| !filters.doc_types.contains(d)))
+    {
+        return Err(AppError::Validation(
+            "文書種別が重複指定され、条件が異なります".into(),
+        ));
+    }
+    if let [domain] = req.business_function_ids.as_slice() {
+        if domain.trim().is_empty()
+            || filters
+                .business_domain
+                .as_ref()
+                .is_some_and(|d| d != domain)
+        {
+            return Err(AppError::Validation(
+                "業務領域を一つ指定してください".into(),
+            ));
+        }
+        filters.business_domain = Some(domain.clone());
+    } else if !req.business_function_ids.is_empty() {
+        return Err(AppError::Validation(
+            "複数の業務領域は指定できません。領域ごとに検索してください".into(),
+        ));
+    }
+    Ok(filters)
+}
+
+#[cfg(test)]
+#[test]
+fn scope_only_uses_explicit_values() {
+    let mut req: RetrievalRequest =
+        serde_json::from_value(serde_json::json!({"query":"詳細設計を参照"})).unwrap();
+    assert!(explicit_filters(&req).unwrap().doc_types.is_empty());
+    req.document_types.push(contracts::DocType::BasicDesign);
+    assert_eq!(
+        explicit_filters(&req).unwrap().doc_types,
+        req.document_types
+    );
+    req.business_function_ids = vec!["A".into(), "B".into()];
+    assert!(explicit_filters(&req).is_err());
+    req.business_function_ids.pop();
+    assert_eq!(
+        explicit_filters(&req).unwrap().business_domain.as_deref(),
+        Some("A")
+    );
+    req.filters.business_domain = Some("B".into());
+    assert!(explicit_filters(&req).is_err());
+}
 
 impl App {
     /// 統一检索入口。
@@ -78,26 +138,10 @@ impl App {
             }
         };
 
-        // ── フィルタ（DOCUMENT_LEVEL は種別語から DocType を補う）
-        let mut filters: SearchFilters = req.filters.clone();
-        if filters.doc_types.is_empty() && !req.document_types.is_empty() {
-            filters.doc_types = req.document_types.clone();
-        }
+        // Document type words describe intent, never an implicit scope.
+        let filters = explicit_filters(&req)?;
         if effective == RetrievalStrategy::DocumentLevel && filters.doc_types.is_empty() {
-            if let Some(hint) = engine_retrieval::document_type_hint(&query) {
-                match DocType::parse(hint) {
-                    Some(doc_type) => filters.doc_types = vec![doc_type],
-                    None => degraded.push(format!("doc_type_hint_invalid:{hint}")),
-                }
-            } else {
-                // 種別を聞かれているのに語が拾えない → 全種別のまま（理由を残す）。
-                degraded.push("doc_type_unresolved".into());
-            }
-        }
-        if let Some(domain) = req.business_function_ids.first() {
-            if filters.business_domain.is_none() {
-                filters.business_domain = Some(domain.clone());
-            }
+            strategy_reason.push_str("。種別指定がないため全文書種別を検索");
         }
 
         // ── 検索（既存実装に委譲。順序も含めて同じ意味論を保つ）
@@ -141,6 +185,7 @@ impl App {
                     revision_id: result.revision.id,
                 });
             chunks.push(RetrievedChunk {
+                text_match: result.text_match,
                 chunk_id: result.chunk_id,
                 document_id: result.document.id,
                 revision_id: result.revision.id,
@@ -173,6 +218,9 @@ impl App {
                 return Err(AppError::Validation(
                     "関係の方向は OUT / IN / BOTH です".into(),
                 ));
+            }
+            if !(0.0..=1.0).contains(&graph.min_confidence) {
+                return Err(AppError::Validation("関係の信頼度は 0〜1 です".into()));
             }
             let bounded_depth = graph.depth.clamp(1, 3);
             if bounded_depth != graph.depth {
@@ -272,6 +320,8 @@ impl App {
                         revision_id: RevisionId(row.revision_id),
                     });
                 chunks.push(RetrievedChunk {
+                    // A related chapter is a suggestion, not a direct search result.
+                    text_match: false,
                     chunk_id: ChunkId(row.chunk_id),
                     document_id: DocumentId(row.document_id),
                     revision_id: RevisionId(row.revision_id),
@@ -507,30 +557,34 @@ impl App {
         };
         let mut expanded = Vec::new();
         let mut paths: Vec<RelationPath> = Vec::new();
-        let mut dropped_dup = 0i64;
-
-        // ── 経路 1: chunk 間の明示関係
-        let relations = self
-            .store()
-            .chunk_relations(
-                tx,
-                store::ChunkRelationQuery {
-                    project_id: project.0,
-                    chunk_ids: &seeds,
-                    rel_types: &graph.relationship_types,
-                    direction,
-                    min_confidence: graph.min_confidence,
-                    limit: graph.max_related.max(1) * 2,
-                    filter,
-                },
-            )
-            .await?;
-        for relation in &relations {
-            let (from, to) = if direction != "IN" && seeds.contains(&relation.src_chunk_id) {
-                (relation.src_chunk_id, relation.dst_chunk_id)
+        let cap = graph.max_related.max(1) * 2;
+        let request = store::ChunkRelationQuery {
+            project_id: project.0,
+            chunk_ids: &seeds,
+            rel_types: &graph.relationship_types,
+            direction,
+            min_confidence: graph.min_confidence,
+            limit: cap + 1,
+            filter,
+        };
+        let explicit = self.store().chunk_relations(tx, request.clone()).await?;
+        let sections = self.store().section_relations(tx, request).await?;
+        // Count known overflow only (a sentinel per clipped source).
+        let dropped_limit =
+            i64::from(explicit.len() > cap as usize) + i64::from(sections.len() > cap as usize);
+        let explicit = explicit.iter().take(cap as usize).map(|rel| {
+            let (from, to) = if direction != "IN" && seeds.contains(&rel.src_chunk_id) {
+                (rel.src_chunk_id, rel.dst_chunk_id)
             } else {
-                (relation.dst_chunk_id, relation.src_chunk_id)
+                (rel.dst_chunk_id, rel.src_chunk_id)
             };
+            (from, to, rel)
+        });
+        let sections = sections
+            .iter()
+            .take(cap as usize)
+            .map(|rel| (rel.src_chunk_id, rel.dst_chunk_id, rel));
+        for (from, to, relation) in explicit.chain(sections) {
             expanded.push(engine_retrieval::ExpandedHit {
                 chunk_id: to.to_string(),
                 from_chunk: from.to_string(),
@@ -547,83 +601,6 @@ impl App {
             });
         }
 
-        // ── 経路 2: 章レベルの図（chunk → Section 実体 → 近傍 → chunk）
-        let sections = self.store().chunk_sections(tx, project.0, &seeds).await?;
-        let mut node_ids: Vec<Uuid> = sections.iter().map(|section| section.node_id).collect();
-        node_ids.sort();
-        node_ids.dedup();
-        if !node_ids.is_empty() {
-            let keys: Vec<String> = node_ids.iter().map(|id| id.to_string()).collect();
-            let entities = self
-                .store()
-                .graph_entities_by_natural_keys(tx, project.0, &["Section".to_string()], &keys)
-                .await?;
-            for entity in entities {
-                let Ok(source_node) = Uuid::parse_str(&entity.natural_key) else {
-                    continue;
-                };
-                let Some(from) = seeds
-                    .iter()
-                    .find(|id| {
-                        sections.iter().any(|section| {
-                            section.chunk_id == **id && section.node_id == source_node
-                        })
-                    })
-                    .copied()
-                else {
-                    continue;
-                };
-                let neighbors = self
-                    .store()
-                    .graph_neighbors(
-                        tx,
-                        project.0,
-                        entity.id,
-                        &graph.relationship_types,
-                        graph.max_related.max(1) * 2,
-                    )
-                    .await?;
-                for neighbor in neighbors {
-                    if neighbor.confidence < graph.min_confidence
-                        || (direction != "BOTH" && neighbor.direction != direction)
-                    {
-                        continue;
-                    }
-                    // 章以外（コード・テスト）は chunk を持たないので今回は辿らない。
-                    if neighbor.entity.entity_type != "Section" {
-                        continue;
-                    }
-                    let Ok(target_node) = Uuid::parse_str(&neighbor.entity.natural_key) else {
-                        continue;
-                    };
-                    let rows = self
-                        .store()
-                        .chunks_for_nodes(tx, project.0, &[target_node], 3, filter)
-                        .await?;
-                    for row in rows {
-                        if seeds.contains(&row.chunk_id) {
-                            dropped_dup += 1;
-                            continue;
-                        }
-                        expanded.push(engine_retrieval::ExpandedHit {
-                            chunk_id: row.chunk_id.to_string(),
-                            from_chunk: from.to_string(),
-                            relation: neighbor.rel_type.clone(),
-                            confidence: f64::from(neighbor.confidence),
-                            hop: 1,
-                        });
-                        paths.push(RelationPath {
-                            from,
-                            to: row.chunk_id,
-                            relation: neighbor.rel_type.clone(),
-                            confidence: neighbor.confidence,
-                            evidence_id: None,
-                        });
-                    }
-                }
-            }
-        }
-
-        Ok((expanded, paths, 0, dropped_dup))
+        Ok((expanded, paths, dropped_limit, 0))
     }
 }

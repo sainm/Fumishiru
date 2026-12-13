@@ -1,5 +1,6 @@
 """Shared streaming backup and restore checks. Requires Python >=3.12 and PostgreSQL 16."""
 import argparse
+import base64
 import hashlib
 import json
 import re
@@ -49,21 +50,67 @@ def preflight(directory):
     return manifest
 
 
+def blob_hash(token):
+    require(isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", token),
+            "invalid frozen hash")
+    binary = base64.urlsafe_b64decode(token + "=")
+    require(base64.urlsafe_b64encode(binary).decode().rstrip("=") == token, "invalid frozen digest")
+    return binary.hex()
+
+
+def frozen_objects(archive, batches):
+    """Read immutable batch manifests first; tar entries may precede their manifest."""
+    pending = dict(batches)
+    objects = {}
+    if not pending:
+        return objects
+    with tarfile.open(archive, "r|gz") as stream:
+        for entry in stream:
+            name = str(PurePosixPath(entry.name))
+            if name not in batches:
+                continue
+            require(name in pending and entry.isfile() and 0 < entry.size <= 256 * 1024 * 1024,
+                    "invalid frozen manifest")
+            project, token = pending.pop(name)
+            with stream.extractfile(entry) as source:
+                content = source.read()
+            require(hashlib.sha256(content).hexdigest() == blob_hash(token), "frozen manifest mismatch")
+            batch = json.loads(content)
+            require(batch.get("project_id") == project and isinstance(batch.get("rows"), list)
+                    and 0 < len(batch["rows"]) <= 100000, "invalid frozen project or rows")
+            for row in batch["rows"]:
+                if isinstance(row.get("error"), str):
+                    continue
+                token = row.get("hash")
+                expected = blob_hash(token)
+                objects[f"raw/{project}/bulk/{token}"] = expected
+    require(not pending, f"missing frozen manifests: {len(pending)}")
+    return objects
+
+
+class References(dict):
+    def __init__(self):
+        super().__init__()
+        self.batches = {}
+
+
 def verify_originals(archive, references):
     """Check bytes actually archived, not the source directory, against all revisions."""
     remaining = dict(references)
+    for name, sha in frozen_objects(archive, getattr(references, "batches", {})).items():
+        require(remaining.setdefault(name, (None, sha))[1] == sha, "conflicting frozen bytes")
     seen = set()
     with tarfile.open(archive, "r|gz") as source:
         for entry in source:
             path = PurePosixPath(entry.name)
             require(not path.is_absolute() and ".." not in path.parts, "invalid archive path")
             name = str(path)
-            if name not in references:
+            if name not in remaining and name not in seen:
                 continue
             require(name not in seen and entry.isfile(), f"invalid original: {name}")
             seen.add(name)
             size, expected = remaining.pop(name)
-            require(entry.size == size, f"size mismatch: {name}")
+            require(size is None or entry.size == size, f"size mismatch: {name}")
             with source.extractfile(entry) as stream:
                 require(digest(stream) == expected, f"content mismatch: {name}")
     require(not remaining, f"missing originals: {len(remaining)}")
@@ -127,6 +174,8 @@ class Snapshot:
             ("043", columns("graph_meta.ontology_version", "project_id", "is_kb_template"), ()),
             ("044", columns("core.app_user", "scim_version") + " AND " +
              columns("core.external_group", "scim_version"), ()),
+            ("045", "true", ("corpus.import_revision_alias",)),
+            ("048", "true", ("corpus.ingest_receipt",)),
         ]
         ledger = []
         if self.scalar("SELECT to_regclass('core.schema_migration') IS NOT NULL") == "t":
@@ -164,7 +213,19 @@ class Snapshot:
             ):
                 checksum.update(bytes.fromhex(value))
             hashes[table] = checksum.hexdigest()
-        refs = {}
+        refs = References()
+        # If a preflight is still reading its unsealed inbox, there is no
+        # recoverable snapshot yet. Do not advertise this generation as usable.
+        for row in self.rows("SELECT json_build_array(project_id, input->>'batch', input ? 'preflight_key') "
+                             "FROM core.job WHERE kind='BULK_IMPORT' "
+                             "AND status IN ('PENDING','QUEUED','RUNNING','WAITING_APPROVAL')"):
+            project, batch, preflight = json.loads(row)
+            if batch is None and not preflight:
+                # Legacy, non-resumable manifest-only jobs are retired at migration.
+                continue
+            require(batch is not None, "bulk input not frozen: wait for preflight, then retry backup")
+            blob_hash(batch)
+            refs.batches[f"raw/{project}/bulk/{batch}.json"] = (project, batch)
         for row in self.rows("SELECT json_build_array(object_key,file_size,encode(content_hash,'hex')) "
                              "FROM corpus.document_revision"):
             name, size, sha = json.loads(row)

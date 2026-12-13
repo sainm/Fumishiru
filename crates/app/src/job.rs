@@ -47,7 +47,7 @@ impl App {
             .find_job(&mut tx, job_id.0)
             .await?
             .ok_or(AppError::NotFound(ErrorCode::NotFoundJob))?;
-        let permission = if job.kind == "INDEX_BUILD" {
+        let permission = if matches!(job.kind.as_str(), "INDEX_BUILD" | "GRAPH_REBUILD") {
             Permission::ProviderManage
         } else {
             Permission::DocumentIngest
@@ -298,6 +298,21 @@ impl App {
         progress: Value,
     ) -> Result<(), AppError> {
         let mut tx = self.store().begin_scoped(project).await?;
+        let progress = if matches!(status, JobStatus::Cancelled | JobStatus::Failed) {
+            let mut saved = self
+                .store()
+                .find_job(&mut tx, claim.id)
+                .await?
+                .map(|j| j.progress)
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            if let (Some(previous), Some(updates)) = (saved.as_object_mut(), progress.as_object()) {
+                previous.extend(updates.clone());
+            }
+            saved
+        } else {
+            progress
+        };
         self.finish_claim_in(&mut tx, claim, status, errors, progress)
             .await?;
         store::commit(tx).await?;
@@ -437,6 +452,13 @@ pub fn progress_from_value(value: &Value) -> JobProgress {
         .or_else(|| value.get("total").and_then(Value::as_i64))
         .unwrap_or(0);
     JobProgress {
+        coverage: value.get("coverage").cloned(),
+        build_id: value
+            .get("build_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok()),
+        entities: value.get("entities").and_then(Value::as_i64),
+        relationships: value.get("relationships").and_then(Value::as_i64),
         phase,
         files_done,
         files_total,
@@ -477,4 +499,162 @@ fn errors_from_value(value: Option<&Value>) -> Vec<JobErrorItem> {
         }];
     }
     serde_json::from_value::<Vec<JobErrorItem>>(value.clone()).unwrap_or_default()
+}
+
+impl App {
+    pub async fn project_jobs(
+        &self,
+        auth: &Authenticated,
+        project: ProjectId,
+        cursor: Option<Uuid>,
+        limit: i64,
+    ) -> Result<contracts::JobHistory, AppError> {
+        let missing = || AppError::NotFound(ErrorCode::NotFoundJob);
+        let role = self
+            .role_in(auth.user_id, project)
+            .await?
+            .ok_or_else(missing)?;
+        if !Permission::DocumentIngest.access_for(role).can_read() {
+            return Err(missing());
+        }
+        let limit = limit.clamp(1, 100);
+        let mut tx = self.store().begin_scoped(project).await?;
+        let rows = self.store().job_history(&mut tx, cursor, limit + 1).await?;
+        store::commit(tx).await?;
+        let next_cursor = if rows.len() > limit as usize {
+            Some(rows[limit as usize - 1].job.id)
+        } else {
+            None
+        };
+        let items = rows
+            .into_iter()
+            .take(limit as usize)
+            .map(|row| {
+                let job = row.job;
+                let writable = match job.kind.as_str() {
+                    "INDEX_BUILD" | "GRAPH_REBUILD" => Permission::ProviderManage,
+                    _ => Permission::DocumentIngest,
+                }
+                .writable_by(role);
+                let id = |k: &str| job.input[k].as_str().and_then(|s| s.parse::<Uuid>().ok());
+                contracts::JobHistoryEntry {
+                    job: job_response(&job),
+                    created_at: job.created_at,
+                    finished_at: job.finished_at,
+                    document_id: row.title.as_ref().and_then(|_| id("document_id")),
+                    revision_id: row.title.as_ref().and_then(|_| id("revision_id")),
+                    document_title: row.title,
+                    can_cancel: writable
+                        && matches!(job.status.as_str(), "QUEUED" | "PENDING" | "RUNNING"),
+                    can_retry: writable
+                        && job.kind == "DOCUMENT_PARSE"
+                        && row.retryable
+                        && row.retry_job_id.is_none()
+                        && matches!(job.status.as_str(), "FAILED" | "CANCELLED" | "TIMEOUT"),
+                    retry_job_id: row.retry_job_id,
+                }
+            })
+            .collect();
+        Ok(contracts::JobHistory { items, next_cursor })
+    }
+
+    pub async fn import_lines(
+        &self,
+        auth: &Authenticated,
+        job: JobId,
+        after: i32,
+        limit: i64,
+    ) -> Result<contracts::ImportLines, AppError> {
+        let (project, role) = self.scope_for_resource(auth.user_id, "job", job.0).await?;
+        let mut tx = self.store().begin_scoped(project).await?;
+        if !Permission::DocumentIngest.access_for(role).can_read()
+            || !self
+                .store()
+                .find_job(&mut tx, job.0)
+                .await?
+                .is_some_and(|j| j.kind == "BULK_IMPORT")
+        {
+            return Err(AppError::NotFound(ErrorCode::NotFoundJob));
+        }
+        let limit = limit.clamp(1, 100);
+        let rows = self
+            .store()
+            .import_lines(&mut tx, job.0, after.max(0), limit + 1)
+            .await?;
+        store::commit(tx).await?;
+        let next_after = if rows.len() > limit as usize {
+            Some(rows[limit as usize - 1].line)
+        } else {
+            None
+        };
+        let items = rows
+            .into_iter()
+            .take(limit as usize)
+            .map(|r| contracts::ImportLine {
+                line: r.line,
+                status: r.status,
+                document_id: r.document_id,
+                revision_id: r.revision_id,
+                child_job_id: r.child_job_id,
+                child_status: r.child_status,
+                error: errors_from_value(r.error.as_ref()).into_iter().next(),
+                retry_job_id: r.retry_job_id,
+            })
+            .collect();
+        Ok(contracts::ImportLines { items, next_after })
+    }
+
+    pub async fn retry_parse_job(
+        &self,
+        auth: &Authenticated,
+        job: JobId,
+        trace: Option<String>,
+    ) -> Result<JobResponse, AppError> {
+        let (project, role) = self.scope_for_resource(auth.user_id, "job", job.0).await?;
+        let missing = || AppError::NotFound(ErrorCode::NotFoundJob);
+        if !Permission::DocumentIngest.writable_by(role) {
+            return Err(missing());
+        }
+        let mut tx = self.store().begin_scoped(project).await?;
+        let prior = self
+            .store()
+            .find_job(&mut tx, job.0)
+            .await?
+            .ok_or_else(missing)?;
+        if prior.kind != "DOCUMENT_PARSE"
+            || !matches!(prior.status.as_str(), "FAILED" | "CANCELLED" | "TIMEOUT")
+        {
+            return Err(AppError::Conflict(ErrorCode::ConflictJobTerminal));
+        }
+        let target = crate::ParseTarget::from_job(&prior)?;
+        if target.project_id != project
+            || !self
+                .store()
+                .lock_document(&mut tx, target.document_id.0)
+                .await?
+            || !self
+                .store()
+                .retryable_run(&mut tx, target.parse_run_id.0, target.revision_id.0)
+                .await?
+        {
+            return Err(AppError::Conflict(ErrorCode::ConflictRevisionSuperseded));
+        }
+        let accepted = self
+            .enqueue_parse_in(
+                &mut tx,
+                auth,
+                project,
+                (target.document_id, target.revision_id),
+                Some(format!("retry:{}", job.0)),
+                trace,
+            )
+            .await?;
+        let fresh = self
+            .store()
+            .find_job(&mut tx, accepted.job_id.0)
+            .await?
+            .ok_or_else(missing)?;
+        store::commit(tx).await?;
+        Ok(job_response(&fresh))
+    }
 }

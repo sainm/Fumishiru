@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Link, useParams, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useParams, useSearchParams } from "react-router-dom";
 import type { MessageKey } from "../i18n";
 import { useT } from "../i18n";
 import { getEvidence, retrieve } from "../lib/api";
@@ -50,6 +50,15 @@ export function SearchPage({
 }) {
   const { t } = useT();
   const { pid = "" } = useParams();
+  const location = useLocation();
+  const [modal, setModal] = useState(() => window.matchMedia("(max-width: 900px)").matches);
+  const drawer = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const media = window.matchMedia("(max-width: 900px)");
+    const change = () => setModal(media.matches);
+    media.addEventListener("change", change);
+    return () => media.removeEventListener("change", change);
+  }, []);
   const [searchParams, setSearchParams] = useSearchParams();
   const initialQuery = searchParams.get("q") ?? "";
   const initialType = (searchParams.get("type") as DocType | null) ?? "";
@@ -68,6 +77,9 @@ export function SearchPage({
     !["bbox_unavailable", "embedding_local_fallback", "rerank_local_heuristic"].includes(reason) &&
     !reason.startsWith("graph_duplicate_skipped:") && !reason.startsWith("below_similarity_threshold:"));
   const limited = notices.some((reason) => !reason.startsWith("historical_model:"));
+  // Older servers did not attest text matches. Never label them as verified.
+  const directCount = response?.chunks.filter((row) =>
+    "text_match" in row && row.text_match === true).length ?? 0;
   const resultSource = (result: RetrievedChunk) => response?.sources.find(
     (source) => source.id === result.document_id && source.revision_id === result.revision_id,
   );
@@ -200,6 +212,16 @@ export function SearchPage({
   useEffect(() => {
     if (!selected) return;
     function onKeyDown(event: KeyboardEvent) {
+      if (modal && event.key === "Tab" && drawer.current) {
+        const tabbable = drawer.current.querySelectorAll<HTMLElement>("button:not([disabled]),a[href]");
+        const first = tabbable[0];
+        const last = tabbable[tabbable.length - 1];
+        if (!drawer.current.contains(document.activeElement) ||
+            document.activeElement === (event.shiftKey ? first : last)) {
+          event.preventDefault();
+          (event.shiftKey ? last : first)?.focus();
+        }
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         closeEvidence();
@@ -207,7 +229,7 @@ export function SearchPage({
     }
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [selected, closeEvidence]);
+  }, [selected, closeEvidence, modal]);
 
   useEffect(() => {
     if (!selected) {
@@ -220,10 +242,20 @@ export function SearchPage({
       hadSelectionRef.current = true;
     }
 
-    if (!window.matchMedia("(max-width: 900px)").matches) return;
+    if (!modal) return;
+    if (!drawer.current?.contains(document.activeElement)) drawerCloseRef.current?.focus();
     document.body.classList.add("drawer-open");
     return () => document.body.classList.remove("drawer-open");
-  }, [selected]);
+  }, [selected, modal]);
+
+  useEffect(() => {
+    const id = location.state?.focusChunk;
+    if (response && id && !selected) {
+      const target = Array.from(document.querySelectorAll<HTMLElement>("[data-chunk]"))
+        .find((card) => card.dataset.chunk === id);
+      target?.querySelector<HTMLElement>(".result-actions button, .result-actions a")?.focus();
+    }
+  }, [response, location.key]);
 
   const locator = asLocator(evidence?.locator ?? selected?.locator);
   const selectedSource = selected ? resultSource(selected) : undefined;
@@ -259,6 +291,7 @@ export function SearchPage({
           ) : null}
           <input
             className="input search-query"
+            aria-label={t("search.title")}
             placeholder={t("search.placeholder")}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
@@ -349,21 +382,28 @@ export function SearchPage({
             <>
               <div className="row row-between">
                 <span className="panel-title">
-                  {t("search.results")} · {response.chunks.length}
+                  {t("search.direct")} · {directCount} / {t("search.related")} · {response.chunks.length - directCount}
                 </span>
               </div>
+              {directCount === 0 && (
+                <p className="muted" role="status">{t(limited ? "search.incomplete" : "search.relatedOnly")}</p>
+              )}
               {response.chunks.map((result) => {
                 const resultLocator = asLocator(result.locator);
                 const source = resultSource(result);
                 return (
                   <article
                     key={result.chunk_id}
+                    data-chunk={result.chunk_id}
                     className="result-card"
                     data-selected={selected?.chunk_id === result.chunk_id}
                   >
                     <div className="result-head">
                       <div>
                         <div className="result-title">{source?.title ?? result.document_id}</div>
+                        <span className="chip">
+                          {"text_match" in result && result.text_match === true ? t("search.direct") : t("search.related")}
+                        </span>
                         <div className="result-meta">
                           {source && t(`docType.${source.doc_type}` as MessageKey)} ·{" "}
                           {locationLabel(resultLocator, t)}
@@ -407,6 +447,7 @@ export function SearchPage({
                         <Link
                           className="btn btn-primary btn-sm"
                           to={sourceHref(pid, result)}
+                          state={{ search: location.search, focusChunk: result.chunk_id }}
                         >
                           {t("evidence.openSource")}
                         </Link>
@@ -422,7 +463,7 @@ export function SearchPage({
         {selected ? (
           <>
             <div className="drawer-backdrop" onClick={closeEvidence} aria-hidden="true" />
-            <aside className="drawer search-drawer" aria-label={t("evidence.title")}>
+            <aside ref={drawer} role={modal ? "dialog" : undefined} aria-modal={modal || undefined} className="drawer search-drawer" aria-label={t("evidence.title")}>
               <div className="drawer-head">
                 <span className="panel-title">{t("evidence.title")}</span>
                 <button
@@ -468,6 +509,7 @@ export function SearchPage({
                     <Link
                       className="btn btn-primary"
                       to={sourceHref(pid, selected)}
+                      state={{ search: location.search, focusChunk: selected.chunk_id }}
                     >
                       {t("evidence.openSource")}
                     </Link>

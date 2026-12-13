@@ -493,27 +493,56 @@ impl Store {
             .collect())
     }
 
+    #[allow(clippy::too_many_arguments)] // Explicit project, document and revision scope is intentional.
     pub async fn document_chunks(
         &self,
         tx: &mut Tx<'_>,
         project_id: Uuid,
         document_id: Uuid,
         revision_id: Uuid,
-        after_ordinal: Option<i32>,
+        node_id: Option<Uuid>,
+        after: Option<(i32, Option<Uuid>)>,
         limit: i64,
     ) -> Result<Vec<ChunkListRow>, StoreError> {
+        let (after_ordinal, after_id) = after.unzip();
+        // The recursive scope contains IDs only: UNION deduplicates a malformed
+        // cyclic tree, and every expansion is pinned to the verified revision.
         let rows = sqlx::query(
-            "SELECT id, chunk_type, ordinal, text, locator, token_count
-               FROM corpus.chunk
-              WHERE project_id = $1 AND document_id = $2 AND revision_id = $3
-                AND is_current AND ($4::integer IS NULL OR ordinal > $4)
-              ORDER BY ordinal
-              LIMIT $5",
+            "WITH RECURSIVE scope(id) AS (
+                SELECT id FROM corpus.doc_node WHERE revision_id = $3 AND id = $4
+                UNION
+                SELECT child.id FROM corpus.doc_node child JOIN scope ON scope.id = child.parent_id
+                 WHERE child.revision_id = $3
+             )
+             SELECT c.id, c.chunk_type, c.ordinal, c.text, c.locator, c.token_count
+               FROM corpus.chunk c
+              WHERE c.project_id = $1 AND c.document_id = $2 AND c.revision_id = $3
+                AND ($5::integer IS NULL OR c.ordinal > $5
+                     OR (c.ordinal = $5 AND $6::uuid IS NOT NULL AND c.id > $6))
+                AND ($4::uuid IS NULL OR EXISTS (
+                    SELECT 1 FROM scope JOIN corpus.doc_node n USING (id)
+                     WHERE n.node_type = 'DOCUMENT'
+                        OR (n.node_type = 'SECTION' AND n.locator->'page' = c.locator->'page')
+                        OR (n.node_type = 'PARAGRAPH'
+                            AND jsonb_typeof(n.locator->'paragraph') = 'number'
+                            AND n.locator->'paragraph' BETWEEN c.locator->'paragraph'
+                                AND COALESCE(c.locator->'paragraph_end', c.locator->'paragraph'))
+                        OR (n.node_type = 'TABLE' AND n.locator->'table' = c.locator->'table'
+                            AND COALESCE(n.locator->'slide', 'null'::jsonb) = COALESCE(c.locator->'slide', 'null'::jsonb))
+                        OR (n.node_type = 'SLIDE' AND n.locator->'slide' = c.locator->'slide')
+                        OR (n.node_type = 'SHEET' AND n.locator->'sheet' = c.locator->'sheet')
+                        OR (n.node_type = 'REGION' AND n.locator->'sheet' = c.locator->'sheet'
+                            AND ('REGION:' || (n.locator->>'region_id')) = ANY(c.node_path))
+                ))
+              ORDER BY c.ordinal, c.id
+              LIMIT $7",
         )
         .bind(project_id)
         .bind(document_id)
         .bind(revision_id)
+        .bind(node_id)
         .bind(after_ordinal)
+        .bind(after_id.flatten())
         .bind(limit)
         .fetch_all(&mut **tx)
         .await?;
@@ -1503,6 +1532,96 @@ impl Store {
             .map(|row| ChunkSection {
                 chunk_id: row.get("chunk_id"),
                 node_id: row.get("node_id"),
+            })
+            .collect())
+    }
+
+    /// One bounded result set for all seed sections. Direction, endpoint type,
+    /// confidence and requested document scope are checked before the limit.
+    pub async fn section_relations(
+        &self,
+        tx: &mut Tx<'_>,
+        query: ChunkRelationQuery<'_>,
+    ) -> Result<Vec<ChunkRelationRow>, StoreError> {
+        let ChunkRelationQuery {
+            project_id,
+            chunk_ids,
+            rel_types,
+            direction,
+            min_confidence,
+            limit,
+            filter,
+        } = query;
+        if chunk_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut q = QueryBuilder::new(
+            "WITH seeds AS (
+            SELECT c.id AS src, n.id::text AS seed_key FROM corpus.chunk c
+            JOIN corpus.doc_node n ON n.revision_id=c.revision_id
+            WHERE c.project_id=",
+        );
+        q.push_bind(project_id)
+            .push(" AND c.id=ANY(")
+            .push_bind(chunk_ids)
+            .push(") AND ")
+            .push(CHUNK_SECTION_PREDICATE);
+        q.push(
+            "), candidates AS (
+            SELECT s.src, c.id AS dst, e.rel_type, e.confidence, c.ordinal,
+                   row_number() OVER (PARTITION BY c.id ORDER BY e.confidence DESC,
+                         array_position(",
+        )
+        .push_bind(chunk_ids)
+        .push(
+            ", s.src), e.id) AS rank
+            FROM seeds s JOIN graph_meta.kb_entity a ON a.natural_key=s.seed_key
+            JOIN graph_meta.kb_relationship e ON e.project_id=a.project_id AND (",
+        );
+        match direction {
+            "IN" => q.push("e.dst_id=a.id"),
+            "OUT" => q.push("e.src_id=a.id"),
+            _ => q.push("e.src_id=a.id OR e.dst_id=a.id"),
+        };
+        q.push(
+            ") JOIN graph_meta.kb_entity b ON b.project_id=a.project_id AND b.id=
+                   CASE WHEN e.src_id=a.id THEN e.dst_id ELSE e.src_id END
+            JOIN corpus.doc_node n ON n.id::text=b.natural_key AND n.revision_id::text=b.revision
+            JOIN corpus.chunk c ON c.revision_id=n.revision_id AND c.project_id=a.project_id
+            JOIN corpus.document d ON d.id=c.document_id
+            JOIN corpus.document_revision r ON r.id=c.revision_id
+            WHERE a.entity_type='Section' AND b.entity_type='Section'
+              AND a.project_id=",
+        )
+        .push_bind(project_id)
+        .push(" AND e.confidence >= ")
+        .push_bind(min_confidence)
+        .push(" AND NOT (c.id=ANY(")
+        .push_bind(chunk_ids)
+        .push(")) AND ")
+        .push(CHUNK_SECTION_PREDICATE);
+        if !rel_types.is_empty() {
+            q.push(" AND e.rel_type=ANY(")
+                .push_bind(rel_types)
+                .push(")");
+        }
+        push_graph_scope(&mut q, filter);
+        q.push(
+            ") SELECT src,dst,rel_type,confidence FROM candidates WHERE rank=1
+                  ORDER BY confidence DESC, ordinal, dst LIMIT ",
+        )
+        .push_bind(limit);
+        Ok(q.build()
+            .fetch_all(&mut **tx)
+            .await?
+            .into_iter()
+            .map(|row| ChunkRelationRow {
+                src_chunk_id: row.get("src"),
+                dst_chunk_id: row.get("dst"),
+                relation: row.get("rel_type"),
+                confidence: row.get("confidence"),
+                method: "SECTION".into(),
+                evidence_id: None,
             })
             .collect())
     }

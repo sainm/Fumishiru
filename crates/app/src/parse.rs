@@ -236,7 +236,37 @@ impl App {
         page_count: i64,
         chunk_count: i64,
     ) -> Result<(), AppError> {
-        self.finish_parse(target, JobStatus::Succeeded, page_count, chunk_count, None)
+        self.finish_parse(
+            target,
+            JobStatus::Succeeded,
+            page_count,
+            chunk_count,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Preserve the coverage receipt even when the document has no searchable text.
+    pub async fn finish_parse_with_coverage(
+        &self,
+        target: &ParseTarget,
+        pages: i64,
+        chunks: i64,
+        coverage: Value,
+    ) -> Result<(), AppError> {
+        let (status, failure) = if chunks == 0 {
+            (
+                JobStatus::Failed,
+                Some((
+                    "NO_SEARCHABLE_TEXT",
+                    "検索できる本文がありません。原本の内容と抽出結果を確認してください",
+                )),
+            )
+        } else {
+            (JobStatus::Succeeded, None)
+        };
+        self.finish_parse(target, status, pages, chunks, failure, Some(coverage))
             .await
     }
 
@@ -246,7 +276,7 @@ impl App {
         code: &str,
         message: &str,
     ) -> Result<(), AppError> {
-        self.finish_parse(target, JobStatus::Failed, 0, 0, Some((code, message)))
+        self.finish_parse(target, JobStatus::Failed, 0, 0, Some((code, message)), None)
             .await
     }
 
@@ -256,8 +286,15 @@ impl App {
         page_count: i64,
         chunk_count: i64,
     ) -> Result<(), AppError> {
-        self.finish_parse(target, JobStatus::Cancelled, page_count, chunk_count, None)
-            .await
+        self.finish_parse(
+            target,
+            JobStatus::Cancelled,
+            page_count,
+            chunk_count,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn finish_parse(
@@ -267,6 +304,7 @@ impl App {
         page_count: i64,
         chunk_count: i64,
         failure: Option<(&str, &str)>,
+        coverage: Option<Value>,
     ) -> Result<(), AppError> {
         let mut tx = self.store().begin_scoped(target.project_id).await?;
         let cancelled = self.store().lock_job_claim(&mut tx, target.claim).await?
@@ -304,14 +342,25 @@ impl App {
             self.publish_parse(&mut tx, target, page_count, chunk_count)
                 .await?;
         }
+        let coverage = coverage.filter(|_| !cancelled);
         let errors = self
-            .finish_parse_domain(&mut tx, target, status, (page_count, chunk_count), failure)
+            .finish_parse_domain(
+                &mut tx,
+                target,
+                status,
+                (page_count, chunk_count),
+                failure,
+                coverage.as_ref(),
+            )
             .await?;
-        let progress = json!({
+        let mut progress = json!({
             "phase": phase, "files_done": page_count, "files_total": page_count,
             "cells_done": 0, "cells_total": 0, "chunks_done": chunk_count,
             "done": page_count, "total": page_count,
         });
+        if let Some(receipt) = coverage {
+            progress["coverage"] = receipt;
+        }
         self.finish_claim_in(&mut tx, target.claim, status, errors, progress)
             .await?;
         store::commit(tx).await?;
@@ -348,7 +397,7 @@ impl App {
                 )
             })
             .unwrap_or_default();
-        self.finish_parse_domain(tx, target, status, (page, chunks), failure)
+        self.finish_parse_domain(tx, target, status, (page, chunks), failure, None)
             .await?;
         Ok(())
     }
@@ -360,6 +409,7 @@ impl App {
         status: JobStatus,
         (page_count, chunk_count): (i64, i64),
         failure: Option<(&str, &str)>,
+        coverage: Option<&Value>,
     ) -> Result<Vec<contracts::JobErrorItem>, AppError> {
         // The claim lock makes cancellation and completion mutually exclusive.
         // Job, parse run, revision, and evidence status cannot disagree at commit.
@@ -385,7 +435,10 @@ impl App {
         self.store()
             .discard_parse_stage(tx, target.revision_id.0, target.parse_run_id.0)
             .await?;
-        let stats = json!({"page_count": page_count, "chunk_count": chunk_count});
+        let mut stats = json!({"page_count": page_count, "chunk_count": chunk_count});
+        if let Some(receipt) = coverage {
+            stats["coverage"] = receipt.clone();
+        }
         self.store()
             .update_parse_run(
                 tx,

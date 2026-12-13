@@ -19,6 +19,13 @@ use crate::error::ApiError;
 use crate::trace::TraceId;
 use crate::ApiState;
 
+fn draft_tag(headers: &axum::http::HeaderMap) -> &str {
+    headers
+        .get(axum::http::header::IF_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+}
+
 pub fn router() -> Router<ApiState> {
     Router::new()
         .route("/api/v1/projects/{pid}/graph/ontology", get(ontology))
@@ -67,6 +74,10 @@ pub fn router() -> Router<ApiState> {
         )
         .route("/api/v1/projects/{pid}/graph/stats", get(stats))
         .route("/api/v1/projects/{pid}/graph/rebuild", post(rebuild))
+        .route(
+            "/api/v1/projects/{pid}/graph/rebuild-jobs",
+            post(rebuild_job),
+        )
         .route(
             "/api/v1/projects/{pid}/graph/rebuild/abort",
             post(rebuild_abort),
@@ -149,8 +160,9 @@ pub(crate) async fn ontology_draft(
 #[utoipa::path(
     delete,
     path = "/api/v1/projects/{pid}/graph/ontology/draft",
-    params(("pid" = uuid::Uuid, Path, description = "Project ID")),
+    params(("If-Match" = String, Header, description = "draft_etag（草稿の操作時は必須）"),("pid" = uuid::Uuid, Path, description = "Project ID")),
     responses(
+        (status = 409, body = contracts::Problem),
         (status = 204, description = "Discarded"),
         (status = 404, body = contracts::Problem)
     )
@@ -159,12 +171,13 @@ pub(crate) async fn ontology_draft(
 pub(crate) async fn discard_ontology_draft(
     State(state): State<ApiState>,
     scope: ProjectScope,
+    headers: axum::http::HeaderMap,
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
 ) -> Result<StatusCode, ApiError> {
     state
         .app
-        .discard_ontology_draft(&auth, scope.project)
+        .discard_ontology_draft(&auth, scope.project, draft_tag(&headers))
         .await
         .map_err(|error| ApiError::from_app(error, &trace))?;
     Ok(StatusCode::NO_CONTENT)
@@ -194,9 +207,10 @@ pub(crate) async fn ontology_versions(
 #[utoipa::path(
     put,
     path = "/api/v1/projects/{pid}/graph/ontology/entity-types",
-    params(("pid" = uuid::Uuid, Path, description = "Project ID")),
+    params(("If-Match" = String, Header, description = "draft_etag（草稿の操作時は必須）"),("pid" = uuid::Uuid, Path, description = "Project ID")),
     request_body = OntologyEntityType,
     responses(
+        (status = 409, body = contracts::Problem),
         (status = 200, body = OntologyResponse),
         (status = 400, body = contracts::Problem)
     )
@@ -205,13 +219,14 @@ pub(crate) async fn ontology_versions(
 pub(crate) async fn upsert_entity_type(
     State(state): State<ApiState>,
     scope: ProjectScope,
+    headers: axum::http::HeaderMap,
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
     Json(entity_type): Json<OntologyEntityType>,
 ) -> Result<Json<OntologyResponse>, ApiError> {
     let response = state
         .app
-        .upsert_ontology_entity_type(&auth, scope.project, entity_type)
+        .upsert_ontology_entity_type(&auth, scope.project, entity_type, draft_tag(&headers))
         .await
         .map_err(|error| ApiError::from_app(error, &trace))?;
     Ok(Json(response))
@@ -220,11 +235,12 @@ pub(crate) async fn upsert_entity_type(
 #[utoipa::path(
     delete,
     path = "/api/v1/projects/{pid}/graph/ontology/entity-types/{name}",
-    params(
+    params(("If-Match" = String, Header, description = "draft_etag（草稿の操作時は必須）"),
         ("pid" = uuid::Uuid, Path, description = "Project ID"),
         ("name" = String, Path, description = "Entity type name")
     ),
     responses(
+        (status = 409, body = contracts::Problem),
         (status = 200, body = OntologyResponse),
         (status = 400, body = contracts::Problem),
         (status = 404, body = contracts::Problem)
@@ -234,13 +250,14 @@ pub(crate) async fn upsert_entity_type(
 pub(crate) async fn delete_entity_type(
     State(state): State<ApiState>,
     scope: ProjectScope,
+    headers: axum::http::HeaderMap,
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
     Path((_pid, name)): Path<(String, String)>,
 ) -> Result<Json<OntologyResponse>, ApiError> {
     let response = state
         .app
-        .delete_ontology_entity_type(&auth, scope.project, &name)
+        .delete_ontology_entity_type(&auth, scope.project, &name, draft_tag(&headers))
         .await
         .map_err(|error| ApiError::from_app(error, &trace))?;
     Ok(Json(response))
@@ -249,9 +266,10 @@ pub(crate) async fn delete_entity_type(
 #[utoipa::path(
     put,
     path = "/api/v1/projects/{pid}/graph/ontology/relation-types",
-    params(("pid" = uuid::Uuid, Path, description = "Project ID")),
+    params(("If-Match" = String, Header, description = "draft_etag（草稿の操作時は必須）"),("pid" = uuid::Uuid, Path, description = "Project ID")),
     request_body = OntologyRelationType,
     responses(
+        (status = 409, body = contracts::Problem),
         (status = 200, body = OntologyResponse),
         (status = 400, body = contracts::Problem)
     )
@@ -260,13 +278,14 @@ pub(crate) async fn delete_entity_type(
 pub(crate) async fn upsert_relation_type(
     State(state): State<ApiState>,
     scope: ProjectScope,
+    headers: axum::http::HeaderMap,
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
     Json(relation): Json<OntologyRelationType>,
 ) -> Result<Json<OntologyResponse>, ApiError> {
     let response = state
         .app
-        .upsert_ontology_relation_type(&auth, scope.project, relation)
+        .upsert_ontology_relation_type(&auth, scope.project, relation, draft_tag(&headers))
         .await
         .map_err(|error| ApiError::from_app(error, &trace))?;
     Ok(Json(response))
@@ -275,11 +294,12 @@ pub(crate) async fn upsert_relation_type(
 #[utoipa::path(
     delete,
     path = "/api/v1/projects/{pid}/graph/ontology/relation-types/{name}",
-    params(
+    params(("If-Match" = String, Header, description = "draft_etag（草稿の操作時は必須）"),
         ("pid" = uuid::Uuid, Path, description = "Project ID"),
         ("name" = String, Path, description = "Relation type name")
     ),
     responses(
+        (status = 409, body = contracts::Problem),
         (status = 200, body = OntologyResponse),
         (status = 404, body = contracts::Problem)
     )
@@ -288,13 +308,14 @@ pub(crate) async fn upsert_relation_type(
 pub(crate) async fn delete_relation_type(
     State(state): State<ApiState>,
     scope: ProjectScope,
+    headers: axum::http::HeaderMap,
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
     Path((_pid, name)): Path<(String, String)>,
 ) -> Result<Json<OntologyResponse>, ApiError> {
     let response = state
         .app
-        .delete_ontology_relation_type(&auth, scope.project, &name)
+        .delete_ontology_relation_type(&auth, scope.project, &name, draft_tag(&headers))
         .await
         .map_err(|error| ApiError::from_app(error, &trace))?;
     Ok(Json(response))
@@ -303,9 +324,10 @@ pub(crate) async fn delete_relation_type(
 #[utoipa::path(
     post,
     path = "/api/v1/projects/{pid}/graph/ontology/publish",
-    params(("pid" = uuid::Uuid, Path, description = "Project ID")),
+    params(("If-Match" = Option<String>, Header, description = "draft_etag（草稿の操作時は必須）"),("pid" = uuid::Uuid, Path, description = "Project ID")),
     request_body = PublishOntologyRequest,
     responses(
+        (status = 409, body = contracts::Problem),
         (status = 200, body = PublishOntologyResponse),
         (status = 403, body = contracts::Problem)
     )
@@ -313,13 +335,20 @@ pub(crate) async fn delete_relation_type(
 pub(crate) async fn publish_ontology(
     State(state): State<ApiState>,
     scope: ProjectScope,
+    headers: axum::http::HeaderMap,
     Extension(trace): Extension<TraceId>,
     Extension(auth): Extension<Authenticated>,
     Json(req): Json<PublishOntologyRequest>,
 ) -> Result<Json<PublishOntologyResponse>, ApiError> {
     let response = state
         .app
-        .graph_publish_ontology(&auth, scope.project, &req.version, req.draft)
+        .graph_publish_ontology(
+            &auth,
+            scope.project,
+            &req.version,
+            req.draft,
+            draft_tag(&headers),
+        )
         .await
         .map_err(|e| ApiError::from_app(e, &trace))?;
     Ok(Json(response))
@@ -520,6 +549,26 @@ pub(crate) async fn stats(
         .await
         .map_err(|e| ApiError::from_app(e, &trace))?;
     Ok((StatusCode::OK, Json(response)))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/projects/{pid}/graph/rebuild-jobs",
+    params(("pid" = uuid::Uuid, Path, description = "Project ID")),
+    responses((status = 202, body = contracts::IdempotentJob), (status = 403, body = contracts::Problem))
+)]
+pub(crate) async fn rebuild_job(
+    State(state): State<ApiState>,
+    scope: ProjectScope,
+    Extension(trace): Extension<TraceId>,
+    Extension(auth): Extension<Authenticated>,
+) -> Result<impl IntoResponse, ApiError> {
+    let response = state
+        .app
+        .enqueue_graph_rebuild(&auth, scope.project, trace.0.clone())
+        .await
+        .map_err(|e| ApiError::from_app(e, &trace))?;
+    Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
 #[utoipa::path(

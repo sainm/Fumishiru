@@ -12,6 +12,7 @@ pub enum ErrorCode {
     ValidationSchema,
     AuthTokenExpired,
     AuthSsoUnavailable,
+    AuthLogoutUnavailable,
     AuthRateLimited,
     AuthLogoutTokenInvalid,
     ForbiddenProjectScope,
@@ -40,6 +41,7 @@ impl ErrorCode {
             Self::ValidationSchema => "VALIDATION_SCHEMA",
             Self::AuthTokenExpired => "AUTH_TOKEN_EXPIRED",
             Self::AuthSsoUnavailable => "AUTH_SSO_UNAVAILABLE",
+            Self::AuthLogoutUnavailable => "AUTH_LOGOUT_UNAVAILABLE",
             Self::AuthRateLimited => "AUTH_RATE_LIMITED",
             Self::AuthLogoutTokenInvalid => "AUTH_LOGOUT_TOKEN_INVALID",
             Self::ForbiddenProjectScope => "FORBIDDEN_PROJECT_SCOPE",
@@ -68,7 +70,7 @@ impl ErrorCode {
         match self {
             Self::ValidationSchema => 400,
             Self::AuthTokenExpired => 401,
-            Self::AuthSsoUnavailable => 503,
+            Self::AuthSsoUnavailable | Self::AuthLogoutUnavailable => 503,
             Self::AuthRateLimited => 429,
             Self::AuthLogoutTokenInvalid => 400,
             Self::ForbiddenProjectScope => 403,
@@ -96,7 +98,10 @@ impl ErrorCode {
     pub fn retryable(self) -> bool {
         matches!(
             self,
-            Self::ProviderTimeout | Self::ProviderRateLimited | Self::AuthRateLimited
+            Self::ProviderTimeout
+                | Self::ProviderRateLimited
+                | Self::AuthRateLimited
+                | Self::AuthLogoutUnavailable
         )
     }
 
@@ -106,6 +111,7 @@ impl ErrorCode {
             Self::ValidationSchema => "Invalid request",
             Self::AuthTokenExpired => "Authentication expired",
             Self::AuthSsoUnavailable => "SSO unavailable",
+            Self::AuthLogoutUnavailable => "Session revocation not confirmed",
             Self::AuthRateLimited => "Rate limited",
             Self::AuthLogoutTokenInvalid => "Invalid logout token",
             Self::ForbiddenProjectScope => "Forbidden",
@@ -157,7 +163,9 @@ mod tests {
     }
 
     #[test]
-    fn only_upstream_failures_are_retryable() {
+    fn temporary_failures_are_retryable() {
+        assert_eq!(ErrorCode::AuthLogoutUnavailable.status(), 503);
+        assert!(ErrorCode::AuthLogoutUnavailable.retryable());
         assert!(ErrorCode::ProviderTimeout.retryable());
         assert!(ErrorCode::ProviderRateLimited.retryable());
         assert!(!ErrorCode::ValidationSchema.retryable());

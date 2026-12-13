@@ -23,29 +23,26 @@ if [ ! -d "$MIGRATIONS_DIR" ]; then
   exit 1
 fi
 
-count=0
-applied=()
+# PG16 と拡張を検査してから書き込む。初回は全 DDL と台帳をまとめて確定する。
+if [ -f /docker-entrypoint-initdb.d/10-apply-migrations.sh ] && [ -x /verify-pg16.sh ]; then
+  preflight=/verify-pg16.sh
+else
+  preflight="$(dirname "$0")/../../../scripts/verify-pg16.sh"
+fi
+"$preflight" "${PGDATABASE:-postgres}"
+args=()
+records=()
 for migration in "$MIGRATIONS_DIR"/*.sql; do
-  [ -e "$migration" ] || continue
-  echo "[init] apply $(basename "$migration")"
-  psql -X -v ON_ERROR_STOP=1 -1 -q -f "$migration"
-  applied+=("$(basename "$migration")")
-  count=$((count + 1))
+  [ -f "$migration" ] || continue
+  name="$(basename "$migration")"
+  [[ "$name" =~ ^[0-9]{3}_[[:alnum:]_]+[.]sql$ ]] || { echo "不正な移行ファイル名" >&2; exit 1; }
+  args+=(-f "$migration")
+  records+=(-c "INSERT INTO core.schema_migration(filename) VALUES ('$name') ON CONFLICT DO NOTHING")
 done
-
-if [ "$count" -eq 0 ]; then
-  echo "[init] マイグレーションが 1 つも無い" >&2
-  exit 1
+[ "${#args[@]}" -gt 0 ] || { echo "移行ファイルがありません" >&2; exit 1; }
+# 031 以前の旧版検証用フィクスチャにはまだ台帳がない。
+if [ -f "$MIGRATIONS_DIR/032_schema_migration.sql" ]; then
+  args+=("${records[@]}")
 fi
-
-# 初回 init でも実際に適用したファイルを記録する。既存 DB の更新は
-# scripts/migrate-catchup.sh を使用する（initdb は既存ボリュームで走らない）。
-if [ "$(psql -X -v ON_ERROR_STOP=1 -tAc "SELECT to_regclass('core.schema_migration') IS NOT NULL;")" = "t" ]; then
-  for name in "${applied[@]}"; do
-    psql -X -v ON_ERROR_STOP=1 -q -v migration_name="$name" <<'SQL'
-INSERT INTO core.schema_migration (filename) VALUES (:'migration_name') ON CONFLICT DO NOTHING;
-SQL
-  done
-fi
-
-echo "[init] applied $count migrations"
+psql -X -v ON_ERROR_STOP=1 -1 -q "${args[@]}"
+echo "[init] applied $(("${#records[@]}" / 2)) migrations"

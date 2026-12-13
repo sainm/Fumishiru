@@ -298,22 +298,27 @@ impl App {
                 threshold_dropped = unique.len().saturating_sub(matched.len());
             }
         }
-        let candidate_limit = if req.rerank {
-            limit as usize
-        } else {
-            req.top_k as usize
-        };
-        let mut fused = engine_rag::fuse(mode, lexical, vector, candidate_limit);
+        // Resolve candidates before taking the final page. Otherwise RRF can
+        // fill top_k with weak vector matches and hide genuine text hits.
+        let mut fused = engine_rag::fuse(mode, lexical, vector, limit as usize);
         if req.rerank {
-            engine_rag::rerank(query, &mut fused, req.top_k as usize);
+            engine_rag::rerank(query, &mut fused, limit as usize);
         }
         if self.resolve_quotes(tx, project, query, &mut fused).await? {
             degraded.push("coverage_partial".to_string());
         }
-        let include_quote = req.include.is_empty() || req.include.iter().any(|v| v == "quote");
-        let results: Vec<SearchResult> = fused
+        let terms = engine_rag::QuoteTerms::new(query);
+        let mut classified: Vec<_> = fused
             .into_iter()
-            .map(|hit| SearchResult {
+            .map(|hit| (terms.matches(&hit.quote), hit))
+            .collect();
+        classified.sort_by_key(|(direct, _)| !direct);
+        classified.truncate(req.top_k as usize);
+        let include_quote = req.include.is_empty() || req.include.iter().any(|v| v == "quote");
+        let results: Vec<SearchResult> = classified
+            .into_iter()
+            .map(|(text_match, hit)| SearchResult {
+                text_match,
                 chunk_id: ChunkId(hit.chunk_id),
                 document: SearchDocumentRef {
                     id: DocumentId(hit.document_id),
@@ -516,7 +521,7 @@ impl App {
                 (Some(revision), Some(page)) if page.as_i64().is_some() => {
                     let page = page.as_i64().unwrap_or(1) as i32;
                     match self.store().page_text(&mut tx, revision, page).await? {
-                        Some(text) => context_around(&text, &evidence.quote),
+                        Some(text) => context_around(&text, &evidence.quote, &evidence.locator),
                         None => (String::new(), String::new()),
                     }
                 }
@@ -610,7 +615,7 @@ fn round_score(score: f64) -> f64 {
 }
 
 fn exact_term_rank(query: &str, hits: &mut [store::SearchHit]) {
-    let terms: Vec<String> = query
+    let terms: Vec<String> = engine_rag::normalize_search(query)
         .split_whitespace()
         .map(|term| term.to_lowercase())
         .filter(|term| term.chars().count() >= 2)
@@ -620,16 +625,32 @@ fn exact_term_rank(query: &str, hits: &mut [store::SearchHit]) {
     }
     hits.sort_by(|a, b| {
         let hits_in = |hit: &store::SearchHit| {
-            let text = hit.quote.to_lowercase();
+            let text = engine_rag::normalize_search(&hit.quote).to_lowercase();
             terms.iter().filter(|term| text.contains(*term)).count()
         };
         hits_in(b).cmp(&hits_in(a))
     });
 }
 
-fn context_around(page_text: &str, quote: &str) -> (String, String) {
-    let Some(pos) = page_text.find(quote) else {
-        return (String::new(), String::new());
+// char_range is [start,end) in UTF-8 bytes of the extracted, NFC page.
+// Never treat a repeated string's first occurrence as the cited occurrence.
+fn context_around(page_text: &str, quote: &str, locator: &Value) -> (String, String) {
+    let pos = if let Some(range) = locator.get("char_range") {
+        let Ok([start, end]) = serde_json::from_value::<[usize; 2]>(range.clone()) else {
+            return Default::default();
+        };
+        if page_text.get(start..end) != Some(quote) {
+            return Default::default();
+        }
+        start
+    } else {
+        let Some(start) = page_text.find(quote) else {
+            return Default::default();
+        };
+        if page_text.rfind(quote) != Some(start) {
+            return Default::default();
+        }
+        start
     };
     let before: String = page_text[..pos]
         .chars()
@@ -642,6 +663,25 @@ fn context_around(page_text: &str, quote: &str) -> (String, String) {
     let after_start = pos + quote.len();
     let after: String = page_text[after_start..].chars().take(60).collect();
     (before, after)
+}
+
+#[cfg(test)]
+#[test]
+fn context_distinguishes_repeated_japanese_quotes() {
+    let text = "一行目：住所。二行目：住所。";
+    let offset = text.rfind("住所").unwrap();
+    let (before, after) = context_around(
+        text,
+        "住所",
+        &json!({"char_range":[offset,offset+"住所".len()]}),
+    );
+    assert!(before.ends_with("二行目："));
+    assert_eq!(after, "。");
+    assert_eq!(context_around(text, "住所", &json!({})), Default::default());
+    assert_eq!(
+        context_around(text, "住所", &json!({"char_range":[1,3]})),
+        Default::default()
+    );
 }
 
 pub fn filter_json(filter: &store::SearchFilter) -> Value {

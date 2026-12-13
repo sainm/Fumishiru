@@ -27,7 +27,7 @@ export PGHOST=127.0.0.1 PGPORT=15432 PGUSER=postgres
 ./scripts/migrate-catchup.sh systivra
 ```
 
-一つの DDL ファイルと適用台帳は同じトランザクションで更新され、失敗時はそのファイルの変更が残らない。
+初回は DDL 全体と適用台帳を同一トランザクションで実行する。既存環境では一つの DDL ファイルと適用台帳は同じトランザクションで更新され、失敗時はそのファイルの変更が残らない。
 履歴が欠ける旧 DB は自動更新しない。実際に適用済みであることを照合できた場合だけ、たとえば
 `--adopt-legacy-through=033` を指定する。適用履歴が不明な場合は、推測して補わない。
 
@@ -45,4 +45,8 @@ export PGHOST=127.0.0.1 PGPORT=15432 PGUSER=postgres
 
 `scripts/verify-pg16.sh` はサーバーの主バージョンと拡張の利用可否を読み取り専用で確認する。
 `scripts/verify-db.sh` と `scripts/verify-db-upgrade.sh` は、専用の使い捨て PG16 のみで実行する。
+初回処理・既存更新はいずれも DDL の前に同じ PG16 検査で停止できる。管理用の
+`verify-db.sh` / `verify-db-upgrade.sh` では `PGHOST=127.0.0.1` など隔離したローカルの
+接続先を明示する。自分で作成したランダム名と OID が一致した DB だけを終了時に片付ける。
+作成拒否時や識別子が異なるときは削除しない。既存の業務用クラスタでは実行しない。
 空 DB、既存スキーマの更新、再実行、権限、DDL のロールバックを別々に確認する。

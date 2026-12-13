@@ -286,13 +286,65 @@ fn group_id(raw: &str) -> Option<Uuid> {
     raw.parse().ok()
 }
 
-fn filter_value(filter: Option<&String>, key: &str) -> Option<String> {
-    let filter = filter?;
-    let (left, right) = filter.split_once(" eq ")?;
-    if left.trim() != key {
-        return None;
+const MAX_RESULTS: i64 = 200;
+#[derive(Debug, PartialEq)]
+struct DirectoryQuery {
+    name: Option<String>,
+    start: i64,
+    count: i64,
+}
+
+impl DirectoryQuery {
+    fn parse(query: &HashMap<String, String>, key: &str) -> Result<Self, &'static str> {
+        let number = |field: &str, default: i64| {
+            query
+                .get(field)
+                .map(|v| v.parse::<i64>())
+                .transpose()
+                .map(|v| v.unwrap_or(default))
+                .map_err(|_| "invalidValue")
+        };
+        let name = if let Some(filter) = query.get("filter") {
+            let (attr, rest) = filter
+                .trim()
+                .split_once(char::is_whitespace)
+                .ok_or("invalidFilter")?;
+            let (op, literal) = rest
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .ok_or("invalidFilter")?;
+            if !attr.eq_ignore_ascii_case(key) || !op.eq_ignore_ascii_case("eq") {
+                return Err("invalidFilter");
+            }
+            Some(serde_json::from_str::<String>(literal.trim()).map_err(|_| "invalidFilter")?)
+        } else {
+            None
+        };
+        Ok(Self {
+            name,
+            start: number("startIndex", 1)?.max(1),
+            count: number("count", MAX_RESULTS)?.clamp(0, MAX_RESULTS),
+        })
     }
-    Some(right.trim().trim_matches('"').to_owned())
+
+    fn response(&self, total: i64, rows: Vec<Value>) -> Value {
+        json!({
+            "schemas":["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
+            "totalResults":total,"startIndex":self.start,"itemsPerPage":rows.len(),"Resources":rows
+        })
+    }
+}
+
+fn invalid_query(trace: &TraceId, reason: &str, key: &str) -> Response {
+    let detail = if reason == "invalidFilter" {
+        format!("Only {key} eq followed by a quoted string is supported")
+    } else {
+        "startIndex and count must be integers".into()
+    };
+    let mut value = scim_error_value(400, &detail);
+    value["scimType"] = json!(reason);
+    value["trace_id"] = json!(trace.as_str());
+    (StatusCode::BAD_REQUEST, Json(value)).into_response()
 }
 
 pub(crate) async fn service_provider_config() -> Json<Value> {
@@ -300,7 +352,7 @@ pub(crate) async fn service_provider_config() -> Json<Value> {
         "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
         "patch": {"supported": true},
         "bulk": {"supported": true, "maxOperations": 50, "maxPayloadSize": 1048576},
-        "filter": {"supported": true, "maxResults": 200},
+        "filter": {"supported": true, "maxResults": MAX_RESULTS},
         "changePassword": {"supported": false},
         "sort": {"supported": false},
         "etag": {"supported": true},
@@ -312,20 +364,21 @@ pub(crate) async fn list_users(
     State(state): State<ApiState>,
     Extension(trace): Extension<TraceId>,
     Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
-    let mut users = state.app.list_scim_users().await.map_err(|e| {
-        tracing::error!(error = %e, "scim list users failed");
-        ApiError::new(ErrorCode::Internal, &trace)
-    })?;
-    if let Some(name) = filter_value(query.get("filter"), "userName") {
-        users.retain(|user| user.login_id == name);
+) -> Response {
+    let q = match DirectoryQuery::parse(&query, "userName") {
+        Ok(q) => q,
+        Err(reason) => return invalid_query(&trace, reason, "userName"),
+    };
+    match state
+        .app
+        .page_scim_users(q.name.as_deref(), q.start - 1, q.count)
+        .await
+    {
+        Ok((total, rows)) => {
+            Json(q.response(total, rows.iter().map(scim_user).collect())).into_response()
+        }
+        Err(e) => directory_error(&trace, e),
     }
-    let resources: Vec<Value> = users.iter().map(scim_user).collect();
-    Ok(Json(json!({
-        "schemas": ["urn:ietf:params:scim:api:messages:2.0:ListResponse"],
-        "totalResults": resources.len(),
-        "Resources": resources
-    })))
 }
 
 pub(crate) async fn create_user(
@@ -359,7 +412,7 @@ pub(crate) async fn create_user(
 
     match state
         .app
-        .create_scim_user(login_id, display_name, email, active)
+        .create_scim_user(login_id, display_name, email, active, trace.as_str())
         .await
     {
         Ok(user) => {
@@ -567,7 +620,13 @@ async fn persist_user_patch(
     let active = patched["active"].as_bool().unwrap_or(true);
     match state
         .app
-        .update_scim_user(current, &display_name, email.as_deref(), active)
+        .update_scim_user(
+            current,
+            &display_name,
+            email.as_deref(),
+            active,
+            trace.as_str(),
+        )
         .await
     {
         Ok(user) => user_response(&user),
@@ -630,7 +689,13 @@ pub(crate) async fn put_user(
     let active = body.get("active").and_then(scim_bool).unwrap_or(true);
     match state
         .app
-        .update_scim_user(&current, display_name, email.as_deref(), active)
+        .update_scim_user(
+            &current,
+            display_name,
+            email.as_deref(),
+            active,
+            trace.as_str(),
+        )
         .await
     {
         Ok(user) => user_response(&user),
@@ -690,6 +755,7 @@ pub(crate) async fn delete_user(
             &current.display_name,
             current.email.as_deref(),
             false,
+            trace.as_str(),
         )
         .await
     {
@@ -702,20 +768,21 @@ pub(crate) async fn list_groups(
     State(state): State<ApiState>,
     Extension(trace): Extension<TraceId>,
     Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
-    let mut groups = state.app.list_scim_groups().await.map_err(|e| {
-        tracing::error!(error = %e, "scim list groups failed");
-        ApiError::new(ErrorCode::Internal, &trace)
-    })?;
-    if let Some(name) = filter_value(query.get("filter"), "displayName") {
-        groups.retain(|group| group.display_name == name);
+) -> Response {
+    let q = match DirectoryQuery::parse(&query, "displayName") {
+        Ok(q) => q,
+        Err(reason) => return invalid_query(&trace, reason, "displayName"),
+    };
+    match state
+        .app
+        .page_scim_groups(q.name.as_deref(), q.start - 1, q.count)
+        .await
+    {
+        Ok((total, rows)) => {
+            Json(q.response(total, rows.iter().map(scim_group).collect())).into_response()
+        }
+        Err(e) => directory_error(&trace, e),
     }
-    let resources: Vec<Value> = groups.iter().map(scim_group).collect();
-    Ok(Json(json!({
-        "schemas": ["urn:ietf:params:scim:api:messages:2.0.ListResponse"],
-        "totalResults": resources.len(),
-        "Resources": resources
-    })))
 }
 
 #[allow(clippy::result_large_err)]
@@ -784,7 +851,14 @@ async fn save_group(
     }
     match state
         .app
-        .save_scim_group(current, &external_id, &display_name, role, &members)
+        .save_scim_group(
+            current,
+            &external_id,
+            &display_name,
+            role,
+            &members,
+            trace.as_str(),
+        )
         .await
     {
         Ok(group) => {
@@ -810,18 +884,16 @@ pub(crate) async fn get_group(
     let Some(id) = group_id(&id) else {
         return scim_error(&trace, 404, "group not found");
     };
-    match state.app.list_scim_groups().await {
-        Ok(groups) => match groups.iter().find(|group| group.id == id) {
-            Some(group) => {
-                let value = scim_group(group);
-                let tag = resource_tag(&value);
-                if not_modified(&headers, &tag) {
-                    return StatusCode::NOT_MODIFIED.into_response();
-                }
-                with_etag(Json(value).into_response(), &tag)
+    match state.app.find_scim_group(id).await {
+        Ok(Some(group)) => {
+            let value = scim_group(&group);
+            let tag = resource_tag(&value);
+            if not_modified(&headers, &tag) {
+                return StatusCode::NOT_MODIFIED.into_response();
             }
-            None => scim_error(&trace, 404, "group not found"),
-        },
+            with_etag(Json(value).into_response(), &tag)
+        }
+        Ok(None) => scim_error(&trace, 404, "group not found"),
         Err(e) => {
             tracing::error!(error = %e, "scim get group failed");
             scim_error(&trace, 500, "group lookup failed")
@@ -829,6 +901,8 @@ pub(crate) async fn get_group(
     }
 }
 
+// ルートから返すエラー応答をそのまま運ぶ。
+#[allow(clippy::result_large_err)]
 async fn current_group(
     state: &ApiState,
     trace: &TraceId,
@@ -840,11 +914,9 @@ async fn current_group(
     };
     let row = state
         .app
-        .list_scim_groups()
+        .find_scim_group(id)
         .await
         .map_err(|err| directory_error(trace, err))?
-        .into_iter()
-        .find(|group| group.id == id)
         .ok_or_else(|| scim_error(trace, 404, "group not found"))?;
     if !if_match_ok(headers, &resource_tag(&scim_group(&row))) {
         return Err(scim_error(trace, 412, "If-Match does not match"));
@@ -894,7 +966,7 @@ pub(crate) async fn delete_group(
         Ok(row) => row,
         Err(response) => return response,
     };
-    match state.app.delete_scim_group(&row).await {
+    match state.app.delete_scim_group(&row, trace.as_str()).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => directory_error(&trace, e),
     }
@@ -1014,6 +1086,49 @@ pub(crate) async fn bulk(
 mod tests {
     use super::*;
 
+    #[test]
+    fn directory_query_obeys_window_and_preserves_matching_total() {
+        let q = DirectoryQuery::parse(
+            &HashMap::from([
+                ("startIndex".into(), "201".into()),
+                ("count".into(), "300".into()),
+            ]),
+            "displayName",
+        )
+        .unwrap();
+        assert_eq!(q.count, 200);
+        let value = q.response(201, vec![json!({"displayName":"経理"})]);
+        assert_eq!(
+            value["schemas"][0],
+            "urn:ietf:params:scim:api:messages:2.0:ListResponse"
+        );
+        assert_eq!(value["totalResults"], 201);
+        assert_eq!(value["startIndex"], 201);
+        assert_eq!(value["itemsPerPage"], 1);
+        let count_only =
+            DirectoryQuery::parse(&HashMap::from([("count".into(), "0".into())]), "userName")
+                .unwrap();
+        assert_eq!(count_only.count, 0);
+        assert_eq!(count_only.response(201, vec![])["totalResults"], 201);
+    }
+    #[test]
+    fn directory_query_supports_quoted_names_without_silent_fallback() {
+        let query = |filter: &str| {
+            DirectoryQuery::parse(
+                &HashMap::from([("filter".into(), filter.into())]),
+                "displayName",
+            )
+        };
+        assert_eq!(
+            query(r#"DisplayName EQ "管理 チーム""#)
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("管理 チーム")
+        );
+        assert_eq!(query(r#"displayName co "管理""#), Err("invalidFilter"));
+        assert_eq!(query(r#"userName eq "staff""#), Err("invalidFilter"));
+    }
     #[test]
     fn directory_versions_identify_each_write_and_preserve_resource_identity() {
         let mut row = app::ScimUserRow {

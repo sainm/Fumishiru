@@ -68,6 +68,43 @@ async fn switched_revision_and_model_are_observed_together() -> Result<(), store
     db.insert_chunks(&mut writer, old_model, std::slice::from_ref(&first))
         .await?;
     db.mark_revision_parsed(&mut writer, a.id).await?;
+    // Section-only expansion: the source has two Table children before the
+    // valid Section. Neither those children nor reverse edges can consume the cap.
+    let mut child = chunk(a.id, "1");
+    child.ordinal = 1;
+    child.locator = json!({"kind":"pdf","page":2});
+    db.insert_chunks(&mut writer, old_model, std::slice::from_ref(&child))
+        .await?;
+    let parent = Uuid::new_v4();
+    let nodes = [1, 2, 3, 4].map(|n| store::NodeDraft {
+        id: if n == 1 { parent } else { Uuid::new_v4() },
+        revision_id: a.id,
+        parent_id: (n != 1).then_some(parent),
+        node_type: if n == 1 || n == 4 { "SECTION" } else { "TABLE" }.into(),
+        ordinal: n,
+        locator: json!({"page":if n==4 {2} else {n}}),
+        text: None,
+        meta: json!({}),
+    });
+    db.insert_nodes(&mut writer, &nodes).await?;
+    db.sync_document_nodes(&mut writer, pid.0, doc, a.id, &nodes)
+        .await?;
+    let filter = SearchFilter::default();
+    let ids = [first.id];
+    let mut query = store::ChunkRelationQuery {
+        project_id: pid.0,
+        chunk_ids: &ids,
+        rel_types: &[],
+        direction: "OUT",
+        min_confidence: 1.0,
+        limit: 1,
+        filter: &filter,
+    };
+    let relations = db.section_relations(&mut writer, query.clone()).await?;
+    assert_eq!(relations.len(), 1);
+    assert_eq!(relations[0].dst_chunk_id, child.id);
+    query.direction = "IN";
+    assert!(db.section_relations(&mut writer, query).await?.is_empty());
     db.insert_revision(&mut writer, &b).await?;
     let stale = db.insert_parse_run(&mut writer, b.id, "test", "1").await?;
     db.supersede_pending_revision(&mut writer, doc).await?;

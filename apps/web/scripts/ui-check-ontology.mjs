@@ -3,7 +3,7 @@
 //   npm run check:ui:ontology
 //   WEB_BASE=http://localhost:15206 CHROME_BIN=... npm run check:ui:ontology
 //
-// 前提: API と Vite が起動していること（API 側の DB は何でもよい）。
+// 前提: 使い捨ての API、Vite とテスト専用の知識庫。
 // 画面から作った DRAFT は最後に API で破棄する。**公開版には触らない。**
 import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
@@ -11,6 +11,12 @@ import { chromium } from "playwright-core";
 const chrome =
   process.env.CHROME_BIN ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const base = process.env.WEB_BASE ?? "http://localhost:15206";
+const origin = new URL(base);
+if (origin.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(origin.hostname)
+    || process.env.FUMISHIRU_DISPOSABLE_ONTOLOGY !== "1") {
+  throw new Error("Use a disposable loopback API and set FUMISHIRU_DISPOSABLE_ONTOLOGY=1.");
+}
+const login = process.env.SEED_LOGIN ?? "alice";
 const password = process.env.SEED_PASSWORD;
 if (!password) throw new Error("Set SEED_PASSWORD for the development test account.");
 const projectName = process.env.PROJECT_NAME ?? "顧客管理システム";
@@ -38,17 +44,19 @@ let projectId = "";
 
 try {
   await page.goto(`${base}/login`, { waitUntil: "networkidle" });
-  await page.fill("#login-id", "alice");
+  await page.fill("#login-id", login);
   await page.fill("#password", password);
   await page.click('button[type="submit"]');
-  await page.waitForURL(`${base}/`);
-
-  await page.getByText(projectName).first().click();
+  await page.waitForURL((url) => url.pathname === "/" || url.pathname.endsWith("/documents"));
+  if (new URL(page.url()).pathname === "/") {
+    // Multiple memberships require choosing a project from the list.
+    await page.locator(".project-card").filter({ hasText: projectName }).first().click();
+  }
   await page.waitForURL(/\/documents$/);
   projectId = new URL(page.url()).pathname.split("/")[2];
 
-  // 前回の残骸があれば先に捨てる（途中で落ちたときの後始末）。
-  await context.request.delete(`${base}/api/v1/projects/${projectId}/graph/ontology/draft`);
+  const draftUrl = `${base}/api/v1/projects/${projectId}/graph/ontology/draft`;
+  assert.equal((await context.request.get(draftUrl)).status(), 404, "既存の草稿は変更しません");
 
   await page.goto(`${base}/projects/${projectId}/ontology`, { waitUntil: "networkidle" });
 
@@ -59,6 +67,8 @@ try {
   await page.getByRole("button", { name: "型を編集" }).click();
   await page.locator(".chip-warn", { hasText: "編集中" }).waitFor({ timeout: 10_000 });
 
+  const initial = await (await context.request.get(draftUrl)).json();
+  assert.ok(initial.draft_etag);
   const entityRows = page.locator(".graph-layout .panel").nth(0).locator("tbody tr");
   const relationRows = page.locator(".graph-layout .panel").nth(1).locator("tbody tr");
 
@@ -69,6 +79,9 @@ try {
   const addedRow = entityRows.filter({ hasText: "E2E_TYPE" }).first();
   await addedRow.waitFor({ timeout: 10_000 });
   assert.match(await addedRow.innerText(), /E2E 型/);
+  const stale = await context.request.delete(draftUrl, { headers: {"If-Match": initial.draft_etag} });
+  assert.equal(stale.status(),409);
+  assert.equal((await (await context.request.get(draftUrl)).json()).id,initial.id);
 
   await addedRow.getByRole("button", { name: "編集" }).click();
   // クリック直後に fill すると、行の値がフォームへ反映される前の入力が
@@ -123,7 +136,26 @@ try {
 
   // ── 破棄: 公開版は変わらない
   await page.getByRole("button", { name: "編集を閉じる" }).click();
-  await context.request.delete(`${base}/api/v1/projects/${projectId}/graph/ontology/draft`);
+  const latest = await (await context.request.get(draftUrl)).json();
+  assert.equal(latest.id,initial.id);
+  // 同じ草稿を開いた二人が同時に変更。後続の保存は競合になり、先着した変更だけが残る。
+  const writes = await Promise.all(["E2E_LEFT", "E2E_RIGHT"].map((name) =>
+    context.request.put(draftUrl.replace(/draft$/, "entity-types"), {
+      headers: { "If-Match": latest.draft_etag },
+      data: { name, display_name_ja: name, parent_type: null, is_abstract: false, properties_schema: {} },
+    }),
+  ));
+  assert.deepEqual(writes.map((r) => r.status()).sort(), [200, 409]);
+  const winner = await writes.find((r) => r.status() === 200).json();
+  const saved = await (await context.request.get(draftUrl)).json();
+  assert.equal(saved.id, initial.id);
+  assert.notEqual(saved.draft_etag, latest.draft_etag);
+  assert.equal(saved.draft_etag, winner.draft_etag);
+  const accepted = writes[0].status() === 200 ? "E2E_LEFT" : "E2E_RIGHT";
+  assert.deepEqual(saved.entity_types.map((t) => t.name).filter((n) => /^E2E_(LEFT|RIGHT)$/.test(n)), [accepted]);
+  assert.equal((await context.request.delete(draftUrl, {
+    headers: { "If-Match": winner.draft_etag },
+  })).status(), 204);
   await page.reload({ waitUntil: "networkidle" });
   const afterRows = await page.locator(".graph-layout .panel").nth(0).locator("tbody tr").count();
   assert.equal(afterRows, publishedRows, "DRAFT を破棄しても公開版の行数は変わらない");
@@ -142,11 +174,6 @@ try {
     ),
   );
 } finally {
-  // 失敗しても DRAFT を残さない。
-  if (projectId) {
-    await context.request
-      .delete(`${base}/api/v1/projects/${projectId}/graph/ontology/draft`)
-      .catch(() => {});
-  }
+  // Do not discard an unknown shared draft after failure.
   await browser.close();
 }

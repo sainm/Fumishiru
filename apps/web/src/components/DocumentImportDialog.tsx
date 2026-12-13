@@ -1,28 +1,57 @@
 import { useState, type FormEvent } from "react";
 import { useT, type MessageKey } from "../i18n";
 import { DOC_TYPES, type DocType, type DocumentSummary, type RegisterDocumentRequest } from "../lib/types";
-import { Modal } from "./ui";
+import { Modal, ErrorNotice } from "./ui";
+import { listDocuments } from "../lib/api";
+import { useAsyncAction } from "../lib/useAsyncAction";
+
+export type ImportTarget = Pick<DocumentSummary, "id" | "title" | "business_domain" | "doc_type">;
 
 export type ImportMetadata = Omit<RegisterDocumentRequest, "object_key" | "mime_type">;
 
 export function DocumentImportDialog({
   file,
+  projectId,
+  initial,
   documents,
   onClose,
   onConfirm,
 }: {
   file: File;
+  projectId: string;
+  initial?: ImportTarget;
   documents: DocumentSummary[];
   onClose: () => void;
   onConfirm: (metadata: ImportMetadata, targetId: string) => void;
 }) {
   const { t } = useT();
-  const [targetId, setTargetId] = useState("");
+  const [targetId, setTargetId] = useState(initial?.id ?? "");
+  const [query, setQuery] = useState(initial?.title ?? "");
+  const [found, setFound] = useState<ImportTarget[]>(initial ? [initial] : documents);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [applied, setApplied] = useState("");
+  const { loading, error, run } = useAsyncAction();
+
+  function lookup(next?: string) {
+    const q = next ? applied : query.trim();
+    if (!next) {
+      setTargetId("");
+      setFound([]);
+      setCursor(null);
+    }
+    void run(async (current) => {
+      const batch = await listDocuments(projectId, { q, cursor: next });
+      if (!current()) return;
+      setApplied(q);
+      setFound((prev) => next ? [...prev, ...batch.items] : batch.items);
+      setCursor(batch.next_cursor ?? null);
+    });
+  }
   const [title, setTitle] = useState(file.name.replace(/\.(pdf|xlsx|xlsm|docx|pptx)$/i, ""));
   const [docType, setDocType] = useState<DocType | "">("");
   const [domain, setDomain] = useState("");
   const [source, setSource] = useState("");
-  const target = documents.find((doc) => doc.id === targetId);
+  const target = found.find((doc) => doc.id === targetId);
   const valid = targetId ? !!target : !!title.trim() && !!docType;
 
   function submit(event: FormEvent) {
@@ -41,20 +70,33 @@ export function DocumentImportDialog({
     <Modal title={t("documents.upload")} onClose={onClose}>
       <form className="stack" onSubmit={submit}>
         <strong>{file.name}</strong>
+        <div className="row row-wrap">
+          <input id="import-lookup" className="input" type="search" aria-label={t("ux.findTarget")}
+            placeholder={t("ux.findTarget")} value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); lookup(); }
+            }} />
+          <button className="btn btn-sm" disabled={loading} type="button" onClick={() => lookup()}>{t("search.submit")}</button>
+          {cursor && <button className="btn btn-sm" type="button" disabled={loading}
+            onClick={() => lookup(cursor)}>{t("documents.more")}</button>}
+        </div>
+        {error ? <ErrorNotice error={error} /> : loading ? <div role="status">{t("common.loading")}</div>
+          : applied && !found.length ? <div role="status">{t("ux.noMatch")}</div> : null}
         <label className="field">
           <span className="label">{t("upload.target")}</span>
           <select className="select" id="import-target" value={targetId}
             onChange={(event) => setTargetId(event.target.value)}>
             <option value="">{t("upload.new")}</option>
             <optgroup label={t("upload.append")}>
-              {documents.map((doc) => (
+              {found.map((doc) => (
                 <option key={doc.id} value={doc.id}>
                   {[doc.title, doc.business_domain, doc.id.slice(0, 8)].filter(Boolean).join(" / ")}
                 </option>
               ))}
             </optgroup>
           </select>
-          <span className="muted">{t("upload.targetHint")}</span>
+          <span className="muted">{t("ux.selectTarget")}</span>
         </label>
         {target ? (
           <div className="stack-sm">
@@ -88,7 +130,7 @@ export function DocumentImportDialog({
           <span className="label">{t("document.revisionSource")} ({t("upload.optional")})</span>
           <input className="input" id="import-source" value={source} onChange={(event) => setSource(event.target.value)} />
         </label>
-        <button className="btn btn-primary" type="submit" disabled={!valid}>
+        <button className="btn btn-primary" type="submit" disabled={!valid || loading}>
           {targetId ? t("upload.append") : t("upload.new")}
         </button>
       </form>

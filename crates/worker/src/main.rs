@@ -17,16 +17,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("WORKER_TICK_SEC")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2),
+            .unwrap_or(2u64)
+            .max(1),
     );
 
     tracing::info!("fumishiru-worker starting");
     let mut ticker = tokio::time::interval(interval);
     let mut last_session_cleanup = std::time::Instant::now();
-    let mut last_drift_check = std::time::Instant::now()
-        .checked_sub(Duration::from_secs(86_400))
-        .unwrap_or_else(std::time::Instant::now);
     let neo4j_disabled = std::env::var("NEO4J_DISABLED").ok().as_deref() == Some("1");
+    // A slow optional projection must never delay taking the first document.
+    let drift = (!neo4j_disabled).then(|| tokio::spawn(drift_loop(app.clone())));
+    let health = std::env::var_os("WORKER_HEARTBEAT_FILE")
+        .map(|path| tokio::spawn(health_loop(app.clone(), path.into())));
     let projector = (!neo4j_disabled).then(|| {
         let app = app.clone();
         tokio::spawn(async move {
@@ -76,43 +78,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     last_audit_maintenance = std::time::Instant::now();
                 }
-                if !neo4j_disabled && last_drift_check.elapsed() >= Duration::from_secs(86_400) {
-                    match app.store().begin_unscoped().await {
-                        Ok(mut tx) => {
-                            let projects = app.store().list_project_ids(&mut tx).await;
-                            if let Err(error) = app::commit_tx(tx).await {
-                                tracing::warn!(%error, "drift list commit failed");
-                            }
-                            if let Ok(projects) = projects {
-                                for id in projects {
-                                    match app.detect_graph_drift(domain::ProjectId(id)).await {
-                                        Ok(view) if view.degraded => tracing::warn!(
-                                            %id,
-                                            drift_rate = view.drift_rate,
-                                            pg_nodes = view.pg_nodes,
-                                            neo4j_nodes = view.neo4j_nodes,
-                                            "graph drift detected"
-                                        ),
-                                        Ok(view) => tracing::info!(
-                                            %id,
-                                            drift_rate = view.drift_rate,
-                                            "graph drift check ok"
-                                        ),
-                                        Err(error) => tracing::warn!(
-                                            %id,
-                                            %error,
-                                            "graph drift check failed"
-                                        ),
-                                    }
-                                }
-                            } else if let Err(error) = projects {
-                                tracing::warn!(%error, "drift project list failed");
-                            }
-                        }
-                        Err(error) => tracing::warn!(%error, "drift check tx failed"),
-                    }
-                    last_drift_check = std::time::Instant::now();
-                }
                 if let Err(error) = worker::run(&app).await {
                     tracing::error!(error = %error, "worker tick failed");
                 }
@@ -124,11 +89,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if let Some(projector) = projector {
-        projector.abort();
-        let _ = projector.await;
+    for task in [projector, drift, health].into_iter().flatten() {
+        task.abort();
+        let _ = task.await;
     }
     Ok(())
+}
+
+async fn health_loop(app: App, path: std::path::PathBuf) {
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        match tokio::time::timeout(Duration::from_secs(5), app.store().check_scheduler()).await {
+            Ok(Ok(_)) => {
+                if let Err(error) = tokio::fs::write(&path, b"ready").await {
+                    tracing::warn!(%error, "worker readiness marker unavailable");
+                }
+            }
+            _ => {
+                let _ = tokio::fs::remove_file(&path).await;
+                tracing::warn!("worker scheduler not ready");
+            }
+        }
+    }
+}
+
+async fn drift_loop(app: App) {
+    let mut tick = tokio::time::interval(Duration::from_secs(86_400));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let mut tx = match app.store().begin_unscoped().await {
+            Ok(tx) => tx,
+            Err(error) => {
+                tracing::warn!(%error, "drift list unavailable");
+                continue;
+            }
+        };
+        let projects = app.store().list_project_ids(&mut tx).await;
+        if let Err(error) = app::commit_tx(tx).await {
+            tracing::warn!(%error, "drift list commit failed");
+            continue;
+        }
+        let Ok(projects) = projects else {
+            tracing::warn!("drift project list failed");
+            continue;
+        };
+        // Serial, outside the job loop, with at most one probe using the pool.
+        for id in projects {
+            match tokio::time::timeout(
+                Duration::from_secs(15),
+                app.detect_graph_drift(domain::ProjectId(id)),
+            )
+            .await
+            {
+                Ok(Ok(view)) if view.degraded => {
+                    tracing::warn!(%id, drift_rate=view.drift_rate, "graph drift detected")
+                }
+                Ok(Ok(_)) => tracing::info!(%id, "graph drift check ok"),
+                Ok(Err(error)) => tracing::warn!(%id, %error, "graph drift check failed"),
+                Err(_) => tracing::warn!(%id, "graph drift check timed out"),
+            }
+        }
+    }
 }
 
 fn init_tracing() {

@@ -67,18 +67,25 @@ pub fn read(
         .rels_for("ppt/presentation.xml")
         .map_err(PptxError::from)?;
 
-    let slides: Vec<String> = presentation
-        .descendants("sldId")
-        .filter_map(|node| {
-            node.attrs
-                .iter()
-                .filter(|(key, _)| key == "id")
-                .map(|(_, value)| value)
-                .find(|value| value.starts_with("rId"))
-                .and_then(|rid| rels.get(rid))
-                .map(|target| resolve_target("ppt/presentation.xml", target))
-        })
-        .collect();
+    // A missing relationship is NOT an omitted slide. Never compact the numbering.
+    let slide_list = presentation
+        .child("presentation")
+        .and_then(|root| root.child("sldIdLst"))
+        .ok_or(PptxError::Empty)?;
+    let mut slides = Vec::new();
+    for node in slide_list
+        .children
+        .iter()
+        .filter(|node| node.name == "sldId")
+    {
+        let index = slides.len() + 1;
+        let target = node
+            .relationship_id
+            .as_ref()
+            .and_then(|id| rels.get(id))
+            .ok_or_else(|| PptxError::Broken(format!("スライド {index} の参照を解決できません")))?;
+        slides.push(resolve_target("ppt/presentation.xml", target));
+    }
     if slides.is_empty() {
         return Err(PptxError::Empty);
     }
@@ -93,6 +100,11 @@ pub fn read(
     for (slide_index, part) in slides.iter().enumerate() {
         let slide_number = (slide_index + 1) as i32;
         let root = package.xml(part).map_err(PptxError::from)?;
+        if root.child("sld").is_none() {
+            return Err(PptxError::Broken(format!(
+                "スライド {slide_number} の内容が不正です"
+            )));
+        }
         let title = slide_title(&root).unwrap_or_else(|| format!("スライド {slide_number}"));
         let slide_node = slide_node_id(revision_id, slide_number);
         let mut nodes = Vec::new();
@@ -490,9 +502,19 @@ mod tests {
     use super::*;
 
     fn fixture() -> Vec<u8> {
+        fixture_with("rId2", "")
+    }
+
+    fn fixture_with(relationship: &str, before: &str) -> Vec<u8> {
         let presentation = r#"<?xml version="1.0"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst></p:presentation>"#;
         let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="slide" Target="slides/slide1.xml"/></Relationships>"#;
         let slide = r#"<?xml version="1.0"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="Title 1"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>画面項目定義</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id="3" name="Body 1"/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>住所は全角20文字以内。</a:t></a:r></a:p><a:p><a:r><a:t>必須項目とする。</a:t></a:r></a:p></p:txBody></p:sp><p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr><a:tc><a:t>項目</a:t></a:tc><a:tc><a:t>制約</a:t></a:tc></a:tr><a:tr><a:tc><a:t>住所</a:t></a:tc><a:tc><a:t>全角20文字</a:t></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame></p:spTree></p:cSld></p:sld>"#;
+        let presentation = presentation
+            .replace("rId2", relationship)
+            .replace("xmlns:r=", "xmlns:rel=")
+            .replace(" r:id=", " rel:id=")
+            .replace("<p:sldIdLst>", &format!("<p:sldIdLst>{before}"));
+        let rels = rels.replace("rId2", relationship);
         let parts: Vec<(&str, Vec<u8>)> = vec![
             (
                 "[Content_Types].xml",
@@ -513,6 +535,19 @@ mod tests {
             zw.finish().unwrap();
         }
         buf.into_inner()
+    }
+
+    #[test]
+    fn respects_namespace_and_never_renumbers_an_unresolved_slide() {
+        let parse =
+            |bytes: &[u8]| read(Uuid::nil(), Uuid::nil(), Uuid::nil(), "manual.pptx", bytes);
+        let valid = parse(&fixture_with("slideReference", "")).unwrap();
+        assert_eq!(valid.pages[0].evidence[0].locator["slide"], 1);
+        let bad = fixture_with(
+            "slideReference",
+            r#"<p:sldId id="254" rel:id="slideReference"/><p:sldId id="255" rel:id="missing"/>"#,
+        );
+        assert!(matches!(parse(&bad),Err(PptxError::Broken(msg)) if msg.contains("スライド 2")));
     }
 
     #[test]

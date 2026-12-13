@@ -66,6 +66,7 @@ pub struct TokenRow {
 /// 所属。`/me` の応答に使う。
 #[derive(Debug, Clone)]
 pub struct MembershipRow {
+    pub role_source: String,
     pub project_id: ProjectId,
     pub project_code: String,
     pub project_name: String,
@@ -186,15 +187,21 @@ impl Store {
         Ok(live)
     }
 
-    /// 最終アクセスを間引いて更新する（5 分未満の連続要求では書かない）。
-    pub async fn touch_session(&self, tx: &mut Tx<'_>, id: Uuid) -> Result<(), StoreError> {
+    /// アイドル期限ありなら操作ごとに更新する。無期限のみ分単位に間引く。
+    pub async fn touch_session(
+        &self,
+        tx: &mut Tx<'_>,
+        id: Uuid,
+        idle_seconds: Option<i64>,
+    ) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE core.session
-                SET last_seen_at = now()
-              WHERE id = $1
-                AND last_seen_at < now() - interval '1 minute'",
+                SET last_seen_at = greatest(last_seen_at, now())
+              WHERE id = $1 AND revoked_at IS NULL
+                AND ($2::bigint IS NOT NULL OR last_seen_at < now() - interval '1 minute')",
         )
         .bind(id)
+        .bind(idle_seconds)
         .execute(&mut **tx)
         .await?;
         Ok(())
@@ -218,16 +225,19 @@ impl Store {
         &self,
         tx: &mut Tx<'_>,
         user: UserId,
+        idle_seconds: Option<i64>,
     ) -> Result<Vec<SessionRow>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, created_at, last_seen_at, expires_at, user_agent, provider, subject
+            "SELECT id, created_at, last_seen_at,
+                    LEAST(expires_at, last_seen_at + $2::bigint * interval '1 second') AS expires_at,
+                    user_agent, provider, subject
                FROM core.session
-              WHERE user_id = $1
-                AND revoked_at IS NULL
-                AND expires_at > now()
-              ORDER BY last_seen_at DESC",
+              WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()
+                AND ($2::bigint IS NULL OR last_seen_at > now() - $2 * interval '1 second')
+              ORDER BY last_seen_at DESC, id",
         )
         .bind(user.0)
+        .bind(idle_seconds)
         .fetch_all(&mut **tx)
         .await?;
         Ok(rows
@@ -304,16 +314,19 @@ impl Store {
         tx: &mut Tx<'_>,
         user: UserId,
         keep: Uuid,
+        idle_seconds: Option<i64>,
     ) -> Result<u64, StoreError> {
         let result = sqlx::query(
             "UPDATE core.session
                 SET revoked_at = now()
               WHERE user_id = $1
-                AND id <> $2
-                AND revoked_at IS NULL",
+                AND id <> $2 AND expires_at > now()
+                AND revoked_at IS NULL
+                AND ($3::bigint IS NULL OR last_seen_at > now() - $3 * interval '1 second')",
         )
         .bind(user.0)
         .bind(keep)
+        .bind(idle_seconds)
         .execute(&mut **tx)
         .await?;
         Ok(result.rows_affected())
@@ -480,7 +493,7 @@ impl Store {
         user: UserId,
     ) -> Result<Vec<MembershipRow>, StoreError> {
         let rows = sqlx::query(
-            "SELECT m.project_id, p.code, p.name, m.role
+            "SELECT m.project_id, p.code, p.name, m.role, m.role_source
                FROM core.project_member m
                JOIN core.project p ON p.id = m.project_id
               WHERE m.user_id = $1
@@ -496,6 +509,7 @@ impl Store {
             .filter_map(|r| {
                 let role: String = r.get("role");
                 Some(MembershipRow {
+                    role_source: r.get("role_source"),
                     project_id: ProjectId(r.get("project_id")),
                     project_code: r.get("code"),
                     project_name: r.get("name"),

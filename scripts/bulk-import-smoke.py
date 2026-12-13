@@ -2,6 +2,7 @@
 """Local disposable PostgreSQL + API + worker: import, update, replay and parse identity."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True)
     parser.add_argument("--compose", action="store_true", help="run against CI disposable Compose only")
+    parser.add_argument("--graph-disabled", action="store_true", help="assert async graph error when worker NEO4J_DISABLED=1")
     args = parser.parse_args()
     local = {"127.0.0.1", "localhost", "::1"}
     origin = urllib.parse.urlsplit(args.base)
@@ -101,6 +103,12 @@ def main():
             f"SELECT document_id,revision_id,child_job_id FROM corpus.import_line WHERE job_id='{jid}' AND status='QUEUED'"
         ).split("|"))
         wait(child)
+        page = c.call("GET", f"/api/v1/jobs/{jid}/lines?limit=2")
+        assert [line["status"] for line in page["items"]] == ["FAILED", "QUEUED"], page
+        accepted = page["items"][1]
+        assert accepted["child_job_id"] == str(child) and accepted["child_status"] == "SUCCEEDED", page
+        tail = c.call("GET", f"/api/v1/jobs/{jid}/lines?after={page['next_after']}")
+        assert [line["status"] for line in tail["items"]] == ["SKIPPED"] and not tail.get("next_after")
         actual = c.call("GET", f"/api/v1/documents/{did}")
         assert actual["current_revision"]["id"] == str(rid), actual
         assert c.call("GET", f"/api/v1/documents/{did}/revisions/{rid}/content", raw=True) == content
@@ -126,7 +134,83 @@ def main():
     other = c.call("POST", docs, {"object_key": grant["object_key"], "doc_type": "BASIC_DESIGN",
                                  "title": "Other", "source_revision": "1", "mime_type": "application/pdf"})
     c.call("POST", other["next"]["parse"], b"", headers=headers, status=409)
-    print("PASS: immutable intake, ledger, child parse, SSE replay, incremental revisions, concurrent idempotency and 409")
+    # An interrupted response must not leave the UI responsible for enqueuing parsing.
+    def register(version, document=None):
+        payload = helpers["pdf"]("Receipt recovery " + version)
+        grant = c.call("POST", docs + ":upload-url", {
+            "filename": "receipt.pdf", "mime_type": "application/pdf", "size_bytes": len(payload)})
+        c.call("PUT", grant["upload_url"], payload, headers={"Content-Type": "application/octet-stream"}, raw=True)
+        request = {"object_key": grant["object_key"], "doc_type": "BASIC_DESIGN",
+                   "title": "Receipt", "source_revision": version, "mime_type": "application/pdf"}
+        path = (f"{docs}/{document}/revisions" if document else docs) + "?parse=true"
+        first = c.call("POST", path, request, status=201)
+        second = c.call("POST", path, request, status=201)
+        assert first == second and first["job_id"]
+        wait(first["job_id"])
+        return first
+
+    first = register("v1")
+    receipt_doc = uuid.UUID(first["document"]["id"])
+    second = register("v2", receipt_doc)
+    receipt_job = uuid.UUID(second["job_id"])
+    assert scalar(db, f"SELECT count(*) FROM corpus.ingest_receipt WHERE document_id='{receipt_doc}'") == "2"
+    history = f"/api/v1/projects/{pid}/jobs"
+    fresh = c.call("GET", history + "?limit=1")
+    row = fresh["items"][0]
+    assert row["document_id"] == str(receipt_doc) and row["job_id"] == str(receipt_job), row
+    assert row["revision_id"] == second["revision"]["id"] and row["document_title"] == "Receipt"
+    assert not row["can_retry"] and not row["can_cancel"] and row["status"] == "SUCCEEDED"
+    previous = c.call("GET", history + "?limit=1&cursor=" + fresh["next_cursor"])
+    assert previous["items"][0]["job_id"] == first["job_id"], previous
+
+    # Insert a distinct, terminal synthetic queue failure, not a mutation of the real job.
+    failed = uuid.uuid4()
+    scalar(db, f"""WITH prior AS (
+        INSERT INTO corpus.parse_run (revision_id, parser, parser_version, status, parse_epoch, finished_at)
+        SELECT revision_id, parser, parser_version, 'FAILED', parse_epoch, now()
+        FROM corpus.parse_run WHERE id=(SELECT (input->>'parse_run_id')::uuid FROM core.job WHERE id='{receipt_job}')
+        RETURNING id)
+        INSERT INTO core.job(id,project_id,kind,status,idempotency_key,input,finished_at)
+        SELECT '{failed}',project_id,kind,'FAILED','fixture:{failed}',
+               input||jsonb_build_object('parse_run_id',prior.id),now()
+        FROM core.job CROSS JOIN prior WHERE core.job.id='{receipt_job}'""")
+    row = c.call("GET", history + "?limit=1")["items"][0]
+    assert row["job_id"] == str(failed) and row["can_retry"], row
+    retry = f"/api/v1/jobs/{failed}:retry"
+    retried = c.call("POST", retry, {}, status=202)
+    assert c.call("POST", retry, {}, status=202)["job_id"] == retried["job_id"]
+    wait(retried["job_id"])
+    owner = next(x for x in c.call("GET", history)["items"] if x["job_id"] == str(failed))
+    assert not owner["can_retry"] and owner["retry_job_id"] == retried["job_id"]
+
+    # Both inputs are declared before admission. A mismatch on row 2 must not publish row 1.
+    row1 = helpers["pdf"]("Fumishiru manual edition v3")
+    row2 = helpers["pdf"]("Project manual appendix")
+    write_fixture(manual, row1)
+    write_fixture(folder / "appendix.pdf", helpers["pdf"]("Old appendix pending replacement"))
+    entries = [{"source_id": name, "source_revision": "v3", "path": path, "doc_type": "BASIC_DESIGN",
+                "sha256": hashlib.sha256(content).hexdigest()} for name, path, content in
+               [("MANUAL-01", manual.name, row1), ("APPENDIX", "appendix.pdf", row2)]]
+    write_fixture(manifest, ("\n".join(map(json.dumps, entries)) + "\n").encode())
+    wrong = c.call("POST", docs + ":bulk-import", request, status=202)
+    assert wait(wrong["job_id"], "FAILED")["errors"]
+    assert not c.call("GET", f"/api/v1/jobs/{wrong['job_id']}/lines")["items"]
+    assert c.call("GET", f"/api/v1/documents/{did}")["current_revision"]["id"] == str(rid)
+    write_fixture(folder / "appendix.pdf", row2)
+    accepted = c.call("POST", docs + ":bulk-import", dict(request, retry_id=str(uuid.uuid4())), status=202)
+    wait(accepted["job_id"])
+    lines = c.call("GET", f"/api/v1/jobs/{accepted['job_id']}/lines")["items"]
+    assert len(lines) == 2 and lines[0]["document_id"] == str(did)
+    for line in lines:
+        wait(line["child_job_id"])
+    assert c.call("GET", f"/api/v1/documents/{did}")["current_revision"]["id"] == lines[0]["revision_id"]
+    frozen = uuid.UUID(accepted["job_id"])
+    assert scalar(db, f"SELECT (input ? 'batch') AND NOT (input ? 'preflight_key') FROM core.job WHERE id='{frozen}'") == "t"
+    if args.graph_disabled:
+        graph = c.call("POST", f"/api/v1/projects/{pid}/graph/rebuild-jobs", {}, status=202)
+        failed_graph = wait(graph["job_id"], "FAILED")
+        assert failed_graph["kind"] == "GRAPH_REBUILD" and failed_graph["errors"]
+    print("PASS: atomic receipts, history, retry, verified preflight, batch outcomes, SSE, editions and parse keys")
 
 
 if __name__ == "__main__":

@@ -60,7 +60,7 @@ pub struct UploadUrlResponse {
     pub max_size_bytes: i64,
 }
 
-#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RegisterDocumentRequest {
     pub object_key: String,
     pub doc_type: DocType,
@@ -115,12 +115,16 @@ pub struct RevisionListResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RegisterRevisionResponse {
+    /// Durable parse receipt when the caller requested ?parse=true.
+    pub job_id: Option<JobId>,
     pub revision: RevisionSummary,
     pub next: NextLinks,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct RegisterDocumentResponse {
+    /// Durable parse receipt when the caller requested ?parse=true.
+    pub job_id: Option<JobId>,
     pub document: DocumentDetail,
     pub next: NextLinks,
 }
@@ -160,6 +164,9 @@ pub struct DocumentListQuery {
 /// One line from an approved JSONL import. File paths never become raw object keys.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BulkManifestEntry {
+    /// Lower/uppercase 64-digit SHA-256; required for detached staging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     pub path: String,
     pub doc_type: DocType,
     pub source_id: Option<String>,

@@ -44,20 +44,58 @@ impl Store {
         Ok(())
     }
 
-    pub async fn known_source_revision(
+    /// Called under the source (batch) or document (interactive revision) lock.
+    /// Treat any inconsistent legacy mapping as a conflict, not "last write wins".
+    pub async fn source_revision_conflicts(
+        &self,
+        tx: &mut Tx<'_>,
+        document: Option<Uuid>,
+        source: Option<&str>,
+        label: &str,
+        hash: &[u8],
+    ) -> Result<bool, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM corpus.document_revision
+                 WHERE document_id=$1 AND source_revision=$3 AND content_hash<>$4
+                 UNION ALL
+                 SELECT 1 FROM corpus.import_revision_alias a
+                 WHERE a.project_id=core.current_project()
+                   AND a.source_id=COALESCE($2, (SELECT source_id FROM corpus.import_source
+                       WHERE project_id=core.current_project() AND document_id=$1))
+                   AND a.source_revision=$3 AND a.content_hash<>$4
+            )",
+        )
+        .bind(document)
+        .bind(source)
+        .bind(label)
+        .bind(hash)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
+    /// SKIP may omit a second physical version, but never its source identity.
+    pub async fn record_revision_alias(
         &self,
         tx: &mut Tx<'_>,
         document: Uuid,
-        source_revision: &str,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(sqlx::query_scalar(
-            "SELECT content_hash FROM corpus.document_revision
-            WHERE document_id=$1 AND source_revision=$2 ORDER BY acquired_at DESC LIMIT 1",
+        source: &str,
+        label: &str,
+        hash: &[u8],
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO corpus.import_revision_alias
+             (project_id, document_id, source_id, source_revision, content_hash)
+             VALUES (core.current_project(),$1,$2,$3,$4)
+             ON CONFLICT (project_id,source_id,source_revision) DO NOTHING",
         )
         .bind(document)
-        .bind(source_revision)
-        .fetch_optional(&mut **tx)
-        .await?)
+        .bind(source)
+        .bind(label)
+        .bind(hash)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
     }
 
     pub async fn record_import_line(

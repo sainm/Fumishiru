@@ -25,6 +25,7 @@ pub struct XlsxPage {
 pub struct XlsxIngest {
     pub pages: Vec<XlsxPage>,
     pub warnings: Vec<String>,
+    pub hidden_sheets: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -95,6 +96,11 @@ pub fn read(
         )));
     }
 
+    let hidden_sheets = sheets
+        .iter()
+        .filter(|s| !include_hidden && s.visibility != Visibility::Visible)
+        .map(|s| s.name.clone())
+        .collect();
     let imported: Vec<Sheet> = sheets
         .into_iter()
         .filter(|s| include_hidden || s.visibility == Visibility::Visible)
@@ -104,7 +110,10 @@ pub fn read(
     }
 
     let document_node_id_value = document_node_id(revision_id);
-    let mut ingest = XlsxIngest::default();
+    let mut ingest = XlsxIngest {
+        hidden_sheets,
+        ..Default::default()
+    };
     let mut ordinal = 0i32;
     let mut total_cells = 0usize;
     let styles = workbook.styles()?;
@@ -290,6 +299,15 @@ fn drafts_for_chunk(
     );
     let tokenized = engine_rag::tokenized_text(&chunk.text);
     let token_count = engine_rag::tokenize(&chunk.text).len() as i32;
+    let temporal_sources: Vec<_> =
+        chunk
+            .row_texts
+            .iter()
+            .flat_map(|(row, _)| {
+                cells.temporal_sources.range((*row,chunk.col_start)..=(*row,chunk.col_end))
+            .map(|(&(r,c), source)| json!({"cell":CellRef::new(r,c).to_a1(),"source":source}))
+            })
+            .collect();
     let draft = ChunkDraft {
         id: chunk_id,
         project_id,
@@ -313,6 +331,7 @@ fn drafts_for_chunk(
             "tokenizer": "lindera-ipadic",
             "tokenizer_version": engine_rag::TOKENIZER_VERSION,
             "cells": cells.len(),
+            "temporal_sources": temporal_sources,
         }),
         embedding: engine_rag::embed(&chunk.text),
     };
